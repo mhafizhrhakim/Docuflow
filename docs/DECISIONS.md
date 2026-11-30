@@ -1,0 +1,281 @@
+# Catatan keputusan produk & teknis
+
+Baca file ini sebelum mengubah perilaku ekstraksi. Setiap keputusan yang membalik catatan di sini harus disetujui pemilik produk, lalu dicatat ulang.
+
+## Prinsip
+- **Mesin umum dulu.** Tidak ada aturan khusus vendor, isi dokumen, nomor halaman, atau koordinat tetap. Perbaikan dibuat di aturan umumnya, berdasarkan analisa akar masalah. (2026-11-27: profil per vendor ditunda sampai setelah pilot. Kalau nanti dibuat, harus berupa file profil terpisah dengan ciri aktivasi ketat, label "Profil X dipakai", dan tes bahwa dokumen lain tidak berubah.)
+- **Jangan hilangkan data sumber.** Teks yang tidak masuk tabel disimpan sebagai konteks atau bukti, tidak dibuang diam-diam.
+- **Koreksi OCR butuh persetujuan pengguna.** Saran boleh otomatis, penggantian tidak.
+- **Diukur, bukan diklaim.** Perubahan diterima menurut `docs/EVALUATION.md` (dev + holdout).
+
+## Apa yang dihitung sebagai tabel (v2.2, 2026-11-26)
+- Grid bergaris, termasuk grid label–nilai seperti "Invoice Number | … | Invoice Date | …", adalah **tabel** (`table_role: document_info`, label web "informasi dokumen"). Tabel ini tidak pernah digabung ke tabel barang.
+- Blok total dengan **2 baris atau lebih** (Subtotal / PPN / Total) adalah **tabel ringkasan** sendiri (`table_role: summary`), ditaruh tepat di bawah tabel barangnya. Labelnya ditulis persis seperti di dokumen. Baris total yang sudah ada di tabel lain tidak diulang.
+- Teks bebas, alamat di luar grid, dan satu baris total saja **bukan** tabel.
+- Baris pertama yang **diarsir** (digital/scan) atau satu-satunya baris **tebal** (digital) dipakai sebagai header kalau tabel belum punya header teks (v2.3).
+
+## Bentuk isi sel
+- Tabel barang: deskripsi yang terbungkus beberapa baris di PDF **diratakan jadi satu baris** (dipakai copy/Excel/pencarian). Atribut terkait item ("Description: …") tetap boleh dipisah baris oleh fitur atribut item.
+- Kotak/grid teks bebas (bukan tabel barang, bukan gabungan fragmen): **baris baru dipertahankan** seperti di sumber, dan tetap satu sel saat ditempel ke Excel (v2.4).
+
+## Header bertingkat, banner seksi, scan perspektif (v2.5, 2026-11-27)
+- Header yang tercetak dalam 2 baris fisik disusun jadi satu header. Sel grup ("ORDER QUANTITY" di atas "Requested | Approved") disimpan dengan colspan, sel yang turun 2 baris dengan rowspan. Header rata untuk Excel: "ORDER QUANTITY Requested". Kolom yang labelnya hanya ada di baris atas **tidak boleh hilang**.
+- Baris di bawah header ikut jadi header hanya kalau labelnya berada di bawah sel grup. Baris di atas header ikut kalau menyentuh header, berisi label pendek, dan punya label yang tidak ada di baris pilihan.
+- Scan: sel grup dikenali dari garis pemisah yang tidak ada di pita header (padahal ada di baris lain), atau dari jarak kata normal antar dua lajur di pita header gelap. Keduanya **wajib** punya sub-label pendek non-angka di bawahnya. Kalau lebih dari 1/3 pemisah "hilang", itu dianggap garis tak terlihat, bukan sel gabungan.
+- Banner seksi dan header ulangan di dalam tabel jadi **baris konteks** di posisinya, termasuk banner di atas header. Teks itu tidak pernah ditempelkan ke sel item. Di web, banner selebar ≥60% tabel ditampilkan selebar tabel.
+- Foto atau scan dengan distorsi perspektif: 4 sudut kertas diluruskan **sebelum** OCR dan deteksi garis. Aktif hanya bila kertas jelas lebih terang dari latarnya, berbentuk segi-4 cembung, menutupi 40–98,5% gambar, dan ada sudut yang menjorok. Semua posisi sumber dipetakan balik ke halaman asli. Flag halaman: `perspective_corrected`.
+- Sel scan yang kosong padahal kolomnya ≥75% terisi dibaca ulang dari potongan resolusi tinggi (pita gelap dipangkas dulu). Hasil hanya dipakai kalau keyakinannya ≥0,75, dan **selalu ditandai kuning** (`cell_recovered_by_crop_ocr`).
+- Baris tabel yang tinggi tidak dibuang lagi. Hanya footer total bertumpuk (label-label di samping angka sebanyak jumlah labelnya) yang dikeluarkan dari baris item, dan itu pun disimpan sebagai konteks.
+- Paritas digital vs scan diukur dengan `tools/parity/compare_digital_scan.py`.
+- Batasan yang diketahui: kotak stempel berwarna pudar bisa terbaca sebagai tabel 1 baris. Ciri warna tinta tidak bisa dipakai karena tabel zebra berwarna juga jenuh. Ditunda ke tahap penanda kuning/stempel.
+
+## Hasil OCR model asli & rekam-putar ulang (v2.6, 2026-11-27)
+- Sandbox pengembang **tidak punya** model OCR yang dipakai aplikasi (PP-OCRv5 mobile **en** + pengklasifikasi arah baris). Karena itu semua perubahan mesin scan juga diuji terhadap **rekaman OCR asli** dari laptop pengguna: `tools/diagnostics/ocr_dump.py` merekam kata, kotak dan matriks pelurusan per halaman, lalu `ocr_replay.py` memutar ulang rekaman itu ke kode terbaru. Hasilnya identik dengan yang dilihat pengguna. Rekaman hanya dibuat dari dokumen dummy/sampel.
+- Akar masalah scan vendor di laptop pengguna: model en melewatkan kata pudar di kolom deskripsi. Celah kosong yang tertinggal dianggap **kolom baru**, lalu kandidat "celah teks" (potongan kolom tabel item, kotak yang menempelkan grid info dokumen ke tabel item) mengalahkan dan menyembunyikan grid bergaris.
+- Aturan: (1) Lajur yang hanya disimpulkan dari celah kata ditolak kalau ada lebih banyak baris yang teksnya menembus posisi itu daripada baris yang punya celah di sana. Celah kolom asli tidak pernah dilewati teks. (2) Kandidat celah teks yang ≥60% luasnya berada di dalam grid bergaris, tapi tidak mengikuti garis tepi grid mana pun (potongan lajur atau kotak yang menyeberangi beberapa grid), jadi alternatif review. Grid bergaris yang dipublikasikan. Kandidat dengan garis tepi yang sama tetap bersaing lewat kualitas struktur. (3) Kotak kata yang jauh lebih lebar dari hurufnya dan menyeberangi garis kolom (kata terakhir mewarisi ujung kotak baris) dijangkar dari awal katanya. Hal yang sama berlaku di garis bingkai luar, jadi stempel di luar bingkai tetap di luar. (4) Sub-label di bawah pita tipis tanpa label tetap bergabung dengan header grup di atasnya. Satu label grup yang membentang beberapa lajur sudah cukup untuk mengangkat header.
+- Hasil dengan rekaman asli scan vendor: struktur 3 tabel + 10×9 sama dengan digital (sebelumnya 16 kolom acak + duplikat). Sel 88,9% persis, sisanya salah baca OCR.
+- **Default model pengenal teks diganti ke PP-OCRv5 mobile `latin` (v2.7).** Diukur di laptop pengguna (model asli) pada scan vendor hal. 3–4 dengan halaman digitalnya sebagai kunci jawaban:
+
+  | Setelan | Header benar | Sel persis | Sel toleran |
+  |---|---|---|---|
+  | en (lama) | 15/20 | 88,9% | 91,8% |
+  | en tanpa pengklasifikasi arah | 15/20 | 88,9% | 91,8% |
+  | **latin** | **19/20** | **91,4%** | 96,3% |
+  | multi (ch) | 17/20 | 88,9% | 97,1% (spasi antarkata sering hilang) |
+  | en, 240 DPI | 2/20 | 84,4% | 86,1% |
+
+  Latin juga mengenal huruf beraksen untuk dokumen berbahasa Indonesia/Eropa. Pengklasifikasi arah baris tidak berpengaruh, jadi tetap menyala. DPI lebih tinggi justru memperburuk pita header gelap, jadi tidak dinaikkan.
+- Kata bertumpuk di satu sel ("VESSEL /" di atas "PROJECT") tetap dibaca atas-ke-bawah walaupun kotak OCR-nya bertumpang tinggi: dua kata yang menempati rentang horizontal yang sama dianggap dua baris.
+- Tes dokumen lokal (dua PO vendor; hanya di `tests_local/`, tidak di repo) mengunci **struktur** secara persis: nomor item, jumlah baris, header, lajur Qty/Unit, dan penanda review. Ejaan teks scan dicek dengan toleransi OCR (≥90% mirip), karena ejaan bergantung pada model OCR yang bisa diatur. Dengan model latin, ada "0RDERED" (O/0 tertukar) dan "L OFFER" (strip hilang). Itu typo yang dikoreksi pengguna, bukan baris atau kolom yang hilang.
+- Tata letak header bertingkat dirapatkan seperti cetakannya (v2.8). Di scan, header bisa keluar sebagai 3 pita: label grup, pita tipis berisi label yang posisinya di tengah vertikal, dan sub-label. Slot kosong di pita itu bukan sel. Kalau dibiarkan, browser/Excel menggeser label berikutnya ke slot kosong itu. Sekarang label tiap kolom ditumpuk dari atas, sel grup tetap colspan, dan label terakhir kolom memanjang sampai baris header terbawah. Teks header rata (`headers`) tidak berubah. Header digital yang sudah rapat dibiarkan persis.
+- Model OCR bisa diganti lewat env: `OCR_REC_LANG` (`en` | `latin` | `multi`) dan `OCR_USE_CLS` (`1` | `0`). Identitas cache ikut berubah. Default baru hanya dipilih berdasarkan perbandingan `ocr_dump.py --variants` pada scan asli yang punya versi digitalnya (kebenaran pasti).
+
+## Penanda kuning dari indikator visual halaman (v2.9, 2026-11-27)
+- Setiap indikator di panel "Pemeriksaan halaman" (area berwarna: cap, logo, anotasi) juga menandai kuning sel tabel yang ditimpanya, minimal 12% luas sel. Berlaku di halaman digital maupun scan, termasuk tabel informasi dokumen. Alasan baris: `visual_annotation_overlap`. Teks sel tidak pernah diubah.
+- Indikator mencatat `linked_cells`. Panel menulis "Sel terkait ditandai kuning di tabel N", atau "Teks ini berada di luar tabel ekstraksi" kalau area itu tidak mengenai tabel mana pun (misalnya kop surat).
+
+## Panel "Perlu diperiksa" selalu berisi alasan; kolom satuan tanpa header (v2.10, 2026-11-27)
+- Panel kuning tidak pernah tampil kosong lagi ("ada indikator" tanpa daftar). Penyebab sebelumnya: pengenalan struktur menandai tabel perlu diperiksa tanpa menulis alasan. Header ulangan (sama persis dengan header) dan total bertumpuk tadinya dianggap "tidak dikenal". Banner seksi selebar tabel (≥60%) kini dianggap pasti. Konteks yang memang ragu, hubungan induk/anak, dan teks lanjutan yang belum pasti selalu menulis alasan + lokasi. Frontend juga tidak menampilkan panel tanpa isi.
+- Satuan yang dicetak di lajurnya sendiri tanpa header (mis. "300 KGM" di bawah "Qty") tetap jadi kolom terpisah, supaya Qty tetap angka di Excel. **v2.11:** di tampilan, header kolom itu **kosong** seperti cetakannya, dan "Qty" hanya di atas angka. Header rata untuk Excel: "Qty unit" (tercatat di `derived_columns`). Header "Unit" karangan dan header dobel dihapus.
+- **v2.11:** judul seksi di antara baris item ("007 IMPA", "Chain Hoists Spur-gear") dianggap pasti kalau berupa teks pendek tanpa nominal uang. Baris item selalu punya angka di lajur lain, jadi judul seksi tidak mungkin baris item yang hilang. Judul yang dicetak mulai dari tepi kiri tabel tampil selebar tabel. Konteks yang tetap ragu (mis. ada nominal) diberi warna kuning di barisnya sendiri.
+- **v2.11:** setiap butir review yang menyebut baris/sel (`row_index`, `row_indices`, `cells`) juga mewarnai baris/sel itu kuning di tabel, jadi panel dan tabel selalu menunjuk tempat yang sama.
+
+## Tabel tanpa garis kolom: batas tabel dari geometri teks (v2.12, 2026-11-27)
+Kasus: packing list scan yang hanya punya 2 garis horizontal di atas/bawah header item. Diuji dengan rekaman OCR asli (`ocr_replay.py`) dan dikunci oleh tes sintetis `tests/test_borderless_packing_list_layout.py`.
+- **Celah lebar di header bukan pemisah tabel kalau ditembus teks.** Header hanya dipotong jadi dua tabel berdampingan kalau celahnya tidak dilewati teks badan tabel. Kalau ≥2 baris (dan ≥20% baris badan) menembus posisi potong, itu satu tabel dengan kolom deskripsi yang lebar. Sebelumnya header "Item No. | Description | Net Weight | Qty." terpotong dua, lalu blok info dokumen ("Vessel name | …") menang sebagai header palsu.
+- **Judul seksi sebelum item pertama** (mis. "SPARE PARTS …" di lajur deskripsi) jadi baris konteks, bukan bagian item pertama. Syaratnya, model baris tabel itu sendiri menunjukkan item selalu mulai dari baris nomornya: tidak ada baris lanjutan di atas nomor item mana pun, dan ≥2 item punya baris lanjutan di bawahnya. Teksnya juga harus berada di satu lajur teks lebar, tanpa nominal uang, dan paling banyak 3 baris. Hanya berlaku di scan.
+- **Keterangan di kiri header** ("Packing details:") bukan kolom kalau itu satu-satunya label yang berakhiran titik dua dan diikuti ≥3 label kolom. Teksnya disimpan sebagai konteks `table_caption`.
+- **Baris "Label: angka …"** ("Packing: 1 Colli … 0,8 Kg. Gross") adalah baris kunci–nilai, bukan header kolom.
+- **Akhir tabel:** kalau baris item yang sudah ditemukan tidak punya teks di kiri tepi tabel, baris yang punya label alfabet ≥8 pt di kiri tepi itu ("Sell-to Customer No. | …") memulai blok berikutnya. Tabel berhenti di situ, dan kode di baris itu tidak dianggap item.
+- **Dua label yang tergabung oleh OCR** ("Gross Weight Net Weight total" di atas "total kg." | "kg.") dipecah di celah kata yang jelas lebih lebar (≥4 pt dan ≥2× spasi kata biasa) di antara dua sub-label. Label grup asli ("ORDER QUANTITY" di atas "Requested | Approved") punya spasi normal dan tidak dipecah. Sub-label bertumpuk tidak dipecah antar kata yang berspasi normal ("total kg." tetap satu label).
+- Baris sub-label header yang sudah digabung ke label kolom tidak lagi muncul sebagai data baris pertama atau sebagai konteks.
+- Hasil di 12 PDF benchmark multitabel (digital + scan, OCR yang sama sebelum/sesudah): **0 perbedaan**. Mencoba membuang teks tabel lain dari konteks "setelah tabel" ternyata memicu langkah lain menempelkan teks itu ke sel, jadi dibatalkan. Duplikasi konteks itu tetap seperti sebelumnya.
+- Batasan yang diketahui: informasi dokumen di luar tabel pada scan (Customer No., IMO, dll.) tidak disimpan sebagai konteks halaman, sama seperti sebelumnya. Baris "Packing: 1 Colli" hanya tersimpan angkanya (`document_metric_evidence`).
+
+## Satu tabel tetap satu tabel; blok info bukan tabel (v2.13, 2026-11-27)
+Kasus: invoice scan dengan blok info di atas grid bergaris, dan grid zebra bergaris tipis (dummy campuran digital/scan). PDF asli tidak dibagikan, jadi dianalisis dari screenshot dan diuji dengan tiruan bertata letak sama (fiktif). Tiruan diuji dua cara: (a) OCR pengganti pada scan miring/bernoise, (b) "OCR sempurna", yaitu kata dan posisi dari versi digital dipasang ke gambar scan. Jalur (b) meniru model latin yang memisah kata dengan rapi. Hasilnya: 17 varian sama dengan versi digitalnya, 12 benchmark tidak berubah.
+- **Pemisahan tabel berdampingan butuh bukti lebih ketat.** (1) Celah tidak boleh dipakai sebagai pemisah kalau ada garis horizontal tercetak yang menutup seluruh celah kosong antara isi kiri dan isi kanan. Dicek dari garis vektor (digital) atau dari gambar (scan). Dua tabel berdampingan asli punya garis yang berhenti di tepinya masing-masing. (2) Kunci baris tabel mandiri yang berupa angka harus naik (1, 2, 3…). Angka yang tidak naik (10, 2, 12, 5) adalah kolom Qty dari tabel yang sama. Sebelumnya tabel "Line | Description | Qty | Unit | Condition" terbaca sebagai dua tabel.
+- **Baris berisi nilai dokumen bukan header kolom:** nomor dokumen bersegmen (CH-0000-26-01), tanggal, angka ≥5 digit, e-mail. Tahun saja (2026) tetap boleh jadi label. Sebelumnya blok "M/V… | Invoice No CH-…" jadi header tabel palsu yang menelan baris item.
+- **Tabel teks yang headernya jauh di atas grid bergaris** (lebih dari 1,5× tinggi header) **tapi ≥50% barisnya di dalam grid** menjadi alternatif review. Grid bergaris yang dipublikasikan. Header yang menempel di atas grid tetap dianggap header grid itu.
+- **Teks deskripsi biasa tidak memecah kolom.** Kata dalam satu run hanya bisa jadi awal kolom baru kalau dipisah celah ≥3,5 pt dan ≥0,35× tinggi kata (lebih lebar dari spasi). Sebelumnya "Item description" bisa terpecah jadi "Item" | "description", dan ini juga terjadi di PDF digital tanpa garis.
+- Versi cache hasil dinaikkan ke 22 (v2.14: 23). Revisi v2.12 lupa menaikkannya, sehingga web app masih menampilkan hasil PO lama dari cache. **Setiap perubahan mesin ekstraksi wajib menaikkan `_CACHE_VERSION` di `backend/cache/document_result_cache.py`.**
+- Tes: `tests/test_scan_table_shape_v2_13.py`.
+
+## Tepi kertas, bingkai, dan pinggiran scan bukan tabel (v2.14, 2026-11-27)
+Kasus: dummy campuran digital/scan. Halaman 4 ("PURCHASE ORDER - CONTINUED") membuat seluruh teks judul masuk ke header tabel, muncul kolom kosong di kiri, dan tabelnya dilabeli "informasi dokumen". Akar masalahnya: kertas pada scan sedikit bergeser di alas pemindai, sehingga **bayangan tepi kertas membentuk kotak di sekeliling seluruh isi halaman**. Detektor grid hanya mengambil kontur terluar, jadi kotak kertas dianggap tabel dan tabel asli di dalamnya tertutup. Di halaman 2 (tabel pendek) kotak itu ditolak, tapi grid aslinya tetap tidak terlihat dan jatuh ke jalur teks. Itu penyebab asli tabel zebra terpotong dua di v2.13. Dibuktikan dengan tiruan bertata letak sama yang menghasilkan kesalahan persis sama, lalu diperbaiki.
+- **Bingkai = kotak yang garisnya sendiri bukan grid** (diukur dari piksel komponennya sendiri, bukan semua garis di dalam kotaknya) dan mengurung grid lain yang terpisah jelas (berjarak ≥0,8% sisi pada kedua sisi satu sumbu). Bingkai dibuang dan grid di dalamnya yang dibaca. Bingkai tabel yang terlepas beberapa piksel dari garis dalamnya tidak memenuhi syarat jarak itu, jadi tetap diperlakukan seperti dulu.
+- **Pinggiran scan bukan tabel:** komponen bukan grid yang tidak mengurung grid lalu (a) hanya menumpuk sebagian grid asli, atau (b) menempel ke tepi gambar (tepi meja/pemindai), dibuang. Region yang sama tidak boleh muncul dua kali.
+- **Pelurusan perspektif hanya kalau keempat sudut kertas terlihat.** Sudut di tepi gambar berarti area terang menyambung ke tepi gambar (kertas terpotong, atau jalur putih dari rotasi sebelumnya), bukan sudut kertas. Pelurusan ke titik itu malah membengkokkan halaman. Hasil OCR di cache yang tersimpan dengan pelurusan yang kini ditolak dibaca ulang (hanya halaman itu). `ocr_replay.py` tetap memutar rekaman apa adanya.
+- **Halaman hasil pelurusan dibuat pada resolusi scan aslinya** (maks. 240 DPI) supaya garis tipis tidak hilang. Gambar tabel untuk konsumen yang memakai koordinat piksel OCR tetap pada resolusi OCR.
+- **Celah teks tidak pernah memindahkan atau membuang garis kolom tercetak.** Celah kata yang berisi garis kolom fisik bukan bukti kolom baru. Tebakan dari celah hanya boleh menambah kolom di tempat yang tidak bergaris. Tes lama `test_ocr_gap_column_inference_recovers_repeated_missing_lanes` disesuaikan: jumlah kolom tetap 3, tapi batas kedua tetap di garis tercetak (x=50), tidak dipindah ke tengah celah.
+- **Baris yang nomornya tidak terbaca OCR** (angka kecil seperti "1" sering terlewat) tetap jadi baris sendiri kalau kolom lainnya lengkap (≥60% kolom terisi, ada nilai berangka, nilai terakhir berangka) dan posisinya di dalam deretan item bernomor. Baris itu ditandai kuning (`identifier_not_read`). Sebelumnya baris itu tergabung ke baris berikutnya ("MT-0101 MT-0102").
+- Uji: matriks 10 gaya tabel × 8 kondisi scan (tanpa alas, alas terang/gelap, bayangan tepi tegas, foto di meja, kertas sebagian keluar gambar, kertas bergeser, bingkai panel tercetak) dengan "OCR sempurna": 80/80 identik dengan digital (kode lama: 31/80). Scan miring 0,5° dengan OCR pengganti: semua struktur benar. Sisa perbedaan hanya angka satu digit yang tidak dikembalikan OCR pengganti. 12 benchmark: satu perubahan, yaitu perbaikan baris tergabung di `04_zebra_two_scan`. Tes: `tests/test_scan_frames_v2_14.py`.
+
+## Audit scan vs digital dengan model OCR PP-OCRv5 resmi (v2.15, 2026-11-27)
+Keluhan: hasil scan berbeda dari digital. Ada teks bukan tabel yang terekstrak, dan satu tabel 10 baris bisa terbelah jadi dua (1–5 dan 6–10). Audit memakai model deteksi teks yang identik bit-per-bit dengan produksi (`ch_PP-OCRv5_det_mobile`, SHA256 `4d97c44a…`, dari paket PyPI `onnxocr`) dan pengenal PP-OCRv5 resmi (versi `ch`; model latin produksi tidak tersedia di sandbox). Korpus: 15 dokumen fiktif dengan kunci jawaban (invoice, PO tanpa garis, DN zebra, quotation bersesi, statement 22 baris, surat tanpa tabel, formulir, tabel 2 halaman, dua tabel, header dua baris, serta uji ketahanan: garis putus, stempel, baris tinggi, baris catatan, zebra 24 baris) × 6 kondisi (digital, 200 DPI, 150 DPI miring, miring berlawanan, alas pemindai, terbalik 180°). Kode lama: 25/90 lulus. v2.15: semua struktur benar, kecuali header grid info formulir di scan (lihat bawah). Sisanya typo OCR model `ch` ("Qty"→"aty").
+- **Arah teks diputuskan per halaman, tidak pernah per baris.** Pengklasifikasi arah per baris membalik kata pendek di header tebal/berarsir ("Hours"→"SInOH", "Net kg"→"6y10N") dan **angka satu digit (6→9)**, sehingga header rusak, kolom tergabung, dan tabel terbelah. Sekarang OCR selalu berjalan tanpa pembalikan per baris. Model cls hanya memberi suara: halaman dibalik 180° kalau ≥60% lebar baris yang yakin (skor ≥0,9) bilang terbalik, atau, tanpa suara yang bisa dipakai, kalau bacaan tegak jelas buruk (median keyakinan <0,8) dan bacaan terbalik ≥0,08 lebih baik. Halaman terbalik memakai mekanisme halaman virtual yang sama dengan pelurusan perspektif. Posisi sumber tetap dipetakan ke halaman asli. Identitas cache OCR menjadi `…-pageorient`, sehingga hasil OCR lama dibaca ulang sekali.
+- **Halaman virtual memakai gambar tabel dalam bingkai yang sama dengan kata-katanya** (sebelumnya gambar mentah yang belum diluruskan).
+- **Grid yang terpotong oleh garis vertikal pudar/putus disambung kembali** kalau tepi kiri-kanan dan semua garis kolomnya sama dan celahnya ≤1,5× tinggi baris (maks. 6% tinggi halaman). Ini penyebab nyata "1 tabel jadi 2" (uji: 20 baris → 10+10).
+- **Sub-label satuan tanpa huruf** ("(%)", "°", "$", "‰") ikut ke header ("Moisture (%)"), di digital maupun scan.
+- **Tabel tanpa garis dengan ≤2 kolom dan ≤1 baris bukan tabel** (kop surat "PT … | LETTER", pasangan label–nilai). Tabel satu baris yang lebar tetap ada.
+- **Batasan:** di scan, baris header grid info yang hanya dibedakan dengan huruf tebal (tanpa arsiran) tetap jadi baris pertama, bukan header. Tebal goresan sudah diukur, tapi pada scan 150–200 DPI beda huruf tebal dan biasa hanya ±9% di tengah noise, terlalu lemah untuk dipakai tanpa risiko mengangkat baris data. Data tidak hilang.
+- Tes: `tests/test_page_orientation_v2_15.py`. Tiruan mesin OCR di `tests/test_ocr_pipeline.py` kini menerima argumen tambahan (RapidOCR asli menerima `use_cls`).
+
+## Word (.docx) dan gambar (PNG/JPG) bisa diekstrak (v2.20, 2026-11-30)
+Permintaan: selain PDF, tabel di file Word dan gambar juga bisa diekstrak. Formatnya dibuat secukupnya: .docx, .png, .jpg/.jpeg.
+- **Semua diubah ke PDF dulu, di server** (`POST /api/documents/convert`, `backend/engine/document_conversion.py`). Browser mengunggah file aslinya, menerima PDF, lalu menjalankan alur PDF yang sudah ada: pratinjau PDF.js, ekstraksi, Riwayat, dan ekspor. Mesin ekstraksi tidak perlu tahu asal filenya.
+  - Ada alternatif membaca tabel Word langsung dari XML-nya. Itu tidak dipilih: pratinjau dan Riwayat tetap butuh PDF, gambar yang ditempel di Word tidak akan terbaca, dan akan ada dua mesin yang hasilnya bisa berbeda.
+- **Word → PDF lewat LibreOffice headless** (`libreoffice-writer-nogui` di image, tanpa Java/X11; font Carlito/Caladea/Liberation sebagai pengganti Calibri/Cambria/Arial/Times).
+  - Tiap konversi memakai profil sementara sendiri, punya batas waktu (`DOCUFLOW_DOCX_TIMEOUT_SECONDS`, default 180), dan jumlah konversi serentak mengikuti CPU (cores/4, 1–4).
+  - Hasilnya PDF digital dengan teks dan garis asli. Tabel bergaris Word terbaca persis tanpa OCR (tes: 2 tabel invoice rekaan, sama persis dengan isinya).
+  - .doc lama dan .docx bersandi ditolak dengan pesan cara memperbaikinya.
+  - Laptop tanpa LibreOffice: .docx ditolak (HTTP 503) dengan pesan jelas, dan footer aplikasi menyebutnya. `/api/health` → `formats.docx` menunjukkan ketersediaannya.
+- **Gambar → PDF satu halaman** (Pillow + PyMuPDF). Halaman tanpa teks digital, jadi masuk jalur scan: orientasi, pelurusan, OCR, dan grid raster.
+  - Ukuran halaman menentukan resolusi OCR:
+    - DPI dari file dipercaya kalau 100–1200 (hasil scanner).
+    - Gambar seukuran layar (≤1600 px) dianggap 96 DPI, sehingga teks layar diperbesar sebelum OCR.
+    - Selain itu gambar dianggap selebar kertas A4 (sisi pendek / 8,27 inci). Foto HP umumnya menulis 72 DPI, yang tidak berarti apa-apa tentang kertasnya.
+  - JPEG disisipkan apa adanya tanpa encode ulang. Rotasi EXIF (foto HP) diterapkan. PNG transparan diberi latar putih.
+  - Isi file yang tidak sesuai ekstensinya ditolak (HTTP 422).
+- **PDF hasil konversi deterministik**: metadata tanggal dibuang dan trailer /ID diturunkan dari SHA-256 file asli. File yang sama selalu menghasilkan PDF dengan SHA-256 yang sama, jadi cache hasil kena dan entri Riwayat tergantikan, tidak dobel.
+- **Nama file asli dipertahankan di UI** ("invoice.docx"), padahal isinya PDF.
+  - File hasil konversi bertipe `application/pdf`; itu penandanya.
+  - Unggahan ekstraksi diberi nama `.pdf`.
+  - Nama ekspor membuang ekstensi .pdf/.docx/.png/.jpg.
+  - Lencana kartu menunjukkan PDF/DOCX/PNG/JPG.
+  - Riwayat menyimpan PDF hasil konversi dengan nama asli.
+- **Ditemukan dan diperbaiki saat menguji gambar (mesin scan, berlaku juga untuk PDF scan):**
+  - **Teks yang bertumpuk di posisi x yang sama bukan garis kolom.** Pada tabel bergaris, deteksi garis vertikal menjumlahkan semua piksel vertikal per kolom piksel. Coretan huruf yang sama di setiap baris (angka "1".."8" di "Barang contoh N", atau batang "g" di kata yang sama) terjumlah setinggi garis, sehingga kolom Deskripsi terbelah dua. Aturan baru (`_drop_stacked_glyph_columns`) mempertahankan calon garis hanya kalau ia menyambung hampir satu baris penuh, atau mengisi ≥80% pita antarbaris yang dilewatinya. Tabel tanpa garis horizontal tidak disentuh. Hasilnya: 7 variasi gambar (scan 300/200 DPI, foto HP, foto berotasi EXIF, screenshot besar/kecil/transparan) sel per sel sama dengan hasil digital, padahal sebelumnya semuanya salah kolom.
+  - **Judul tebal di bawah baris teks biasa tetap judul.** "Daftar Barang" (tebal) tepat di bawah "INVOICE No. …" (biasa) sebelumnya dianggap baris terakhir paragraf, karena ukuran dan tepi kirinya sama. Di halaman digital, beda ketebalan kini menandai judul. Scan tidak punya info font, jadi aturannya tidak berubah untuk scan.
+  - `_CACHE_VERSION` naik ke 28 (lalu 29, lihat poin berikut).
+- **Tabel teks dengan header berlatar warna terbaca utuh** (kasus contoh pengguna: "C. Ringkasan dan Tindak Lanjut", 3 kolom, tanpa garis, header abu-abu). Masalah yang sama juga terjadi di PDF digital, jadi ini bukan masalah OCR. Ada tiga penyebab:
+  1. **Latar header belum diakui sebagai penanda.** Sejak v2.17, tabel tanpa garis yang barisnya diawali teks biasa butuh bukti bahwa itu tabel, yaitu garis di bawah header. Pita berwarna di belakang header kini juga diakui (`_shaded_band_behind_header`). Di halaman digital dibaca dari bentuk isi (fill) vektor; di scan/gambar dari raster, dengan syarat latar header ≥10 tingkat abu lebih gelap daripada latar baris pertama di ≥90% lebarnya. Pita harus berhenti sebelum baris data, jadi kotak berlatar di belakang seluruh blok tidak dihitung. Syarat v2.17 lainnya tetap berlaku: label pendek tanpa titik dua, jarak baris teratur, dan tidak ada garis di antara baris.
+  2. **Tiap baris teks dianggap header tabel baru**, sehingga wilayah tabel terpotong setelah satu baris. Ini berlaku untuk tabel ≥3 kolom; tabel 2 kolom v2.17 tidak kena karena baris 2-run tidak memotong. Sekarang, di bawah header yang punya penanda (garis atau latar), baris yang tepat jatuh di kolom-kolom header itu dan tidak punya penanda sendiri adalah baris data (`_header_printed_mark`, `_runs_on_header_lanes`). Baris pertama tabel harus mulai di kolom pertama, dan tiap run jatuh di kolomnya sendiri.
+  3. **Baris terakhir dari OCR digabung jadi satu sel** ("Dalam kondisi terkendali Lanjutkan monitoring"). Aturan penyambung teks terlipat (wrapped continuation) ikut berjalan pada baris itu sendiri, karena baris tanpa nomor yang berisi dua teks panjang terlihat seperti lipatan. Untuk baris tabel teks, baris itu sendiri kini tidak lagi diperlakukan sebagai lipatan.
+  - Penyesuaian kecil:
+    - Tabel berhenti di jarak baris yang tiba-tiba >1,4× lebih lebar, sehingga baris tanda tangan "Disusun oleh … / Diperiksa oleh …" tidak ikut.
+    - Batas "jarak baris ≥1,5× tinggi teks" (pembeda blok satu spasi) untuk halaman OCR menjadi 1,1× tinggi kotak OCR. Kotak OCR sekitar 1,6–1,8× ukuran huruf, sedangkan kotak digital sekitar 1,2×. Dengan angka lama, tabel yang sama lolos di digital tapi ditolak di scan. Teks satu spasi tetap di bawah kedua batas.
+  - Hasil:
+    - Gambar contoh pengguna, tiruan digital, dan tiruan scan 200 DPI sama-sama menghasilkan tabel C 3×3 yang benar.
+    - Korpus 90, matriks 80, 12 benchmark, 126 PDF digital, dan 12 tiruan scan v2.17/v2.18 identik.
+    - Tes `tests/test_shaded_header_tables_v2_20.py` mencakup kasus positif dan kasus yang harus tetap bukan tabel: tanpa penanda, satu spasi, kotak berlatar di belakang semua baris, pasangan label: nilai, serta pengukuran raster.
+  - `_CACHE_VERSION` naik ke 29.
+- **Perbaikan kecil lain:**
+  - Tutup detail Riwayat yang terpanggil dua kali bersamaan (klik kembali lalu langsung pindah tab) tidak lagi error. Ini bug v2.19.
+  - Progres gabungan Multi-document tetap jalan kalau satu dokumen gagal dibuka atau gagal diubah.
+- **Verifikasi:**
+  - Korpus 90 varian, matriks 80 scan, 12 benchmark, dan 126 PDF digital (termasuk judul) identik dengan v2.19.
+  - E2E Chrome 19/19: Word di Single, foto JPG di Single, file tidak didukung, Multi campuran PDF + Word + PNG + PNG rusak, ekspor gabungan dengan nama sheet dari nama file, Riwayat menyimpan dan membuka Word dengan pratinjau, Word yang sama tidak dobel.
+  - Docker build memanggil `docker/smoke_convert.py`, jadi build gagal kalau konversi tidak jalan. Image belum dibangun di sandbox karena registry Docker tidak terjangkau. Nama paket Debian bookworm sudah diperiksa.
+- **Batasan:**
+  - Foto HP yang miring perspektif, gelap, atau kertasnya melengkung belum diluruskan; ini kandidat tahap berikutnya.
+  - HEIC, TIFF, WEBP, .doc, dan Excel belum didukung.
+  - Font Word yang tidak ada di server diganti, sehingga tata letak bisa sedikit bergeser.
+- Tes: `tests/test_document_conversion_v2_20.py` (17 tes, termasuk tes garis-kolom yang gagal tanpa perbaikan), `tests/test_shaded_header_tables_v2_20.py` dan `tests/frontend_document_input.test.mjs`.
+
+## Riwayat 24 jam, panduan pengguna, README untuk tim IT (v2.19, 2026-11-28)
+Permintaan: halaman Riwayat di sebelah Multi-document. Dokumen yang sudah diekstrak bisa dibuka lagi selama 24 jam lalu hilang sendiri, dan bisa dihapus lebih cepat. Tampilan detail cukup satu panel; halaman digital dan scan tidak dipisah jadi dua. Ditambah panduan singkat untuk pengguna dan README yang menjelaskan aplikasi ke tim IT.
+- **Riwayat disimpan di browser (IndexedDB `docuflow-history`), bukan di server.** Isinya PDF, hasil ekstraksi, dan koreksi pengguna (nama tabel, sel, saran OCR yang diterima).
+  - Alasannya: server tetap tidak menyimpan dokumen rahasia lebih lama dari proses dan cache, PDF bisa dipratinjau tanpa upload ulang, dan tidak perlu akun.
+  - Konsekuensi: riwayat per browser. PC yang dipakai bersama (satu akun Windows) berbagi riwayat, dan riwayat tidak pindah ke PC lain.
+- **Aturan simpan:**
+  - Umur 24 jam dihitung dari ekstraksi. Membuka atau mengoreksi tidak memperpanjangnya.
+  - Ekstraksi ulang file yang sama menggantikan entri lama. Kuncinya SHA-256 PDF dari server; kalau tidak ada, nama + ukuran + tanggal file.
+  - Ekstraksi yang gagal tidak disimpan.
+  - Koreksi disimpan otomatis 0,7 detik setelah perubahan terakhir dan saat tab ditutup. Pemicunya event `docuflow:table-edited`, dikirim tiap kali sel/header dikomit, saran OCR diterima, atau tabel diganti nama.
+  - Entri kedaluwarsa dibuang saat aplikasi dibuka dan setiap menit.
+- **Tampilan:**
+  - Tab "Riwayat" dengan lencana jumlah.
+  - Daftar berisi nama, sumber (Single/Multi), waktu, halaman/tabel, digital/scan, status tinjau, sisa waktu, dan aksi Buka/Ekspor/Hapus. Ada pencarian dan "Hapus semua" dengan konfirmasi dua langkah.
+  - Detail memakai kartu dokumen yang sama dengan Multi-document: pratinjau, chip halaman yang menandai digital/scan, tabel yang bisa dikoreksi, serta ekspor Excel/CSV semua halaman. Tidak ada ekstraksi ulang.
+  - Membuka Riwayat tidak membuang pekerjaan Single/Multi yang sedang tampil.
+- **Hapus juga di server.**
+  - `DELETE /api/documents/cache/{sha256}` menghapus cache hasil (dengan dan tanpa OCR) dan cache OCR per halaman milik sesi itu.
+  - `DELETE /api/documents/inspect/jobs/{id}/result` dipanggil otomatis begitu hasil job diambil, jadi hasil job tidak menunggu TTL 1 jam.
+  - Payload hasil kini membawa `document_sha256`.
+  - Karena hanya level route yang berubah dan hasil mesin tetap, `_CACHE_VERSION` tidak naik.
+- **Umur cache server disamakan jadi 24 jam** (`DOCUFLOW_CACHE_MAX_AGE_SECONDS` 259200 → 86400; cache OCR 72 → 24 jam). Ini menggantikan "72 jam" di entri v2.16. Tujuannya agar tidak ada sisa di server yang lebih tua dari riwayat di browser.
+- **Panduan pengguna** ada di tombol "? Panduan" (dialog, bisa dicetak) dan di `docs/PANDUAN_PENGGUNA.md`; isinya harus dijaga sama. Isinya:
+  - arti tanda kuning;
+  - cara koreksi sel dan ganti nama tabel;
+  - ekspor dan Riwayat;
+  - batasan: tulisan tangan, angka tertutup stempel, tabel 2 kolom yang sama sekali tanpa garis.
+- **README ditulis ulang untuk tim IT:**
+  - apa aplikasinya;
+  - fitur;
+  - alur kerja;
+  - struktur folder;
+  - retensi data;
+  - cara jalan lokal dan Docker;
+  - konfigurasi;
+  - keamanan, termasuk "tanpa login → hanya jaringan kantor/VPN";
+  - aturan mengubah mesin;
+  - batasan.
+- Tes:
+  - `tests/test_history_server_side_v2_19.py`: sha di payload, hapus hasil job, hapus cache → ekstraksi ulang segar, validasi id dan CSRF, cache OCR per sesi, default 24 jam.
+  - `tests/frontend_history.test.mjs`: simpan/ganti, kedaluwarsa, koreksi tidak memperpanjang umur, kunci tanpa sha, format sisa waktu.
+  - E2E di Chrome untuk alur single → riwayat → koreksi → buka ulang → ekspor → multi → hapus.
+
+## Nama tabel, ekspor semua halaman/dokumen, angka terlewat tidak lagi diam (v2.18, 2026-11-28)
+- **Nama tabel tidak pernah dikarang.** Urutannya:
+  1. nama yang diubah manual oleh pengguna;
+  2. judul yang tercetak tepat di atas tabel (`table_titles.py`, sama untuk digital dan scan);
+  3. untuk tabel lanjutan, judul tabel yang sama di halaman sebelumnya (`table_title_source: "continued"`);
+  4. nama kolomnya ("Kolom: No, Kode, Barang, …").
+
+  Baris di atas tabel diterima sebagai judul hanya kalau: paling dekat (≤2,5× tinggi baris, minimal 12 pt), tidak ada tabel lain di antaranya, mulai di kiri/tengah tabel, 1–12 kata, sebagian besar huruf, diawali huruf besar/angka, angka hanya sebagai penomoran ("A.", "2)", "Tabel 3"), bukan "Label: nilai" atau "Label     nilai", bukan subjudul dengan "|", bukan kalimat, dan bukan baris terakhir paragraf yang kalimatnya belum selesai. Akibatnya "Shipment SHP-2026-77", "Member No KC-000123", "Valid until 31 Dec 2026" dan "Supplier  PT Contoh Abadi" yang sempat lolos di korpus kini ditolak.
+  - Di korpus (17 PDF digital + 73 scan) hanya judul asli yang terbaca, dan digital/scan konsisten.
+  - UI: "Tabel 1 · A. Tiket Berdasarkan Kategori · 5 baris · halaman 6" + label sumber (dari dokumen / lanjutan / dari nama kolom / diubah manual) + tombol ✎ untuk mengganti nama (kosongkan untuk kembali otomatis). Nama manual ikut ke semua ekspor.
+- **Ekspor semua.**
+  - Single PDF: tombol "Ekspor semua halaman" di panel klasifikasi. Excel berisi sheet "Daftar Isi" plus satu sheet per halaman yang punya tabel. Halaman tanpa tabel tidak dibuatkan sheet, tapi dicatat di Daftar Isi dengan alasannya.
+  - Multi-document: "Ekspor hasil gabungan" kini menghasilkan satu sheet per dokumen. Nama sheet = nama file tanpa .pdf, karena judul cetak seperti "PURCHASE ORDER" akan sama di banyak dokumen. Isinya semua tabel dari semua halaman dokumen itu, masing-masing berlabel "Hal. N · Tabel M · nama". Dokumen tanpa tabel tetap dapat sheet berisi keterangan.
+  - Isi tiap sheet: judul, keterangan (halaman · baris · asal nama), header bergaris, data, lalu 2 baris kosong. Angka menjadi angka Excel dengan aturan separator yang sama seperti ekspor tata letak.
+  - Daftar Isi berisi tautan ke tiap sheet dan langsung ke tiap tabel.
+  - Nama sheet aman untuk Excel (≤31 karakter, tanpa `[]:*?/\`, unik, tidak bentrok dengan "Daftar Isi").
+  - CSV: satu file per halaman/dokumen dengan susunan yang sama. Kalau lebih dari satu file, diunduh sebagai ZIP plus "Daftar Isi.csv".
+  - Excel dibuat backend (`/api/documents/export/workbook`, `book_xlsx.py`) dari tabel yang dipegang browser, jadi koreksi dan nama manual ikut. Batas per permintaan sama dengan ekspor lama (32 MB, 500 ribu sel); kalau lewat, pengguna diarahkan ke ekspor per halaman atau CSV.
+  - Ekspor per halaman yang lama tidak berubah.
+- **Angka yang terlewat OCR tidak lagi diam.** Kasus pemicunya: di tiruan scan, angka "8" sendirian di kolom "Servis" tidak terbaca dan selnya kosong tanpa tanda.
+  - `_recover_empty_cells_by_crop` kini juga jalan untuk tabel tanpa garis: kotak sel diambil dari batas kolom × pita baris.
+  - Potongan dipersempit ke tinta yang ada.
+  - Satu karakter diterima hanya sebagai digit di kolom angka (keyakinan ≥0,9).
+  - Kalau area sel benar-benar kertas kosong, sel dibiarkan (memang kosong).
+  - Kalau ada tinta tapi tidak terbaca, sel ditandai untuk diperiksa (`empty_cell_in_numeric_column`).
+  - Nilai yang terbaca ulang selalu ditandai `cell_recovered_by_crop_ocr`.
+  - Hasil: benchmark 01 kini mendapat "1" yang dulu kosong. Di korpus muncul 6 tanda baru, semuanya angka Qty yang memang tertutup stempel atau terlewat OCR.
+- Verifikasi:
+  - Tes browser (Chrome) pada aplikasi berjalan: judul tampil, ganti nama tersimpan, ekspor Excel/CSV/ZIP untuk single dan multi menghasilkan sheet/file yang benar.
+  - Workbook dibuka dan dirender untuk diperiksa kerapiannya.
+  - Korpus, matriks dan PDF digital identik dengan v2.17 (judul tidak mengubah isi tabel).
+  - `_CACHE_VERSION` naik ke 27.
+- Tes: `tests/test_table_titles_and_book_export_v2_18.py` (16) dan 4 tes JS baru di `tests/frontend_table_interactions.test.mjs`.
+
+## Semua tabel di halaman ikut terbaca, termasuk tabel 2 kolom (v2.17, 2026-11-28)
+Dua keluhan scan, direproduksi dengan tiruan fiktif dari screenshot (PDF asli tidak dibagikan). Keduanya ternyata juga terjadi di jalur digital, jadi akarnya di logika bersama, bukan di OCR.
+- **Tabel 2 kolom tanpa garis tidak terdeteksi** ("C. Ringkasan: Indikator | Hasil" di bawah tabel "Pergerakan Barang"). Jalur geometri hanya menerima baris tabel yang diawali kode/nomor (SP-001, 1, 2 …), atau tabel ≥3 kolom dengan kolom angka. Tabel 2 kolom yang barisnya diawali teks biasa ("Total SKU dipantau | 6 SKU") tidak punya jangkar, jadi selalu terlewat. Inilah sebabnya halaman lain yang tabel keduanya punya kode/nomor atau ≥3 kolom terbaca 2 tabel, sedangkan halaman ini tidak. Aturan baru (`header_is_ruled_table_head`) berlaku untuk jumlah kolom berapa pun. Baris yang sejajar dengan label header diterima sebagai tabel kalau:
+  - label header pendek (≤5 kata, tanpa titik dua);
+  - ada satu garis cetak di bawah header yang melintasi semua label (dibaca dari gambar vektor untuk PDF digital, dari raster untuk scan);
+  - tidak ada garis di antara baris data (kalau ada, itu tabel bergaris yang punya detektor sendiri; tanpa syarat ini, satu baris di dalam grid sempat terbaca sebagai header tabel baru);
+  - jarak antarbaris teratur dan berjarak (≥1,5× tinggi teks). Blok alamat satu spasi di bawah "Bill To | Ship To" bukan baris tabel.
+- **Tabel ringkasan terpisah ikut ditempel ke tabel item.** "Subtotal / PPN 11% / TOTAL" di tabel "Ringkasan | Nilai (Rp)" yang terpisah dianggap total lepas karena posisinya di bawah tabel item, lalu disalin ke footer tabel item. "Pengiriman" tidak ikut karena labelnya bukan kata kunci total, dan isinya jadi tampil dua kali. Sekarang nilai yang berada di dalam baris tabel lain adalah milik tabel itu dan tidak dijadikan footer tabel item. `_summary_blocks_as_tables` juga membuang footer yang sudah ada di tabel lain walaupun sisanya kurang dari 2.
+- Verifikasi: 12 tiruan (2 digital, 10 scan: 150/200 DPI, miring 0,4°, di atas alas scanner, OCR PP-OCRv5 asli) semuanya menghasilkan 2 tabel dengan isi benar. Korpus 90 varian, matriks 80 scan, 12 benchmark dan 27 PDF digital identik dengan v2.16. `_CACHE_VERSION` naik ke 26.
+- Tes: `tests/test_ruled_header_tables_v2_17.py`. Dua tes gagal di v2.16 dan lulus di v2.17. Dua tes lainnya menjaga agar teks sejajar tanpa garis dan blok satu spasi tetap bukan tabel.
+
+## Tanpa batas tetap: semua menyesuaikan mesin (v2.16, 2026-11-27)
+Permintaan: tidak ada batas tetap; DocuFlow menyesuaikan diri dengan server atau laptop yang menjalankannya, dan kalau bisa koneksi cepat juga berpengaruh. Perubahan sumber daya tidak mengubah hasil (12 benchmark, matriks 80 scan, korpus 90 varian dengan OCR baru dan 1 thread ONNX: identik dengan v2.15). Satu perbaikan ekstraksi ikut masuk (kop surat, lihat bawah), jadi `_CACHE_VERSION` naik ke 25.
+- **Ukuran upload tidak dibatasi** (`MAX_UPLOAD_MB=0`). Upload hanya ditolak (HTTP 507) kalau disk tidak cukup: ruang bebas dikurangi `UPLOAD_MIN_FREE_DISK_MB` dan upload lain yang sedang disimpan. Reservasi memakai ukuran file sebenarnya (Starlette sudah tahu ukurannya); kalau ukuran tidak diketahui, disk dicek ulang tiap 32 MB. Nginx `client_max_body_size 0`. Angka positif tetap bisa dipakai sebagai batas sengaja.
+- **Jumlah halaman tidak dibatasi** (`MAX_PDF_PAGES=0`).
+- **Halaman scan tidak pernah gagal hanya karena antre** (`OCR_SLOT_WAIT_TIMEOUT_SECONDS=0`, dulu 900 detik). Supaya antrean tidak bisa macet selamanya: kalau kapasitas 0 (RAM dipakai program lain) dan tidak ada pekerjaan DocuFlow yang sedang jalan, item terdepan tetap dijalankan sendirian setelah 30 detik. Di bawah tekanan RAM, kerja tetap maju satu per satu, tidak gagal. Batas waktu angka positif masih didukung.
+- **Thread ONNX per halaman OCR otomatis** (`OCR_INTRA_OP_THREADS=auto`, dulu tetap 2): 1 di 1–3 core, 2 di 4–11, 3 di 12–15, 4 di 16+. Semua inferensi berbagi satu mesin, jadi nilai ini dipilih sekali per proses. Di mesin 2 core, angka tetap 2 dulu membuat hanya 1 halaman diproses sekaligus; sekarang 2.
+- **Worker dokumen dihitung dari CPU saja.** Dulu juga dari RAM bebas saat start, sehingga laptop yang baru dinyalakan dengan browser terbuka terkunci di 1 worker sampai restart. RAM sekarang hanya dicek langsung sebelum tiap dokumen masuk (sudah ada di scheduler). Jumlah core memakai deteksi yang menghormati batas container (cgroup/affinity), bukan `os.cpu_count()`.
+- **Satu dokumen bisa tumbuh kembali ke seluruh mesin.** Pool OCR per dokumen kini seluas plafon perangkat keras, bukan bagian saat dokumen mulai. Kalau dokumen lain selesai, dokumen yang masih jalan memakai slot yang dilepas. Jendela halaman yang dirender tetap mengikuti jatah langsung, jadi RAM tetap terjaga.
+- **Antrean tanpa batas, dan tiap job tahu posisinya.** `backend/runtime/job_queue.py` mencatat job yang menunggu/jalan. Job menunggu menerima `queue_position`, dan UI menampilkan "Menunggu giliran ekstraksi · antrean ke-N". Setiap 60 detik TTL job yang masih hidup diperpanjang, jadi antrean panjang tidak membuat job kedaluwarsa sebelum jalan.
+- **Ukuran cache mengikuti disk:** 5% ruang yang tersedia untuk cache (minimal 512 MB hasil / 256 MB OCR, tapi tidak pernah memakan cadangan ruang bebas). Batas umur (24 jam idle / 72 jam) tetap. `DOCUFLOW_CACHE_MAX_MB` / `DOCUFLOW_OCR_CACHE_MAX_MB` berupa angka = batas tetap.
+- **Pengaruh koneksi internet:** OCR dan ekstraksi jalan di CPU server, jadi koneksi cepat tidak membuat ekstraksi itu sendiri lebih cepat. Yang dipengaruhi koneksi: (1) waktu upload; (2) unduhan hasil, yang kini dikompresi gzip oleh backend (sebelumnya hanya oleh Nginx di Docker, tidak di `npm run dev`); (3) frekuensi polling progress yang mengikuti waktu bolak-balik terukur dan Network Information API: cepat/LAN ±300 ms, lambat atau hemat data 1,5–3 detik, maksimal 5 detik. Gangguan jaringan ditunggu sampai 3 menit dengan jeda bertambah, tidak langsung menggagalkan job panjang.
+- **Startup mencatat nilai yang dipakai**, misalnya `DocuFlow resources: adaptive (cpu_cores=8, document_workers=4, ocr_threads_per_page=2); no fixed caps`. `.env` lama yang masih berisi `MAX_UPLOAD_MB=50`, `MAX_PDF_PAGES=300`, `OCR_INTRA_OP_THREADS=2`, `OCR_SLOT_WAIT_TIMEOUT_SECONDS=900`, atau `DOCUFLOW_CACHE_MAX_MB=512` tetap berlaku sebagai batas sengaja dan tercantum di log itu. Hapus baris tersebut untuk mode otomatis penuh. `/api/health` → `resources` menampilkan kapasitas saat ini dan antrean.
+- **`OCR_MODEL_TIER=server` tidak disarankan** untuk dokumen ini (DEPLOYMENT.md diperbaiki). Tier itu memakai pengenal `ch` yang merekatkan kata Latin. Server yang lebih kuat menjadi lebih cepat lewat lebih banyak halaman paralel, bukan lewat tier ini.
+- **Kop surat bukan tabel, walaupun judulnya terbaca sebagai dua kata.** Pada scan 150 DPI miring, OCR membaca judul besar "PACKING LIST" sebagai dua kotak, sehingga kop surat terlihat seperti 3 kolom dengan satu baris (alamat | nomor dokumen) dan lolos dari aturan v2.15 (≤2 kolom). Aturan baru: tabel tanpa garis yang hanya punya satu baris dan baris itu mengisi paling banyak 2 dari ≥3 kolom bukan rekaman data (kop surat, blok tanda tangan). Tabel satu baris yang kolomnya terisi (ringkasan packing) tetap ada. Di korpus hanya varian ini yang berubah. Kekeliruan saya: laporan v2.15 menyebut semua struktur korpus benar, padahal tabel palsu ini sudah ada di log saat itu.
+- Tes: `tests/test_adaptive_runtime_v2_16.py`, `tests/test_scan_letterhead_v2_16.py` (gagal di v2.15, lulus di v2.16), `tests/test_adaptive_workers.py` (ditulis ulang sesuai perilaku baru), tes antrean di `tests/test_async_inspection_jobs.py`, dua tes JS di `tests/frontend_table_interactions.test.mjs`. `tests/test_no_application_auth.py` kini mengizinkan `GZipMiddleware` (bukan lapisan auth).
+
+## Isi repo git (2026-11-27)
+- Repo GitHub **private**. Yang di-commit hanya kode, tes, dokumentasi, dan alat evaluasi/diagnostik yang dipelihara (`tools/diagnostics`, `tools/parity`, `tools/sample_benchmark` tanpa `ground_truth.json`, `tools/multitable_benchmark` beserta PDF sintetisnya, `tools/tsr_eval`).
+- Tidak pernah di-commit: PDF/gambar dokumen asli, rekaman OCR (`diag_*.zip`), zip revisi, `.env`, kunci jawaban, isi `backend/storage`.
+- Sebelum setiap commit jalankan `python tools/repo_safety_check.py`. Alat ini berhenti dengan kode 1 kalau ada PDF/gambar di luar folder yang diizinkan, zip, kunci jawaban, file >5 MB, atau teks yang mirip nomor rekening/IBAN/kartu.
+- Data contoh di tes memakai nilai rekaan (bank, nomor rekening, SWIFT).
+
+## Peringatan "Perlu diperiksa"
+- Kalau dua pembacaan lengkap dari satu tabel berbeda strukturnya, tabel ditandai perlu diperiksa, walaupun pembacaan yang dipilih benar. Ini dikunci tes `test_complete_same_region_candidates_publish_once_and_preserve_alternative`. Penyempurnaan konsistensi penanda kuning dijadwalkan di Tahap 3.
+
+## Angka & ekspor
+- Angka di Excel diketik sebagai angka hanya kalau formatnya pasti per kolom/halaman. `500,000` sendirian ambigu. Grup spasi (`11 507,00`) diterima hanya kalau ada desimal.
+- Excel punya sheet "Tampilan" (meniru halaman) dan sheet "Data" (rata, siap filter/SUM).
+
+## Model struktur tabel (riset v2.3)
+- RapidTable SLANet-en diuji di 25 tabel scan: 87% sel persis, sedangkan mesin sekarang 93%. **Tidak dipasang.** Model lain (SLANet-plus, SLANeXt, UniTable) hanya boleh dipasang kalau mengalahkan mesin sekarang lewat `tools/tsr_eval/eval_tsr.py` di scan asli.
+
+## Rencana tahap (2026-11-27)
+0. Hotfix + struktur evaluasi (v2.4)
+1. Audit total + daftar fitur terverifikasi (`docs/STATUS.md`)
+2. Bentuk tabel persis seperti sumber: header bertingkat, sel gabungan, Excel 2 versi, skor TEDS
+3. Penanda kuning konsisten + saran typo (termasuk kecepatan saran Hunspell, sekitar 0,2 detik per kata per bahasa)
+4. Setelah pilot: cek hitungan, upgrade model scan, profil vendor bila perlu

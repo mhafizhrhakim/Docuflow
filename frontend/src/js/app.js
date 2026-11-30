@@ -1,0 +1,148 @@
+import "../css/styles.css";
+import { checkApiHealth } from "./api.js";
+import { createSinglePdfWorkflow } from "./single-pdf.js";
+import { createMultiDocumentWorkflow } from "./multi-document.js";
+import { createHistoryWorkflow } from "./history-view.js";
+
+const $ = (selector) => document.querySelector(selector);
+const modeButtons = [...document.querySelectorAll("[data-mode]")];
+const fileInput = $("#pdf-input");
+const chooseButton = $("#choose-pdf-button");
+const replaceButton = $("#replace-document-button");
+const singleWorkflowElement = $("#single-workflow");
+const multiWorkflowElement = $("#multi-workflow");
+const historyWorkflowElement = $("#history-workflow");
+const documentName = $("#document-name");
+const documentMeta = $("#document-meta");
+const apiStatus = $("#api-status");
+const apiDetail = $("#api-detail");
+const statusDot = $(".api-status-wrap .status-dot");
+
+let currentMode = "single";
+let lastWorkMode = "single";
+
+function updateDocumentIdentity(name, meta) {
+  documentName.textContent = name;
+  documentMeta.textContent = meta;
+}
+
+const singleWorkflow = createSinglePdfWorkflow({
+  onDocumentInfo: updateDocumentIdentity,
+});
+
+const multiWorkflow = createMultiDocumentWorkflow({
+  container: $("#multi-document-grid"),
+  emptyState: $("#multi-empty"),
+  statusElement: $("#multi-status"),
+  combinedExportButton: $("#multi-export-button"),
+  combinedXlsxExportButton: $("#multi-xlsx-export-button"),
+  overallProgressContainer: $("#multi-overall-progress"),
+  overallProgressBar: $("#multi-overall-progress-bar"),
+  overallProgressLabel: $("#multi-overall-progress-label"),
+  overallElapsedLabel: $("#multi-overall-progress-elapsed"),
+  onDocumentInfo: updateDocumentIdentity,
+});
+
+const historyWorkflow = createHistoryWorkflow({
+  root: historyWorkflowElement,
+  countBadge: $("#history-count"),
+  onDocumentInfo: (name, meta) => {
+    if (currentMode === "history") updateDocumentIdentity(name, meta);
+  },
+});
+
+async function setMode(mode) {
+  const previousMode = currentMode;
+  currentMode = mode;
+
+  modeButtons.forEach((button) => {
+    const active = button.dataset.mode === mode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+
+  singleWorkflowElement.hidden = mode !== "single";
+  multiWorkflowElement.hidden = mode !== "multi";
+  historyWorkflowElement.hidden = mode !== "history";
+  fileInput.multiple = mode === "multi";
+  fileInput.value = "";
+
+  chooseButton.textContent = mode === "multi" ? "＋ Pilih beberapa dokumen" : "＋ Pilih dokumen";
+  replaceButton.textContent = "▤ Ganti dokumen";
+  if (previousMode === "history" && mode !== "history") await historyWorkflow.hide();
+  if (mode === "history") {
+    await historyWorkflow.show();
+    return;
+  }
+  // Switching between Single and Multi starts fresh (results stay in Riwayat);
+  // a visit to Riwayat in between does not discard the open work.
+  if (mode !== lastWorkMode || previousMode === mode) {
+    await Promise.all([singleWorkflow.clear(), multiWorkflow.clear()]);
+    if (mode === "multi") {
+      updateDocumentIdentity("Belum ada dokumen", "Pilih beberapa PDF, Word, atau gambar · file diproses lokal");
+    } else {
+      updateDocumentIdentity("Belum ada dokumen", "Pilih PDF, Word, atau gambar untuk memulai · file diproses lokal");
+    }
+  }
+  lastWorkMode = mode;
+}
+
+chooseButton.addEventListener("click", () => fileInput.click());
+replaceButton.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", async () => {
+  const files = [...(fileInput.files ?? [])];
+  if (currentMode === "history") {
+    // Picking a PDF from Riwayat starts a new extraction in Single PDF.
+    await setMode("single");
+  }
+  if (currentMode === "multi") {
+    void multiWorkflow.handleFiles(files);
+  } else {
+    void singleWorkflow.handleFiles(files);
+  }
+});
+
+const guideDialog = $("#guide-dialog");
+$("#guide-button")?.addEventListener("click", () => {
+  if (typeof guideDialog?.showModal === "function") guideDialog.showModal();
+});
+$("#guide-close-button")?.addEventListener("click", () => guideDialog?.close());
+guideDialog?.addEventListener("click", (event) => {
+  if (event.target === guideDialog) guideDialog.close();
+});
+$("#guide-print-button")?.addEventListener("click", () => {
+  document.body.classList.add("printing-guide");
+  window.print();
+  document.body.classList.remove("printing-guide");
+});
+
+modeButtons.forEach((button) => {
+  button.addEventListener("click", () => {
+    if (button.dataset.mode !== currentMode) {
+      void setMode(button.dataset.mode);
+    }
+  });
+});
+
+async function updateApiStatus() {
+  try {
+    const health = await checkApiHealth();
+    apiStatus.textContent = "Backend terhubung";
+    statusDot?.classList.add("online");
+    statusDot?.classList.remove("offline");
+    // Word needs LibreOffice on the server (v2.20); say so before someone tries.
+    const wordNote = health.formats && health.formats.docx === false
+      ? " · Word (.docx) belum tersedia: LibreOffice belum terpasang"
+      : "";
+    apiDetail.textContent = `· ${health.app_name ?? "DocuFlow API"}${wordNote}`;
+  } catch {
+    apiStatus.textContent = "Backend tidak tersedia";
+    statusDot?.classList.add("offline");
+    statusDot?.classList.remove("online");
+    apiDetail.textContent = "· jalankan backend untuk mengaktifkan API";
+  }
+}
+
+void setMode("single");
+void historyWorkflow.refresh();
+void updateApiStatus();

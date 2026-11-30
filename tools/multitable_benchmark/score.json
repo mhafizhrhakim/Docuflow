@@ -1,0 +1,462 @@
+{
+ "01_three_stacked_grid_digital": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 0.5,
+  "tables": [
+   {
+    "header": [
+     "PO Number",
+     "Vendor",
+     "Date"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "1/1",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Part No",
+     "Description"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "6/6",
+    "rows": "6/6",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Summary",
+     "Value"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "2/2",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "01_three_stacked_grid_scan": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 1.5,
+  "tables": [
+   {
+    "header": [
+     "PO Number",
+     "Vendor",
+     "Date"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "1/1",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Part No",
+     "Description"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "6/6",
+    "rows": "6/6",
+    "cell_acc": 0.952
+   },
+   {
+    "header": [
+     "Summary",
+     "Value"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "2/2",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "02_side_by_side_digital": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 0.4,
+  "tables": [
+   {
+    "header": [
+     "Field",
+     "Ship From"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "2/2",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Field",
+     "Ship To"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "2/2",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Part No",
+     "Description"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "6/6",
+    "rows": "5/5",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "02_side_by_side_scan": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 1.6,
+  "tables": [
+   {
+    "header": [
+     "Field",
+     "Ship From"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "0/2",
+    "rows": "4/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Field",
+     "Ship To"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "0/2",
+    "rows": "4/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Part No",
+     "Description"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "6/6",
+    "rows": "5/5",
+    "cell_acc": 0.944
+   }
+  ]
+ },
+ "03_hlines_three_digital": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 0.5,
+  "tables": [
+   {
+    "header": [
+     "No",
+     "Description",
+     "Qty"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "5/5",
+    "rows": "4/4",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Service",
+     "Hours"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Term",
+     "Due Date",
+     "Amount"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "3/3",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "03_hlines_three_scan": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 0.5,
+  "tables": [
+   {
+    "header": [
+     "No",
+     "Description",
+     "Qty"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "5/5",
+    "rows": "4/4",
+    "cell_acc": 0.96
+   },
+   {
+    "header": [
+     "No",
+     "Service",
+     "Hours"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Term",
+     "Due Date",
+     "Amount"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "3/3",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "04_zebra_two_digital": {
+  "expected_tables": 2,
+  "detected_tables": 2,
+  "seconds": 0.4,
+  "tables": [
+   {
+    "header": [
+     "No",
+     "Description",
+     "Qty"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "5/5",
+    "rows": "5/5",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Bank",
+     "Account",
+     "Beneficiary"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "3/3",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "04_zebra_two_scan": {
+  "expected_tables": 2,
+  "detected_tables": 2,
+  "seconds": 0.5,
+  "tables": [
+   {
+    "header": [
+     "No",
+     "Description",
+     "Qty"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "5/5",
+    "rows": "5/5",
+    "cell_acc": 0.967
+   },
+   {
+    "header": [
+     "Bank",
+     "Account",
+     "Beneficiary"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "3/3",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "05_borderless_three_digital": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 0.5,
+  "tables": [
+   {
+    "header": [
+     "AWB",
+     "Origin",
+     "Destination"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Contents",
+     "Pieces"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "4/4",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Charge",
+     "Basis",
+     "Amount"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "3/3",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "05_borderless_three_scan": {
+  "expected_tables": 3,
+  "detected_tables": 3,
+  "seconds": 0.5,
+  "tables": [
+   {
+    "header": [
+     "AWB",
+     "Origin",
+     "Destination"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "No",
+     "Contents",
+     "Pieces"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "4/4",
+    "rows": "4/4",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Charge",
+     "Basis",
+     "Amount"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "3/3",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "06_merged_header_multiline_digital": {
+  "expected_tables": 2,
+  "detected_tables": 2,
+  "seconds": 0.6,
+  "tables": [
+   {
+    "header": [
+     "No",
+     "Description",
+     "Qty"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "6/6",
+    "rows": "3/3",
+    "cell_acc": 1.0
+   },
+   {
+    "header": [
+     "Item",
+     "Value"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "2/2",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   }
+  ]
+ },
+ "06_merged_header_multiline_scan": {
+  "expected_tables": 2,
+  "detected_tables": 2,
+  "seconds": 0.8,
+  "tables": [
+   {
+    "header": [
+     "No",
+     "Description",
+     "Qty"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "6/6",
+    "rows": "3/3",
+    "cell_acc": 0.958
+   },
+   {
+    "header": [
+     "Item",
+     "Value"
+    ],
+    "found": true,
+    "merged_with_others": 0,
+    "cols": "2/2",
+    "rows": "2/2",
+    "cell_acc": 1.0
+   }
+  ]
+ }
+}

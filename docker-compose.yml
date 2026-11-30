@@ -1,0 +1,69 @@
+name: docuflow
+
+# Copy .env.example to .env and set DOCUFLOW_FRONTEND_ORIGIN to the exact HTTPS
+# address users open (for example https://docuflow.kantor.local).
+#   docker compose build
+#   docker compose up -d
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backend
+      args:
+        OCR_MODEL_TIER: ${OCR_MODEL_TIER:-mobile}
+    environment:
+      APP_NAME: DocuFlow
+      APP_ENV: production
+      FRONTEND_ORIGIN: ${DOCUFLOW_FRONTEND_ORIGIN:-http://localhost:8080}
+      # All persistent data (SQLite, result cache, OCR cache, upload staging).
+      DOCUFLOW_DATA_DIR: /var/lib/docuflow
+      DOCUFLOW_SESSION_COOKIE_SECURE: ${DOCUFLOW_SESSION_COOKIE_SECURE:-auto}
+      # 0 = no fixed limit (default). Uploads are bounded only by free disk.
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-0}
+      MAX_PDF_PAGES: ${MAX_PDF_PAGES:-0}
+      UPLOAD_TTL_MINUTES: ${UPLOAD_TTL_MINUTES:-30}
+      # "auto" sizes workers, OCR slots and ONNX threads from the server's
+      # CPU and live RAM; nothing here needs changing when the server grows.
+      INSPECTION_WORKERS: ${INSPECTION_WORKERS:-auto}
+      OCR_MAX_INFERENCES: ${OCR_MAX_INFERENCES:-auto}
+      OCR_INTRA_OP_THREADS: ${OCR_INTRA_OP_THREADS:-auto}
+      OCR_MODEL_TIER: ${OCR_MODEL_TIER:-mobile}
+      OCR_DPI_DEFAULT: ${OCR_DPI_DEFAULT:-150}
+      OCR_DPI_MAX: ${OCR_DPI_MAX:-210}
+      # Word (.docx) -> PDF through LibreOffice inside the image (v2.20).
+      DOCUFLOW_DOCX_TIMEOUT_SECONDS: ${DOCUFLOW_DOCX_TIMEOUT_SECONDS:-180}
+      TMPDIR: /tmp
+    expose:
+      - "8000"
+    volumes:
+      - docuflow-data:/var/lib/docuflow
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).read()"
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: frontend
+    ports:
+      - "${DOCUFLOW_BIND_ADDRESS:-127.0.0.1}:${DOCUFLOW_HTTP_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  # Contains document-derived data (OCR text, extraction results). Back up or
+  # delete only under the company's data-retention policy.
+  docuflow-data:

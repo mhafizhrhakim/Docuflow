@@ -1,0 +1,1627 @@
+"""Inspect PDF pages, extracting native text/tables and OCR for scan pages."""
+from __future__ import annotations
+
+import logging
+import hashlib
+import math
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable
+
+import pymupdf
+
+from backend.config.config import settings
+from backend.engine.ocr_adapter import (
+    build_ocr_page_proxy,
+    map_rectified_geometry,
+    get_page_stamp_regions,
+    discard_prepared_ocr,
+    infer_prepared_ocr,
+    ocr_dependencies_available,
+    prepare_ocr_page,
+    reset_ocr_crop_diagnostics,
+    resolve_ocr_dpi,
+    run_ocr_for_page,  # compatibility for existing test and integration hooks
+    take_ocr_crop_diagnostics,
+)
+
+OCR_NOT_INSTALLED_MESSAGE = (
+    "Paket OCR (rapidocr, onnxruntime) belum terpasang di environment backend yang sedang berjalan. "
+    "Jalankan: python -m pip install -r backend\\requirements.txt di virtual environment yang dipakai backend."
+)
+from backend.engine.table_extraction.smart_review import (
+    aggregate_smart_review_summaries,
+    build_smart_review_summary,
+)
+from backend.engine.table_extraction.pipeline import (
+    _build_page_visual_review_issues,
+    _build_region_review_issues,
+)
+from backend.engine.page_classifier import classify_page_source
+from backend.engine.pdfjs_native import (
+    extract_grid_table,
+    inspect_with_pdfjs,
+    page_native_text,
+)
+from backend.engine.table_extractor import extract_tables_from_page, classify_table_regions
+from backend.runtime.resource_scheduler import scheduler
+
+logger = logging.getLogger(__name__)
+
+
+def get_parser_status() -> dict[str, str | bool]:
+    ready = ocr_dependencies_available()
+    return {
+        "ready": True,
+        "engine": "PyMuPDF + RapidOCR (ONNX Runtime)",
+        "ocr_ready": ready,
+        "message": (
+            "Native PDF extraction and scan-page OCR are available."
+            if ready else
+            "Native PDF extraction is available, but OCR dependencies are not installed in this environment."
+        ),
+    }
+
+
+def _header_echo_contamination_score(table: dict[str, Any]) -> int:
+    """Count body-cell lines that look like leaked source header labels.
+
+    This is intentionally a quality signal, not a content filter. A PDF.js
+    candidate may replace an equally complete native source-grid candidate
+    only when its row/column coverage is no worse and it has fewer header
+    echoes in the body cells.
+    """
+    headers = [str(value or "").strip() for value in (table.get("headers") or [])]
+    if not headers:
+        return 0
+
+    normalized_headers = [re.sub(r"[^a-z0-9]+", "", value.casefold()) for value in headers]
+    header_words = {
+        word
+        for value in headers
+        for word in re.findall(r"[a-z0-9]+", value.casefold())
+        if len(word) >= 2
+    }
+    punctuation_headers = {value.casefold() for value in headers if value and not re.search(r"[a-z0-9]", value, re.I)}
+    score = 0
+    for row in (table.get("rows") or []):
+        if not isinstance(row, (list, tuple)):
+            continue
+        for cell in row:
+            text = str(cell or "").strip()
+            if not text:
+                continue
+            for line in text.splitlines():
+                candidate = line.strip()
+                if not candidate:
+                    continue
+                key = re.sub(r"[^a-z0-9]+", "", candidate.casefold())
+                if key and key in {value for value in normalized_headers if value}:
+                    score += 2
+                    continue
+                if not key and candidate.casefold() in punctuation_headers:
+                    score += 2
+                    continue
+                words = set(re.findall(r"[a-z0-9]+", candidate.casefold()))
+                # A short line containing multiple independent header labels
+                # is a strong sign that two stacked/adjacent headers leaked
+                # into one body cell (e.g. "UoM Qty"). A single common word
+                # in a natural description is not enough to penalize it.
+                if len(candidate) <= 32 and len(words & header_words) >= 2:
+                    score += 1
+    return score
+
+
+def _merge_pdfjs_grid_candidate(
+    table_result: dict[str, Any],
+    fast_table: dict[str, Any],
+    page_number: int,
+) -> dict[str, Any]:
+    """Keep the PDF.js grid result without discarding other tables on the page.
+
+    The native extractor remains authoritative for page-level table discovery.
+    The PDF.js candidate may replace only a geometrically overlapping source
+    table; otherwise it is retained as an additional data-table candidate.
+    Non-source and structurally non-tabular regions are never published.
+    """
+    tables = list(table_result.get("tables") or [])
+    fast_bbox = fast_table.get("source_bbox")
+
+    def valid_bbox(value: Any) -> tuple[float, float, float, float] | None:
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            return None
+        try:
+            box = tuple(float(part) for part in value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not all(math.isfinite(part) for part in box):
+            return None
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        return box  # type: ignore[return-value]
+
+    fast_box = valid_bbox(fast_bbox)
+    overlaps: list[tuple[float, int]] = []
+    if fast_box is not None:
+        fx0, fy0, fx1, fy1 = fast_box
+        fast_area = (fx1 - fx0) * (fy1 - fy0)
+        for index, candidate in enumerate(tables):
+            if candidate.get("is_source_table") is False:
+                continue
+            candidate_box = valid_bbox(candidate.get("source_bbox"))
+            if candidate_box is None:
+                continue
+            cx0, cy0, cx1, cy1 = candidate_box
+            intersection_width = max(0.0, min(fx1, cx1) - max(fx0, cx0))
+            intersection_height = max(0.0, min(fy1, cy1) - max(fy0, cy0))
+            intersection = intersection_width * intersection_height
+            candidate_area = (cx1 - cx0) * (cy1 - cy0)
+            smaller_area = min(fast_area, candidate_area)
+            overlap_ratio = intersection / smaller_area if smaller_area > 0 else 0.0
+            if overlap_ratio >= 0.50:
+                overlaps.append((overlap_ratio, index))
+
+    fast_table = dict(fast_table)
+    fast_table["source_page"] = page_number
+    if overlaps:
+        _overlap, target_index = max(overlaps, key=lambda item: item[0])
+        existing = tables[target_index]
+        fast_rows = int(fast_table.get("row_count") or 0)
+        existing_rows = int(existing.get("row_count") or 0)
+        fast_columns = int(fast_table.get("column_count") or 0)
+        existing_columns = int(existing.get("column_count") or 0)
+        # The native source-grid route remains authoritative when PDF.js has
+        # fewer rows/columns (notably alternating label/value document forms).
+        # When both candidates describe the same complete grid, however, a
+        # PDF.js candidate may be preferred if its body contains fewer leaked
+        # header labels. This addresses mixed native discovery where a header
+        # echo can be attached to the first item cell despite a clean fast-grid
+        # reconstruction of the same physical table.
+        same_complete_shape = (
+            fast_rows == existing_rows
+            and fast_columns == existing_columns
+            and fast_rows > 0
+        )
+
+        def row_identity_sequence(table: dict[str, Any]) -> list[str]:
+            identities: list[str] = []
+            for row in (table.get("rows") or []):
+                if not isinstance(row, (list, tuple)) or not row:
+                    return []
+                first_cell = str(row[0] or "").strip()
+                # A native line-item candidate can have a header echo joined
+                # to the identifier (for example, "173\n#"). Compare the
+                # leading source token only; do not normalize arbitrary text
+                # elsewhere in the row.
+                leading_line = next(
+                    (part.strip() for part in first_cell.splitlines() if part.strip()),
+                    "",
+                )
+                if not leading_line:
+                    return []
+                identities.append(re.sub(r"\s+", " ", leading_line).casefold())
+            return identities
+
+        same_row_identity = (
+            same_complete_shape
+            and row_identity_sequence(fast_table)
+            and row_identity_sequence(fast_table) == row_identity_sequence(existing)
+        )
+        # Both native page discovery and PDF.js may classify an item table as
+        # `item_table` / `line_items`. Do not restrict the equal-shape quality
+        # comparison to `source_grid`: that silently keeps header echoes when
+        # the native candidate already has the item-table role. Physical bbox
+        # overlap, equal row/column shape, and identical row identifiers prove
+        # that the candidates describe the same source rows. In that case the
+        # cleaner cell-geometry candidate may be preferred.
+        cleaner_same_shape = (
+            same_row_identity
+            and _header_echo_contamination_score(fast_table)
+            < _header_echo_contamination_score(existing)
+        )
+        fast_is_better = (
+            bool(fast_table.get("header_detected"))
+            and fast_rows >= existing_rows
+            and fast_columns >= max(1, existing_columns)
+            and (
+                not bool(existing.get("header_detected"))
+                or fast_rows > existing_rows
+                or fast_columns > existing_columns
+                or cleaner_same_shape
+            )
+        )
+        if fast_is_better:
+            tables[target_index] = fast_table
+    else:
+        tables.append(fast_table)
+
+    previous_region_summary = dict(table_result.get("region_classification") or {})
+    previous_review_candidates = list(table_result.get("region_review_candidates") or [])
+    previous_document_forms = list(table_result.get("region_document_forms") or [])
+    previous_non_table_candidates = list(table_result.get("region_non_table_candidates") or [])
+
+    source_tables = [table for table in tables if table.get("is_source_table") is not False]
+    region_classification = classify_table_regions(source_tables)
+    source_tables = region_classification["physical_tables"]
+    for index, table in enumerate(source_tables, start=1):
+        table["table_index"] = index
+        table["source_page"] = page_number
+
+    # Public output is strictly source data tables. Never fall back to
+    # presentation/metadata tables when filtering leaves no valid data table.
+    table_result["tables"] = source_tables
+    table_result["source_table_count"] = len(source_tables)
+    table_result["region_classification"] = {
+        "candidate_count": max(
+            int(previous_region_summary.get("candidate_count") or 0),
+            int(region_classification["summary"]["candidate_count"]),
+        ),
+        "physical_table_count": len(source_tables),
+        "document_form_region_count": max(
+            int(previous_region_summary.get("document_form_region_count") or 0),
+            len(previous_document_forms) + len(region_classification["document_form_regions"]),
+        ),
+        "non_table_region_count": len(previous_non_table_candidates) + len(region_classification["non_table_regions"]),
+        "review_candidate_count": len(previous_review_candidates) + len(region_classification["review_candidates"]),
+    }
+    table_result["region_review_candidates"] = previous_review_candidates + region_classification["review_candidates"]
+    table_result["region_document_forms"] = previous_document_forms + region_classification["document_form_regions"]
+    table_result["region_non_table_candidates"] = previous_non_table_candidates + region_classification["non_table_regions"]
+    if source_tables:
+        table_result["status"] = "table_found"
+    elif table_result.get("status") not in {"ocr_pending", "ocr_failed", "detection_error"}:
+        table_result["status"] = "no_table_detected"
+    if "pdfjs_source_grid" not in table_result.setdefault("methods_attempted", []):
+        table_result["methods_attempted"].append("pdfjs_source_grid")
+    return table_result
+
+
+def _page_image_coverage(
+    page: Any,
+    image_count: int,
+    image_info: list[dict[str, Any]] | None = None,
+) -> float:
+    """Calculate the union coverage of embedded image rectangles on a page."""
+    page_rect = page.rect
+    page_area = max(1.0, float(page_rect.width) * float(page_rect.height))
+    if image_info is None:
+        try:
+            image_info = page.get_image_info(xrefs=True)
+        except Exception:
+            return 0.0
+
+    # get_image_info can report the same pattern/shading bbox hundreds of
+    # thousands of times. Exact duplicate rectangles do not change a union's
+    # area, so keep one copy before the sweep. Do not round coordinates here:
+    # near-equal placements may represent distinct geometry.
+    rectangles: set[tuple[float, float, float, float]] = set()
+    for item in image_info:
+        bbox = item.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        try:
+            rect = pymupdf.Rect(bbox)
+            rotation_matrix = getattr(page, "rotation_matrix", None)
+            if rotation_matrix is not None and int(getattr(page, "rotation", 0) or 0) % 360:
+                rect = rect * rotation_matrix
+            rect &= page_rect
+        except Exception:
+            continue
+        if rect.is_empty or rect.is_infinite or rect.width <= 0 or rect.height <= 0:
+            continue
+        rectangles.add((float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+
+    if not rectangles:
+        return 0.0
+
+    # Sweep vertical slabs and union their y-intervals, avoiding double-counting
+    # overlapping image layers (e.g. MRC scan PDFs).
+    x_edges = sorted({edge for rect in rectangles for edge in (rect[0], rect[2])})
+    union_area = 0.0
+    for x0, x1 in zip(x_edges, x_edges[1:]):
+        if x1 <= x0:
+            continue
+        midpoint = (x0 + x1) / 2.0
+        intervals = sorted(
+            (rect[1], rect[3]) for rect in rectangles
+            if rect[0] < midpoint < rect[2]
+        )
+        if not intervals:
+            continue
+        covered_y = 0.0
+        current_start, current_end = intervals[0]
+        for y0, y1 in intervals[1:]:
+            if y0 <= current_end:
+                current_end = max(current_end, y1)
+            else:
+                covered_y += current_end - current_start
+                current_start, current_end = y0, y1
+        covered_y += current_end - current_start
+        union_area += (x1 - x0) * covered_y
+
+    return max(0.0, min(1.0, union_area / page_area))
+
+
+def _page_text_image_overlap(
+    page: Any,
+    image_info: list[dict[str, Any]],
+) -> float | None:
+    """Measure how much native text is positioned over embedded image areas."""
+    # Avoid adding another linear pass over pathological pages whose content
+    # streams expand to hundreds of thousands of repeated image placements.
+    if not image_info or len(image_info) > 2_000:
+        return None
+    page_rect = page.rect
+    rotation_matrix = getattr(page, "rotation_matrix", None)
+    rotated = rotation_matrix is not None and bool(int(getattr(page, "rotation", 0) or 0) % 360)
+    image_rectangles: set[tuple[float, float, float, float]] = set()
+    for item in image_info:
+        bbox = item.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        try:
+            rect = pymupdf.Rect(bbox)
+            if rotated:
+                rect = rect * rotation_matrix
+            rect &= page_rect
+        except Exception:
+            continue
+        if rect.is_empty or rect.is_infinite or rect.width <= 0 or rect.height <= 0:
+            continue
+        image_rectangles.add((float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+    if not image_rectangles:
+        return None
+
+    try:
+        words = page.get_text("words", sort=True)
+    except Exception:
+        return None
+    text_centers: list[tuple[float, float]] = []
+    for word in words:
+        if len(word) < 5 or not str(word[4]).strip():
+            continue
+        try:
+            x0, y0, x1, y1 = (float(value) for value in word[:4])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if x1 > x0 and y1 > y0:
+            word_rect = pymupdf.Rect(x0, y0, x1, y1)
+            if rotated:
+                word_rect = word_rect * rotation_matrix
+            text_centers.append((
+                (float(word_rect.x0) + float(word_rect.x1)) / 2.0,
+                (float(word_rect.y0) + float(word_rect.y1)) / 2.0,
+            ))
+    if not text_centers:
+        return None
+
+    overlapping = sum(
+        any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in image_rectangles)
+        for x, y in text_centers
+    )
+    return overlapping / len(text_centers)
+
+
+def _page_image_info_for_classification(page: Any) -> tuple[int, list[dict[str, Any]]]:
+    """Avoid expanding vector patterns/shadings as hundreds of thousands of images.
+
+    ``get_image_info`` can report painted pattern/shading instances as image-info
+    entries even when the page has no embedded raster image. Resource inspection
+    is authoritative when it succeeds. When it fails, retain an uncertain image
+    signal without materializing an unbounded image-info fallback. Pages with
+    confirmed image resources or inline images retain the bbox-based path.
+    """
+    try:
+        image_resources = page.get_images(full=True)
+    except Exception:
+        image_resources = None
+
+    # A failed resource lookup is not evidence that hundreds of thousands of
+    # painted image-info entries are real raster images. PyMuPDF can expand
+    # vector patterns/shadings into enormous image-info lists on some PDFs.
+    # When resource enumeration itself fails, retain an "image may exist"
+    # signal but do not materialize the unbounded fallback list. This avoids
+    # falsely classifying a hidden-text scan as purely digital while keeping
+    # the failure path bounded.
+    if image_resources is None:
+        return 1, []
+
+    if not image_resources:
+        inline_images = _page_contains_inline_image(page)
+        if inline_images is False:
+            return 0, []
+        if inline_images is None:
+            return 1, []
+        # Inline images are not XObject resources, so preserve their source
+        # rectangles for hidden-text-layer scan classification.
+        try:
+            image_info = page.get_image_info(xrefs=False)
+        except Exception:
+            return 1, []
+        return max(1, len(image_info)), image_info
+
+    try:
+        image_info = page.get_image_info(xrefs=False)
+    except Exception:
+        return len(image_resources), []
+
+    return len(image_resources), image_info
+
+
+def _page_contains_inline_image(page: Any) -> bool | None:
+    """Detect painted image operations without scanning PDF text bytes for ``BI``.
+
+    A raw-byte regex is not a valid PDF operator parser: the token ``BI`` can
+    appear inside literal text strings (for example, a catalog description),
+    causing vector-only pages to be misclassified as inline-image pages. The
+    MuPDF bbox log reports actual paint operations and distinguishes
+    ``fill-image`` from text, paths, and shadings.
+
+    ``None`` means the bbox log could not be inspected; callers retain a
+    conservative uncertain-image signal without expanding an unbounded
+    get_image_info() list.
+    """
+    try:
+        for entry in page.get_bboxlog():
+            if not isinstance(entry, (list, tuple)) or not entry:
+                continue
+            operation = str(entry[0]).casefold()
+            if operation.startswith("fill-image"):
+                return True
+        return False
+    except Exception:
+        return None
+
+
+def _has_usable_table_headers(table: dict[str, Any]) -> bool:
+    """Whether a table has enough plausible source-derived column labels."""
+    headers = table.get("headers")
+    if not isinstance(headers, list):
+        return False
+    cleaned = [str(value).strip() for value in headers]
+    column_count = int(table.get("column_count") or len(cleaned) or 0)
+    if column_count < 2 or len(cleaned) != column_count:
+        return False
+    nonempty = [value for value in cleaned if value]
+    if len(nonempty) < 2:
+        return False
+    combined = " ".join(nonempty).casefold()
+    if any(marker in combined for marker in ("@", "email", "e-mail", "phone", "telephone", "fax", "http://", "https://")):
+        return False
+    if len(combined) > 150:
+        return False
+    return True
+
+
+def _inherit_continuation_table_headers(pages: list[dict[str, Any]]) -> None:
+    """Reuse prior source headers on a headerless continuation table page.
+
+    Native and OCR-derived continuation tables with the same number of columns
+    are considered. Header labels are copied from the immediately preceding page;
+    their bounding boxes are not copied because the header is not physically
+    present on the continuation page.
+    """
+    for index in range(1, len(pages)):
+        current_page = pages[index]
+        previous_page = pages[index - 1]
+        page_height = float(current_page.get("_page_height") or 0.0)
+        if not page_height:
+            continue
+
+        for table in current_page.get("tables", []):
+            if table.get("table_role") != "line_items":
+                continue
+            if _has_usable_table_headers(table):
+                continue
+            columns = int(table.get("column_count") or 0)
+            if columns < 2:
+                continue
+
+            source_bbox = table.get("source_bbox")
+            if isinstance(source_bbox, (list, tuple)) and len(source_bbox) == 4:
+                # A continuation table should begin in the upper portion of the
+                # next page, not in a footer or a separate later table region.
+                if float(source_bbox[1]) > page_height * 0.40:
+                    continue
+
+            previous_candidates = [
+                prior for prior in previous_page.get("tables", [])
+                if prior.get("table_role") in {"line_items", "repeated_header_evidence"}
+                and int(prior.get("column_count") or 0) == columns
+                and _has_usable_table_headers(prior)
+            ]
+            if not previous_candidates:
+                continue
+
+            source = previous_candidates[-1]
+            headers = [str(value).strip() for value in source.get("headers", [])]
+            table["headers"] = headers
+            table["header_rows"] = [headers]
+            table["header_cells"] = [
+                {
+                    "row": 0,
+                    "column": column,
+                    "text": label,
+                    "rowspan": 1,
+                    "colspan": 1,
+                    "source_bbox": None,
+                }
+                for column, label in enumerate(headers)
+            ]
+            table["header_source"] = "inherited_from_previous_page"
+            table["header_source_page"] = previous_page.get("page_number")
+            table["header_detected"] = False
+            table["header_inherited"] = True
+
+
+def _inherit_continuation_table_titles(pages: list[dict[str, Any]]) -> None:
+    """A table continued from the previous page keeps that table's printed title.
+
+    Only when the continuation has no title of its own, starts in the upper
+    part of its page, has the same number of columns as the last table of the
+    previous page, and either inherited that table's header or prints the same
+    header. The title text is the previous page's printed caption; it is marked
+    ``continued`` so the interface can say so.
+    """
+    def header_key(table: dict[str, Any]) -> tuple[str, ...]:
+        return tuple(re.sub(r"\s+", " ", str(value or "")).strip().casefold() for value in table.get("headers") or [])
+
+    for index in range(1, len(pages)):
+        tables = [t for t in pages[index].get("tables", []) if isinstance(t, dict)]
+        previous = [t for t in pages[index - 1].get("tables", []) if isinstance(t, dict)]
+        if not tables or not previous:
+            continue
+        first, last = tables[0], previous[-1]
+        if first.get("table_title") or not last.get("table_title"):
+            continue
+        page_height = float(pages[index].get("_page_height") or 0.0)
+        box = first.get("source_bbox")
+        if page_height and isinstance(box, (list, tuple)) and len(box) == 4 and float(box[1]) > page_height * 0.40:
+            continue
+        if int(first.get("column_count") or 0) != int(last.get("column_count") or 0):
+            continue
+        same_header = any(header_key(first)) and header_key(first) == header_key(last)
+        if not (first.get("header_inherited") or same_header):
+            continue
+        first["table_title"] = last["table_title"]
+        first["table_title_source"] = "continued"
+        first["table_title_page"] = pages[index - 1].get("page_number")
+
+
+def _normalized_financial_value(value: Any) -> str:
+    """Normalize common thousands/decimal separators without equating 1,0 to 10."""
+    text = re.sub(r"[^0-9,.-]", "", str(value or "")).strip()
+    if not text or not re.search(r"\d", text):
+        return ""
+    negative = text.startswith("-") or (str(value or "").strip().startswith("(") and str(value or "").strip().endswith(")"))
+    text = text.lstrip("+-")
+    separators = [index for index, char in enumerate(text) if char in ",."]
+    if not separators:
+        digits = "".join(char for char in text if char.isdigit())
+        return ("-" if negative else "") + digits
+    if len(set(text[index] for index in separators)) > 1:
+        last_separator = max(separators)
+        fraction = re.sub(r"\D", "", text[last_separator + 1:])
+        integer = re.sub(r"\D", "", text[:last_separator])
+        if 1 <= len(fraction) <= 2:
+            normalized = integer + "." + fraction
+        else:
+            normalized = re.sub(r"\D", "", text)
+    elif len(separators) > 1:
+        groups = re.split(r"[,.]", text)
+        if groups and all(group.isdigit() for group in groups) and all(len(group) == 3 for group in groups[1:]):
+            normalized = "".join(groups)
+        else:
+            last_separator = max(separators)
+            integer = re.sub(r"\D", "", text[:last_separator])
+            fraction = re.sub(r"\D", "", text[last_separator + 1:])
+            normalized = integer + ("." + fraction if fraction else "")
+    else:
+        separator = separators[0]
+        integer = re.sub(r"\D", "", text[:separator])
+        fraction = re.sub(r"\D", "", text[separator + 1:])
+        if len(fraction) == 3 and 1 <= len(integer) <= 3:
+            normalized = integer + fraction
+        else:
+            normalized = integer + ("." + fraction if fraction else "")
+    return ("-" if negative else "") + normalized
+
+
+def _carry_forward_role(label: Any) -> str | None:
+    text = re.sub(r"[^a-z0-9/]+", " ", str(label or "").casefold())
+    text = re.sub(r"\s+", " ", text).strip()
+    if re.search(r"\b(?:c\s*/\s*f|c\s*/\s*fwd|carry(?:ing)? forward|carried forward)\b", text):
+        return "carry_forward"
+    if re.search(r"\b(?:b\s*/\s*f|b\s*/\s*fwd|brought forward)\b", text):
+        return "brought_forward"
+    return None
+
+
+def _link_cross_page_value_evidence(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Link adjacent-page carry/brought-forward candidates only on exact value match."""
+    links: list[dict[str, Any]] = []
+    for page_index in range(1, len(pages)):
+        previous = pages[page_index - 1]
+        current = pages[page_index]
+        previous_items = previous.get("document_value_evidence") or []
+        current_items = current.get("document_value_evidence") or []
+        carries = [
+            item for item in previous_items
+            if isinstance(item, dict)
+            and item.get("eligible_for_financial_summary", True) is not False
+            and _carry_forward_role(item.get("label")) == "carry_forward"
+        ]
+        brought = [
+            item for item in current_items
+            if isinstance(item, dict)
+            and item.get("eligible_for_financial_summary", True) is not False
+            and _carry_forward_role(item.get("label")) == "brought_forward"
+        ]
+        for source in carries:
+            source_value = _normalized_financial_value(source.get("value"))
+            if not source_value:
+                continue
+            matches = [
+                item for item in brought
+                if _normalized_financial_value(item.get("value")) == source_value
+            ]
+            if len(matches) != 1:
+                continue
+            target = matches[0]
+            link = {
+                "link_id": f"carry-{source.get('evidence_id')}-{target.get('evidence_id')}",
+                "relation": "same_value_carried_to_next_page",
+                "from_page": source.get("source_page"),
+                "to_page": target.get("source_page"),
+                "from_evidence_id": source.get("evidence_id"),
+                "to_evidence_id": target.get("evidence_id"),
+                "source_value": source.get("value"),
+                "target_value": target.get("value"),
+                "value_match": True,
+            }
+            source["carry_forward_role"] = "carry_forward"
+            target["carry_forward_role"] = "brought_forward"
+            source["linked_evidence_id"] = target.get("evidence_id")
+            target["linked_evidence_id"] = source.get("evidence_id")
+            links.append(link)
+    return links
+
+
+def _empty_table_result(status: str, error: str | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": status,
+        "tables": [],
+        "source_table_count": 0,
+        "metadata_items": [],
+        "metadata_groups": [],
+        "key_value_group_count": 0,
+        "document_metadata_table": None,
+        "summary_items": [],
+        "document_value_evidence": [],
+        "repeated_header_evidence": [],
+        "document_info_boxes": [],
+        "methods_attempted": [],
+        "methods_failed": [],
+    }
+    if error:
+        result["error"] = error
+    return result
+
+
+def inspect_pdf(
+    pdf_bytes: bytes,
+    *,
+    run_ocr: bool = True,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cache_namespace: str | None = None,
+) -> dict[str, Any]:
+    """Inspect PDF pages; use native extraction for digital pages and OCR for scans.
+
+    With run_ocr=False the digital pages are extracted immediately and scan pages
+    are returned as ``ocr_pending`` without running OCR, so the UI can show the
+    digital result first and request OCR separately.
+    """
+    if not pdf_bytes:
+        raise ValueError("File PDF kosong.")
+
+    def report_progress(
+        phase: str,
+        *,
+        completed_pages: int = 0,
+        total_pages: int | None = None,
+        current_page: int | None = None,
+        status: str = "processing",
+        failed_pages: int = 0,
+        progress_percent: int | None = None,
+        page_stage: str | None = None,
+        route: str | None = None,
+        work_units_completed: int | None = None,
+        work_units_total: int | None = None,
+        ocr_pages_processed: int | None = None,
+        ocr_pages_total: int | None = None,
+    ) -> None:
+        if progress_callback is None:
+            return
+        try:
+            payload = {
+                "phase": phase,
+                "status": status,
+                "completed_pages": completed_pages,
+                "total_pages": total_pages,
+                "current_page": current_page,
+                "failed_pages": failed_pages,
+            }
+            if progress_percent is not None:
+                payload["progress_percent"] = max(0, min(100, int(progress_percent)))
+            if page_stage is not None:
+                payload["page_stage"] = str(page_stage)
+            if route is not None:
+                payload["route"] = str(route)
+            if work_units_completed is not None:
+                payload["work_units_completed"] = max(0, int(work_units_completed))
+            if work_units_total is not None:
+                payload["work_units_total"] = max(0, int(work_units_total))
+            if ocr_pages_processed is not None:
+                payload["ocr_pages_processed"] = max(0, int(ocr_pages_processed))
+            if ocr_pages_total is not None:
+                payload["ocr_pages_total"] = max(0, int(ocr_pages_total))
+            progress_callback(payload)
+        except Exception:
+            # Progress reporting is observational; its failures must not alter
+            # PDF extraction or the returned table data.
+            return
+
+    report_progress("reading_pdf", progress_percent=1)
+    document_digest = hashlib.sha256(pdf_bytes).hexdigest()
+    document_cache_key: str | None = (
+        hashlib.sha256(f"{cache_namespace}|{document_digest}".encode("utf-8")).hexdigest()
+        if cache_namespace else document_digest
+    )
+    pdfjs_pages: list[dict[str, Any]] | None = None
+
+    ocr_executor: ThreadPoolExecutor | None = None
+    page_contexts: list[dict[str, Any]] = []
+    try:
+        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise ValueError("File tidak dapat dibaca sebagai PDF yang valid.") from exc
+
+    try:
+        if document.needs_pass:
+            raise ValueError("PDF dilindungi kata sandi dan belum dapat dibaca.")
+        if len(document) == 0:
+            raise ValueError("PDF tidak memiliki halaman.")
+
+        total_pages = len(document)
+        if settings.max_pdf_pages and total_pages > settings.max_pdf_pages:
+            raise ValueError(
+                f"PDF memiliki {total_pages} halaman, melebihi batas {settings.max_pdf_pages} "
+                "halaman per dokumen. Pisahkan PDF atau naikkan MAX_PDF_PAGES di server."
+            )
+        report_progress("classifying_page", total_pages=total_pages, progress_percent=2)
+
+        pages: list[dict[str, Any]] = []
+        ocr_pages_attempted = 0
+        ocr_pages_completed = 0
+        ocr_pages_failed = 0
+        ocr_pages_pending = 0
+        total_native_tables = 0
+
+        ocr_ready = run_ocr and ocr_dependencies_available()
+        pending_ocr: list[int] = []
+        ocr_inference_finished = 0
+        ocr_inference_failed = 0
+        # A resource-admission timeout is document-wide: do not make every
+        # remaining scan page wait through the same timeout serially.
+        ocr_admission_blocked_error: str | None = None
+        completed_work_units = 0
+        total_work_units = 0
+
+        # Classify on this thread because PyMuPDF page objects are not sent to
+        # workers. OCR render/preparation follows after page routing is known.
+        for page_index, page in enumerate(document):
+            page_started = time.perf_counter()
+            report_progress(
+                "classifying_page",
+                completed_pages=page_index + 1,
+                total_pages=total_pages,
+                current_page=page_index + 1,
+                progress_percent=2 + round((page_index + 1) * 8 / max(1, total_pages)),
+            )
+            stage_started = time.perf_counter()
+            # Classify with PyMuPDF first. PDF.js source geometry is collected
+            # only after scan/native routing is known, so scan pages do not pay
+            # the cost of constructing a full PDF.js operator list.
+            native_text = page.get_text("text", sort=True).strip()
+            native_text_seconds = time.perf_counter() - stage_started
+            has_text = bool(native_text)
+            stage_started = time.perf_counter()
+            # Use resource enumeration first: it avoids expanding PDF vector
+            # patterns/shadings into massive repeated image-info entry lists.
+            # Actual raster pages still use the unchanged bbox coverage logic.
+            image_count, image_info = _page_image_info_for_classification(page)
+            image_coverage = _page_image_coverage(page, image_count, image_info)
+            text_image_overlap = (
+                _page_text_image_overlap(page, image_info)
+                if has_text and image_count > 0
+                else None
+            )
+            image_info_coverage_seconds = time.perf_counter() - stage_started
+            stage_started = time.perf_counter()
+            source_candidate = classify_page_source(
+                has_extractable_text=has_text,
+                image_count=image_count,
+                image_coverage=image_coverage,
+                text_image_overlap=text_image_overlap,
+            )
+            classification_seconds = time.perf_counter() - stage_started
+
+            use_ocr = (
+                not has_text
+                or source_candidate in {"scan_candidate", "scan_with_text_layer"}
+            )
+
+            context: dict[str, Any] = {
+                "page": page, "page_started": page_started,
+                "native_text": native_text,
+                "native_text_seconds": native_text_seconds,
+                "image_count": image_count,
+                "image_info": image_info,
+                "image_coverage": image_coverage,
+                "image_info_coverage_seconds": image_info_coverage_seconds,
+                "classification_seconds": classification_seconds,
+                "source_candidate": source_candidate, "use_ocr": use_ocr,
+                "pdfjs_page": None,
+                "ocr_prepared": None, "ocr_future": None,
+                "ocr_result": None, "ocr_prepare_error": None,
+                "ocr_prepare_seconds": 0.0,
+            }
+            page_contexts.append(context)
+
+        initially_ocr_pages = (
+            sum(1 for context in page_contexts if context["use_ocr"])
+            if run_ocr else 0
+        )
+        operator_page_numbers = [
+            index + 1 for index, context in enumerate(page_contexts)
+            if not context["use_ocr"]
+        ]
+        # PDF.js text content is read for every page, but operator lists are
+        # expanded only for the pages that PyMuPDF initially routed as native.
+        # The text-only fallback may still recover a digital text layer that
+        # PyMuPDF did not expose, without paying the vector-operator cost.
+        pdfjs_estimated_total = total_pages * 3 + initially_ocr_pages * 2 + 1
+        completed_work_units = total_pages  # page classification is complete
+
+        report_progress(
+            "native_analysis",
+            total_pages=total_pages,
+            current_page=1,
+            progress_percent=min(99, round(completed_work_units * 100 / max(1, pdfjs_estimated_total))),
+            work_units_completed=completed_work_units,
+            work_units_total=pdfjs_estimated_total,
+        )
+
+        def report_pdfjs_page(completed: int, _selected_total: int, page_number: int) -> None:
+            nonlocal completed_work_units
+            completed_work_units = total_pages + completed
+            report_progress(
+                "native_analysis",
+                total_pages=total_pages,
+                current_page=page_number,
+                progress_percent=min(99, round(completed_work_units * 100 / max(1, pdfjs_estimated_total))),
+                work_units_completed=completed_work_units,
+                work_units_total=pdfjs_estimated_total,
+            )
+
+        pdfjs_started = time.perf_counter()
+        pdfjs_result = inspect_with_pdfjs(
+            pdf_bytes,
+            page_numbers=operator_page_numbers,
+            progress_callback=report_pdfjs_page,
+        )
+        pdfjs_inspection_seconds = time.perf_counter() - pdfjs_started
+        if pdfjs_result is not None:
+            pdfjs_pages = pdfjs_result[0]
+            for page_index, context in enumerate(page_contexts):
+                if page_index >= len(pdfjs_pages):
+                    continue
+                page_pdfjs = pdfjs_pages[page_index]
+                if not page_pdfjs:
+                    continue
+                context["pdfjs_page"] = page_pdfjs
+                pdfjs_text = page_native_text(page_pdfjs)
+                native_text = pdfjs_text or context["native_text"]
+                if native_text:
+                    context["native_text"] = native_text
+                    page = context["page"]
+                    image_count = context["image_count"]
+                    image_info = context.get("image_info") or []
+                    text_image_overlap = (
+                        _page_text_image_overlap(page, image_info)
+                        if image_count > 0 else None
+                    )
+                    source_candidate = classify_page_source(
+                        has_extractable_text=True,
+                        image_count=image_count,
+                        image_coverage=context["image_coverage"],
+                        text_image_overlap=text_image_overlap,
+                    )
+                    context["source_candidate"] = source_candidate
+                    context["use_ocr"] = source_candidate in {
+                        "scan_candidate", "scan_with_text_layer",
+                    }
+        else:
+            # PyMuPDF remains the fallback when Node/PDF.js is not installed,
+            # times out, or cannot parse this PDF.
+            completed_work_units = total_pages * 2
+
+        ocr_contexts = [
+            (index, context) for index, context in enumerate(page_contexts)
+            if context["use_ocr"]
+        ]
+        counted_ocr_pages = len(ocr_contexts) if run_ocr else 0
+        native_contexts = [
+            (index, context) for index, context in enumerate(page_contexts)
+            if not context["use_ocr"]
+        ]
+        native_page_numbers = [index + 1 for index, _context in native_contexts]
+        total_work_units = total_pages * 3 + counted_ocr_pages * 2 + 1
+        # PDF.js text inspection is now complete for every page. The work
+        # total is recalculated using the final routing after its text fallback.
+        completed_work_units = total_pages * 2
+
+        def current_progress_percent() -> int:
+            if total_work_units <= 0:
+                return 0
+            return min(99, round(completed_work_units * 100 / total_work_units))
+
+        report_progress(
+            "preparing_ocr" if ocr_contexts and run_ocr else "reconstructing_tables",
+            total_pages=total_pages,
+            progress_percent=current_progress_percent(),
+            work_units_completed=completed_work_units,
+            work_units_total=total_work_units,
+            ocr_pages_processed=ocr_inference_finished,
+            ocr_pages_total=counted_ocr_pages,
+        )
+
+        def collect_ocr_result(page_index: int) -> None:
+            nonlocal ocr_inference_finished, ocr_inference_failed
+            nonlocal ocr_admission_blocked_error, completed_work_units
+            context = page_contexts[page_index]
+            report_progress(
+                "ocr_inference",
+                total_pages=total_pages,
+                current_page=page_index + 1,
+                progress_percent=current_progress_percent(),
+                work_units_completed=completed_work_units,
+                work_units_total=total_work_units,
+                ocr_pages_processed=ocr_inference_finished,
+                ocr_pages_total=counted_ocr_pages,
+                failed_pages=ocr_inference_failed,
+            )
+            try:
+                context["ocr_result"] = context["ocr_future"].result()
+            except Exception as exc:
+                context["ocr_prepare_error"] = str(exc)[:500]
+                ocr_inference_failed += 1
+                if isinstance(exc, TimeoutError):
+                    ocr_admission_blocked_error = context["ocr_prepare_error"]
+                    logger.error(
+                        "OCR admission blocked for this document after page %d: %s",
+                        page_index + 1, ocr_admission_blocked_error,
+                    )
+            finally:
+                discard_prepared_ocr(context.get("ocr_prepared"))
+                context["ocr_future"] = None
+            ocr_inference_finished += 1
+            completed_work_units += 1
+            report_progress(
+                "ocr_inference",
+                total_pages=total_pages,
+                current_page=page_index + 1,
+                progress_percent=current_progress_percent(),
+                work_units_completed=completed_work_units,
+                work_units_total=total_work_units,
+                ocr_pages_processed=ocr_inference_finished,
+                ocr_pages_total=counted_ocr_pages,
+                failed_pages=ocr_inference_failed,
+            )
+
+        if ocr_contexts and run_ocr and not ocr_ready:
+            # Count each page's failed OCR attempt as completed work. The page
+            # result below carries the explicit OCR-unavailable error state.
+            ocr_inference_finished = counted_ocr_pages
+            # Count both the preparation and inference units as completed when
+            # OCR cannot run in this environment.
+            completed_work_units += counted_ocr_pages * 2
+            report_progress(
+                "ocr_inference",
+                total_pages=total_pages,
+                progress_percent=current_progress_percent(),
+                work_units_completed=completed_work_units,
+                work_units_total=total_work_units,
+                ocr_pages_processed=ocr_inference_finished,
+                ocr_pages_total=counted_ocr_pages,
+                failed_pages=counted_ocr_pages,
+            )
+        elif ocr_contexts and ocr_ready:
+            # The pool is sized to the full hardware ceiling, not to this
+            # document's share at start: when other documents finish, this one
+            # grows back to the whole machine. Threads are created lazily. The
+            # shared adaptive limiter remains the global admission gate, and the
+            # pending window below follows the live per-document budget so
+            # pages are not rasterized ahead while memory is tight.
+            active_documents = max(1, scheduler.active_document_count())
+            page_worker_budget = scheduler.page_worker_budget()
+            ocr_capacity_ceiling = scheduler.ocr_capacity_ceiling()
+            ocr_worker_count = max(1, int(ocr_capacity_ceiling))
+
+            def current_pending_ocr_limit() -> int:
+                live_budget = max(0, scheduler.page_worker_budget())
+                return max(1, min(ocr_worker_count + 1, live_budget + 1))
+
+            resource_snapshot = scheduler.snapshot()
+            logger.info(
+                "OCR scheduling scanned_pages=%d worker_pool=%d target_capacity=%d "
+                "capacity_ceiling=%d intra_op_threads=%d active_documents=%d "
+                "cpu_utilization=%s memory_available_mb=%s memory_total_mb=%s "
+                "memory_per_inference_mb=%d slot_wait_timeout_seconds=%d",
+                len(ocr_contexts), ocr_worker_count, page_worker_budget,
+                ocr_capacity_ceiling, settings.ocr_intra_op_threads,
+                active_documents,
+                (
+                    f"{resource_snapshot.cpu_percent:.1f}"
+                    if resource_snapshot.cpu_percent is not None else "unknown"
+                ),
+                resource_snapshot.memory_available_mb,
+                resource_snapshot.memory_total_mb,
+                settings.ocr_memory_per_inference_mb,
+                settings.ocr_slot_wait_timeout_seconds,
+            )
+            ocr_executor = ThreadPoolExecutor(
+                max_workers=ocr_worker_count,
+                thread_name_prefix="docuflow-page-ocr",
+            )
+
+            def collect_next_ocr_result() -> None:
+                if not pending_ocr:
+                    return
+                # Prefer a finished page to avoid head-of-line blocking while
+                # retaining a bounded preparation window and page-order output.
+                completed_index = next(
+                    (
+                        index for index in pending_ocr
+                        if page_contexts[index]["ocr_future"].done()
+                    ),
+                    pending_ocr[0],
+                )
+                pending_ocr.remove(completed_index)
+                collect_ocr_result(completed_index)
+
+            try:
+                for page_index, context in ocr_contexts:
+                    if ocr_admission_blocked_error is not None:
+                        context["ocr_prepare_error"] = ocr_admission_blocked_error
+                        ocr_inference_failed += 1
+                        ocr_inference_finished += 1
+                        completed_work_units += 2
+                        report_progress(
+                            "ocr_inference",
+                            total_pages=total_pages,
+                            current_page=page_index + 1,
+                            progress_percent=current_progress_percent(),
+                            work_units_completed=completed_work_units,
+                            work_units_total=total_work_units,
+                            ocr_pages_processed=ocr_inference_finished,
+                            ocr_pages_total=counted_ocr_pages,
+                            failed_pages=ocr_inference_failed,
+                        )
+                        continue
+                    try:
+                        prepare_started = time.perf_counter()
+                        try:
+                            ocr_dpi = resolve_ocr_dpi(
+                                context["page"],
+                                default_dpi=settings.ocr_dpi_default,
+                                max_dpi=max(settings.ocr_dpi_default, settings.ocr_dpi_max),
+                            )
+                            prepared = prepare_ocr_page(
+                                context["page"], dpi=ocr_dpi,
+                                cache_key=document_cache_key,
+                                page_number=page_index + 1,
+                            )
+                        finally:
+                            context["ocr_prepare_seconds"] = (
+                                time.perf_counter() - prepare_started
+                            )
+                        context["ocr_prepared"] = prepared
+                        context["ocr_dpi"] = int(prepared.get("dpi", ocr_dpi))
+                        context["ocr_future"] = ocr_executor.submit(
+                            infer_prepared_ocr, prepared
+                        )
+                        pending_ocr.append(page_index)
+                        completed_work_units += 1  # page render/preparation completed
+                        report_progress(
+                            "preparing_ocr",
+                            total_pages=total_pages,
+                            current_page=page_index + 1,
+                            progress_percent=current_progress_percent(),
+                            work_units_completed=completed_work_units,
+                            work_units_total=total_work_units,
+                            ocr_pages_processed=ocr_inference_finished,
+                            ocr_pages_total=counted_ocr_pages,
+                            failed_pages=ocr_inference_failed,
+                        )
+                        if len(pending_ocr) >= current_pending_ocr_limit():
+                            collect_next_ocr_result()
+                    except Exception as exc:
+                        context["ocr_prepare_error"] = str(exc)[:500]
+                        ocr_inference_failed += 1
+                        # Preparation failed, so both its preparation and
+                        # inference work units are terminal for this page.
+                        completed_work_units += 2
+                        ocr_inference_finished += 1
+                        report_progress(
+                            "ocr_inference",
+                            total_pages=total_pages,
+                            current_page=page_index + 1,
+                            progress_percent=current_progress_percent(),
+                            work_units_completed=completed_work_units,
+                            work_units_total=total_work_units,
+                            ocr_pages_processed=ocr_inference_finished,
+                            ocr_pages_total=counted_ocr_pages,
+                            failed_pages=ocr_inference_failed,
+                        )
+                while pending_ocr:
+                    collect_next_ocr_result()
+            finally:
+                ocr_executor.shutdown(wait=True)
+                ocr_executor = None
+
+        report_progress(
+            "reconstructing_tables",
+            total_pages=total_pages,
+            progress_percent=current_progress_percent(),
+            work_units_completed=completed_work_units,
+            work_units_total=total_work_units,
+            ocr_pages_processed=ocr_inference_finished,
+            ocr_pages_total=counted_ocr_pages,
+        )
+
+        for page_index, context in enumerate(page_contexts):
+            report_progress(
+                "extracting_page",
+                completed_pages=page_index,
+                total_pages=total_pages,
+                current_page=page_index + 1,
+                progress_percent=current_progress_percent(),
+                page_stage="starting",
+                route="scan" if context["use_ocr"] else "native",
+                work_units_completed=completed_work_units,
+                work_units_total=total_work_units,
+                ocr_pages_processed=ocr_inference_finished,
+                ocr_pages_total=counted_ocr_pages,
+            )
+            page = context["page"]
+            page_started = context["page_started"]
+            native_text = context["native_text"]
+            native_text_seconds = context["native_text_seconds"]
+            image_count = context["image_count"]
+            image_coverage = context["image_coverage"]
+            image_info_coverage_seconds = context["image_info_coverage_seconds"]
+            classification_seconds = context["classification_seconds"]
+            source_candidate = context["source_candidate"]
+            use_ocr = context["use_ocr"]
+            ocr_applied = False
+            ocr_word_count = 0
+            ocr_elapsed_seconds: float | None = None
+            ocr_inference_timing: float | None = None
+            render_elapsed_seconds: float | None = None
+            ocr_prepare_seconds = float(context.get("ocr_prepare_seconds", 0.0))
+            ocr_dpi = int(context.get("ocr_dpi", 0) or 0)
+            ocr_image_width = int(
+                (context.get("ocr_prepared") or {}).get("image_width", 0) or 0
+            )
+            ocr_image_height = int(
+                (context.get("ocr_prepared") or {}).get("image_height", 0) or 0
+            )
+            ocr_queue_wait_seconds = 0.0
+            deskew_elapsed_seconds = 0.0
+            stamp_detection_elapsed_seconds = 0.0
+            ocr_cache_hit = False
+            deskew_angle_degrees = 0.0
+            perspective_corrected = False
+            table_timings: dict[str, float] = {}
+            ocr_error: str | None = None
+            page_extraction_started = time.perf_counter()
+            reset_ocr_crop_diagnostics()
+
+            if use_ocr and not run_ocr:
+                ocr_pages_pending += 1
+                table_result = _empty_table_result("ocr_pending")
+            elif use_ocr and not ocr_dependencies_available():
+                ocr_pages_attempted += 1
+                ocr_pages_failed += 1
+                ocr_error = OCR_NOT_INSTALLED_MESSAGE
+                table_result = _empty_table_result("ocr_failed", ocr_error)
+            elif use_ocr:
+                ocr_pages_attempted += 1
+                try:
+                    if context["ocr_prepare_error"]:
+                        raise RuntimeError(context["ocr_prepare_error"])
+                    prepared = context["ocr_prepared"]
+                    ocr_result = context["ocr_result"]
+                    if prepared is None or ocr_result is None:
+                        raise RuntimeError("OCR halaman tidak menghasilkan hasil inferensi.")
+                    ocr_page = build_ocr_page_proxy(page, prepared, ocr_result)
+                    render_elapsed_seconds = getattr(ocr_page, "render_elapsed_seconds", 0.0)
+                    ocr_queue_wait_seconds = float(
+                        ocr_result.get("queue_wait_seconds", 0.0) or 0.0
+                    )
+                    deskew_elapsed_seconds = float(
+                        prepared.get("deskew_elapsed", 0.0) or 0.0
+                    )
+                    stamp_detection_elapsed_seconds = float(
+                        prepared.get("stamp_detection_elapsed", 0.0) or 0.0
+                    )
+                    ocr_cache_hit = bool(getattr(ocr_page, "ocr_cache_hit", False))
+                    deskew_angle_degrees = float(getattr(ocr_page, "deskew_angle_degrees", 0.0))
+                    table_result = extract_tables_from_page(ocr_page, timing_metrics=table_timings)
+                    if getattr(ocr_page, "perspective_matrix", None):
+                        # Extraction ran on the straightened paper; report every
+                        # source box on the original page for highlights.
+                        table_result = map_rectified_geometry(
+                            table_result, ocr_page.perspective_matrix, int(getattr(ocr_page, "_dpi", 150))
+                        )
+                        perspective_corrected = True
+                    ocr_applied = True
+                    ocr_pages_completed += 1
+                    ocr_word_count = ocr_page.ocr_word_count
+                    ocr_elapsed_seconds = ocr_page.ocr_elapsed_seconds
+                    ocr_inference_timing = getattr(
+                        ocr_page, "ocr_inference_elapsed_seconds", ocr_elapsed_seconds
+                    )
+                except Exception as exc:
+                    ocr_pages_failed += 1
+                    ocr_error = str(exc)[:500]
+                    table_result = _empty_table_result("ocr_failed", ocr_error)
+                finally:
+                    discard_prepared_ocr(context.get("ocr_prepared"))
+            else:
+                fast_table = (
+                    extract_grid_table(context["pdfjs_page"])
+                    if context.get("pdfjs_page") is not None else None
+                )
+                # Always run the page-level native extractor so it can discover
+                # every distinct physical table. PDF.js is retained as a
+                # high-confidence candidate, not as a one-table early return
+                # that hides other tables on the same page.
+                table_result = extract_tables_from_page(page, timing_metrics=table_timings)
+                if fast_table is not None:
+                    table_result = _merge_pdfjs_grid_candidate(
+                        table_result, fast_table, page_index + 1
+                    )
+                total_native_tables += int(
+                    table_result.get("source_table_count", len(table_result.get("tables", [])))
+                )
+
+            # OCR-pending and OCR-failed pages still receive a visual warning
+            # inspection. In those states no OCR-backed text association exists,
+            # so detected colored regions are surfaced as candidates, not facts.
+            if "page_review_issues" not in table_result:
+                visual_regions = get_page_stamp_regions(page)
+                page_review_issues = _build_page_visual_review_issues(
+                    page,
+                    visual_regions,
+                    list(table_result.get("tables") or []),
+                    include_unmatched=table_result.get("status") in {"ocr_pending", "ocr_failed"},
+                )
+                page_review_issues.extend(_build_region_review_issues(
+                    page, list(table_result.get("region_review_candidates") or []),
+                ))
+                table_result["page_visual_regions"] = visual_regions
+                table_result["page_review_issues"] = page_review_issues
+                table_result["smart_review_summary"] = build_smart_review_summary(
+                    list(table_result.get("tables") or []),
+                    page_review_issues=page_review_issues,
+                )
+
+            route = "scan" if use_ocr else "native"
+            page_extraction_seconds = time.perf_counter() - page_extraction_started
+            crop_ocr_diagnostics = take_ocr_crop_diagnostics()
+            page_performance_metrics = {
+                "native_text_seconds": round(float(native_text_seconds), 6),
+                "image_info_coverage_seconds": round(float(image_info_coverage_seconds), 6),
+                "classification_seconds": round(float(classification_seconds), 6),
+                "native_table_detection_seconds": round(float(table_timings.get("native_table_detection_seconds", 0.0)), 6),
+                "table_reconstruction_seconds": round(float(table_timings.get("table_reconstruction_seconds", 0.0)), 6),
+                "validation_seconds": round(float(table_timings.get("validation_seconds", 0.0)), 6),
+                "page_extraction_seconds": round(float(page_extraction_seconds), 6),
+                "ocr_prepare_seconds": round(ocr_prepare_seconds, 6),
+                "ocr_dpi": ocr_dpi,
+                "ocr_image_width": ocr_image_width,
+                "ocr_image_height": ocr_image_height,
+                "ocr_render_seconds": round(float(render_elapsed_seconds or 0.0), 6),
+                "ocr_inference_seconds": round(float(ocr_inference_timing or 0.0), 6),
+                "ocr_queue_wait_seconds": round(ocr_queue_wait_seconds, 6),
+                "ocr_deskew_seconds": round(deskew_elapsed_seconds, 6),
+                "ocr_stamp_detection_seconds": round(stamp_detection_elapsed_seconds, 6),
+            }
+            page_performance_metrics.update({
+                str(key): round(float(value), 6)
+                for key, value in crop_ocr_diagnostics.items()
+                if isinstance(value, (int, float))
+            })
+            # Include optional sub-stage timings emitted by the table pipeline
+            # without changing the stable legacy metrics above.
+            page_performance_metrics.update({
+                str(key): round(float(value), 6)
+                for key, value in table_timings.items()
+                if isinstance(value, (int, float))
+                and key not in page_performance_metrics
+            })
+            logger.info(
+                "PDF page timing page=%d route=%s classification=%.6f native_text=%.6f "
+                "image_info_coverage=%.6f native_table_detection=%.6f "
+                "ocr_prepare=%.6f render=%.6f ocr_queue_wait=%.6f "
+                "ocr_inference=%.6f deskew=%.6f stamp_detection=%.6f "
+                "table_reconstruction=%.6f validation=%.6f "
+                "crop_calls=%d crop_seconds=%.6f crop_inference_calls=%d "
+                "crop_inference_seconds=%.6f ocr_dpi=%d raster=%dx%d "
+                "header_calls=%d header_seconds=%.6f "
+                "text_line_calls=%d text_line_seconds=%.6f "
+                "stamp_crop_calls=%d stamp_crop_seconds=%.6f total=%.6f",
+                page_index + 1, route, classification_seconds, native_text_seconds,
+                image_info_coverage_seconds,
+                table_timings.get("native_table_detection_seconds", 0.0),
+                ocr_prepare_seconds, render_elapsed_seconds or 0.0,
+                ocr_queue_wait_seconds, ocr_inference_timing or 0.0,
+                deskew_elapsed_seconds, stamp_detection_elapsed_seconds,
+                table_timings.get("table_reconstruction_seconds", 0.0),
+                table_timings.get("validation_seconds", 0.0),
+                int(sum(
+                    float(value) for key, value in crop_ocr_diagnostics.items()
+                    if key.endswith("_calls") and not key.endswith("_inference_calls")
+                )),
+                float(sum(
+                    float(value) for key, value in crop_ocr_diagnostics.items()
+                    if key.endswith("_seconds") and not key.endswith("_inference_seconds")
+                )),
+                int(sum(
+                    float(value) for key, value in crop_ocr_diagnostics.items()
+                    if key.endswith("_inference_calls")
+                )),
+                float(sum(
+                    float(value) for key, value in crop_ocr_diagnostics.items()
+                    if key.endswith("_inference_seconds")
+                )),
+                ocr_dpi, ocr_image_width, ocr_image_height,
+                int(crop_ocr_diagnostics.get("header_calls", 0)),
+                float(crop_ocr_diagnostics.get("header_seconds", 0.0)),
+                int(crop_ocr_diagnostics.get("text_line_calls", 0)),
+                float(crop_ocr_diagnostics.get("text_line_seconds", 0.0)),
+                int(crop_ocr_diagnostics.get("stamp_numeric_calls", 0)),
+                float(crop_ocr_diagnostics.get("stamp_numeric_seconds", 0.0)),
+                time.perf_counter() - page_started,
+            )
+
+            pages.append({
+                "page_number": page_index + 1,
+                "_page_height": float(page.rect.height),
+                "source_candidate": source_candidate,
+                "image_coverage": round(image_coverage, 4),
+                # ``has_text`` is assigned while classifying all pages above;
+                # by this result-building loop it contains the last page's
+                # value. Derive the flag from this page's own native text so
+                # mixed/native pages are not misreported as scans.
+                "has_extractable_text": bool(native_text),
+                "native_text": native_text,
+                "native_text_trusted": not use_ocr,
+                "native_text_char_count": len(native_text),
+                "image_count": image_count,
+                "ocr_applied": ocr_applied,
+                "ocr_word_count": ocr_word_count,
+                "ocr_elapsed_seconds": ocr_elapsed_seconds,
+                "ocr_cache_hit": ocr_cache_hit,
+                "deskew_angle_degrees": deskew_angle_degrees,
+                "perspective_corrected": perspective_corrected,
+                "ocr_error": ocr_error,
+                "table_extraction_status": table_result.get("status", "detection_error"),
+                "tables": table_result.get("tables", []),
+                "page_visual_regions": table_result.get("page_visual_regions", []),
+                "page_review_issues": table_result.get("page_review_issues", []),
+                "smart_review_summary": table_result.get("smart_review_summary", {}),
+                "source_table_count": int(table_result.get("source_table_count", len(table_result.get("tables", [])))),
+                "data_table_count": int(table_result.get("data_table_count", sum(
+                    1 for item in (table_result.get("tables") or [])
+                    if item.get("is_data_table") is not False and int(item.get("row_count") or 0) > 0
+                ))),
+                "region_classification": table_result.get("region_classification", {}),
+                "region_review_candidates": table_result.get("region_review_candidates", []),
+                "region_document_forms": table_result.get("region_document_forms", []),
+                "document_info_boxes": table_result.get("document_info_boxes", []),
+                "region_non_table_candidates": table_result.get("region_non_table_candidates", []),
+                # Legacy metadata/summary collections remain empty for API
+                # compatibility. Positioned document-level value evidence is
+                # exposed separately and never promoted to a line-item table.
+                "metadata_items": [],
+                "metadata_groups": [],
+                "key_value_group_count": 0,
+                "document_metadata_table": None,
+                "summary_items": [],
+                "document_value_evidence": table_result.get("document_value_evidence", []),
+                "document_metric_evidence": table_result.get("document_metric_evidence", []),
+                "repeated_header_evidence": table_result.get("repeated_header_evidence", []),
+                "table_detection_methods": table_result.get("methods_attempted", []),
+                "table_detection_methods_failed": table_result.get("methods_failed", []),
+                "performance_metrics": page_performance_metrics,
+            })
+
+            completed_work_units += 1
+            report_progress(
+                "extracting_page",
+                completed_pages=page_index + 1,
+                total_pages=total_pages,
+                current_page=page_index + 1,
+                failed_pages=sum(
+                    page_result.get("table_extraction_status") in {
+                        "ocr_failed", "detection_error", "extraction_error",
+                    }
+                    for page_result in pages
+                ),
+                progress_percent=current_progress_percent(),
+                page_stage="completed",
+                route="scan" if use_ocr else "native",
+                work_units_completed=completed_work_units,
+                work_units_total=total_work_units,
+                ocr_pages_processed=ocr_inference_finished,
+                ocr_pages_total=counted_ocr_pages,
+            )
+
+        report_progress(
+            "validating_tables",
+            completed_pages=len(pages),
+            total_pages=total_pages,
+            failed_pages=sum(
+                page_result.get("table_extraction_status") in {
+                    "ocr_failed", "detection_error", "extraction_error",
+                }
+                for page_result in pages
+            ),
+            progress_percent=current_progress_percent(),
+            work_units_completed=completed_work_units,
+            work_units_total=total_work_units,
+            ocr_pages_processed=ocr_inference_finished,
+            ocr_pages_total=counted_ocr_pages,
+        )
+        _inherit_continuation_table_headers(pages)
+        _inherit_continuation_table_titles(pages)
+        carry_forward_links = _link_cross_page_value_evidence(pages)
+        for page in pages:
+            page.pop("_page_height", None)
+
+        total_tables = sum(int(page.get("source_table_count", len(page["tables"]))) for page in pages)
+        total_data_tables = sum(int(page.get("data_table_count", 0)) for page in pages)
+        total_document_value_evidence = sum(len(page.get("document_value_evidence") or []) for page in pages)
+        total_document_metric_evidence = sum(len(page.get("document_metric_evidence") or []) for page in pages)
+        total_summary_items = sum(len(page["summary_items"]) for page in pages)
+        ocr_status = (
+            "partial_failure" if ocr_pages_failed else
+            "pending" if ocr_pages_pending else
+            "completed" if ocr_pages_completed else
+            "ready_no_scan_pages"
+        )
+        overall_status = (
+            "partial_failure" if ocr_pages_failed else
+            "ocr_pending" if ocr_pages_pending else
+            "completed"
+        )
+
+        result = {
+            "page_count": len(document),
+            "pages": pages,
+            "smart_review_summary": aggregate_smart_review_summaries(pages),
+            "review_required": any(
+                int((page.get("smart_review_summary") or {}).get("pending_count") or 0) > 0
+                for page in pages
+            ),
+            "performance_metrics": {
+                "native_text_seconds": round(sum(
+                    float(context.get("native_text_seconds", 0.0))
+                    for context in page_contexts
+                ), 6),
+                "image_info_coverage_seconds": round(sum(
+                    float(context.get("image_info_coverage_seconds", 0.0))
+                    for context in page_contexts
+                ), 6),
+                "classification_seconds": round(sum(
+                    float(context.get("native_text_seconds", 0.0))
+                    + float(context.get("image_info_coverage_seconds", 0.0))
+                    + float(context.get("classification_seconds", 0.0))
+                    for context in page_contexts
+                ), 6),
+                "pdfjs_inspection_seconds": round(float(pdfjs_inspection_seconds), 6),
+                "page_extraction_seconds": round(sum(
+                    float(page.get("performance_metrics", {}).get("page_extraction_seconds", 0.0))
+                    for page in pages
+                ), 6),
+                "slowest_page_seconds": round(max((
+                    float(page.get("performance_metrics", {}).get("page_extraction_seconds", 0.0))
+                    for page in pages
+                ), default=0.0), 6),
+                "slowest_page_number": max(
+                    pages,
+                    key=lambda page: float(page.get("performance_metrics", {}).get("page_extraction_seconds", 0.0)),
+                    default={},
+                ).get("page_number"),
+                "ocr_prepare_seconds": round(sum(
+                    float(context.get("ocr_prepare_seconds", 0.0))
+                    for context in page_contexts
+                ), 6),
+                "ocr_inference_seconds": round(sum(
+                    float(page.get("performance_metrics", {}).get("ocr_inference_seconds", 0.0))
+                    for page in pages
+                ), 6),
+                "ocr_queue_wait_seconds": round(sum(
+                    float(page.get("performance_metrics", {}).get("ocr_queue_wait_seconds", 0.0))
+                    for page in pages
+                ), 6),
+                "ocr_crop_recovery_seconds": round(sum(
+                    float(page.get("performance_metrics", {}).get("text_line_seconds", 0.0))
+                    + float(page.get("performance_metrics", {}).get("header_seconds", 0.0))
+                    + float(page.get("performance_metrics", {}).get("stamp_numeric_seconds", 0.0))
+                    for page in pages
+                ), 6),
+                "ocr_crop_inference_calls": int(sum(
+                    int(page.get("performance_metrics", {}).get("text_line_inference_calls", 0))
+                    + int(page.get("performance_metrics", {}).get("header_inference_calls", 0))
+                    + int(page.get("performance_metrics", {}).get("stamp_numeric_inference_calls", 0))
+                    for page in pages
+                )),
+            },
+            # Preserve the old field for existing frontend callers; add an
+            # accurately named total that includes OCR-derived source tables.
+            "total_native_tables_detected": total_native_tables,
+            "total_tables_detected": total_tables,
+            "total_data_tables_detected": total_data_tables,
+            "total_summary_items_detected": total_summary_items,
+            "total_document_value_evidence": total_document_value_evidence,
+            "total_document_metric_evidence": total_document_metric_evidence,
+            "carry_forward_links": carry_forward_links,
+            "scanned_pages_waiting_for_ocr": ocr_pages_pending,
+            "scanned_pages_ocr_failed": ocr_pages_failed,
+            "ocr_pages_attempted": ocr_pages_attempted,
+            "ocr_pages_completed": ocr_pages_completed,
+            "ocr_status": ocr_status,
+            "table_extraction_status": overall_status,
+        }
+        page_failures = sum(
+            page.get("table_extraction_status") in {
+                "ocr_failed", "detection_error", "extraction_error",
+            }
+            for page in pages
+        )
+        report_progress(
+            "completed" if page_failures == 0 else "failed",
+            status="completed" if page_failures == 0 else "partial_failure",
+            completed_pages=len(pages),
+            total_pages=len(pages),
+            failed_pages=page_failures,
+            progress_percent=100,
+            work_units_completed=total_work_units,
+            work_units_total=total_work_units,
+            ocr_pages_processed=ocr_inference_finished,
+            ocr_pages_total=counted_ocr_pages,
+        )
+        return result
+    finally:
+        if ocr_executor is not None:
+            ocr_executor.shutdown(wait=True, cancel_futures=True)
+        for context in page_contexts:
+            prepared = context.get("ocr_prepared")
+            if prepared is not None:
+                discard_prepared_ocr(prepared)
+        document.close()
