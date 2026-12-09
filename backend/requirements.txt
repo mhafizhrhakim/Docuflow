@@ -1,0 +1,18 @@
+# DocuFlow backend runtime dependencies (exact pins).
+# Transitive versions are fixed by requirements.lock; install with:
+#   python -m pip install -r backend/requirements.txt -c backend/requirements.lock
+# PyMuPDF stays on 1.27.2.3: 1.28.x made get_image_info/bboxlog ~100x slower on
+# vector-heavy pages (a 16-page vendor PDF: ~6 s on 1.27.2.3 vs ~1096 s on 1.28.2).
+fastapi==0.161.1
+uvicorn[standard]==0.54.0
+python-multipart==0.0.32
+openpyxl==3.1.5
+PyMuPDF==1.27.2.3
+rapidocr==3.10.0
+onnxruntime==1.31.1
+opencv-python-headless==5.0.0.93
+# Image uploads (PNG/JPG -> PDF, EXIF rotation); already pulled in by rapidocr, now used directly (v2.20).
+pillow==13.0.0
+rapidfuzz==3.14.6
+# Pure-Python Hunspell-compatible parser for bundled offline .dic/.aff pairs.
+spylls==0.1.7

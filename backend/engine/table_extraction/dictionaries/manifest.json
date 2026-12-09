@@ -1,0 +1,73 @@
+{
+  "engine_version": "phase6-word-evidence-symspell-hunspell-2",
+  "candidate_index": "symspell-style-delete-index",
+  "hunspell_adapter": {
+    "implementation": "spylls",
+    "version": "0.1.7",
+    "license": "MPL-2.0",
+    "source": "https://github.com/zverok/spylls",
+    "lookup_and_suggestions": true,
+    "affix_rules": true,
+    "full_morphological_analysis": false,
+    "known_compatibility_boundary": "Spylls documents near-complete/pragmatic Hunspell compatibility, but not every rare directive is fully implemented. Verify the pinned Indonesian and English dictionaries with integration tests."
+  },
+  "upstream_dictionaries": {
+    "repository": "https://github.com/LibreOffice/dictionaries",
+    "commit": "79195b017e6d70151337856c59e7d13d311d6630",
+    "commit_date_utc": "2026-11-24T12:38:09Z",
+    "locales": {
+      "id_ID": {
+        "affix": "id/id_ID.aff",
+        "dictionary": "id/id_ID.dic",
+        "license_file": "id/LICENSE-dict",
+        "license": "LGPL-3.0-only",
+        "attribution_file": "id/README-dict.adoc",
+        "git_blob_sha1": {
+          "id/id_ID.aff": "6b1b68cdc83246434c2c87358dbd56470c26b17a",
+          "id/id_ID.dic": "b7dbe8e70d11262536d56d710a9072b6e186084a",
+          "id/LICENSE-dict": "341c30bda4457610db4829294e5d7e526d4c835b",
+          "id/README-dict.adoc": "e619633d9f439495cd39488282e45a2c2880e210"
+        }
+      },
+      "en_US": {
+        "affix": "en/en_US.aff",
+        "dictionary": "en/en_US.dic",
+        "license_file": "en/license.txt",
+        "attribution_files": ["en/README.txt", "en/README_en_US.txt", "en/package-description.txt"],
+        "license": "See upstream English dictionary license and component attribution; includes GPL-2.0 and separately identified upstream components/licenses.",
+        "git_blob_sha1": {
+          "en/en_US.aff": "290acfe87caf0f7ef44cf04dba4cd3b3cf2dbc58",
+          "en/en_US.dic": "b41fd203e6daf76934db99dec6572a230516368a",
+          "en/license.txt": "e37680cf1385db400bff88ac103d30e876a5103e",
+          "en/README.txt": "16ef20b51bac8b73e625836ec71ee90a717409cb",
+          "en/README_en_US.txt": "4585c30cedd1d06508b0a0b488ddbf27c3094cdd",
+          "en/package-description.txt": "d178665cbe788d1b9e7d1056eda93493efa80e36"
+        }
+      },
+      "en_GB": {
+        "affix": "en/en_GB.aff",
+        "dictionary": "en/en_GB.dic",
+        "license_file": "en/license.txt",
+        "attribution_files": ["en/README.txt", "en/README_en_GB.txt", "en/package-description.txt"],
+        "license": "See upstream English dictionary license and component attribution; includes GPL-2.0 and separately identified upstream components/licenses.",
+        "git_blob_sha1": {
+          "en/en_GB.aff": "9a084c73a41341c96ca25cb35d35aba8542d56f2",
+          "en/en_GB.dic": "3237865eb11f85c34a650f18757c9c54f3d98bd3",
+          "en/license.txt": "e37680cf1385db400bff88ac103d30e876a5103e",
+          "en/README.txt": "16ef20b51bac8b73e625836ec71ee90a717409cb",
+          "en/README_en_GB.txt": "505bc27b56627ede5febbeb38d9ee2ede892d0ec",
+          "en/package-description.txt": "d178665cbe788d1b9e7d1056eda93493efa80e36"
+        }
+      }
+    }
+  },
+  "delivery": {
+    "dictionary_files_included_in_patch_zip": false,
+    "dictionary_files_installed_by": "scripts/install-hunspell-dictionaries.ps1",
+    "first_time_setup_network_required": true,
+    "runtime_network_required_after_setup": false,
+    "download_is_pinned_to_commit": true,
+    "download_verification": "Git object SHA-1 computed over downloaded bytes and compared to the pinned upstream blob identifier",
+    "runtime_fallback": "Curated project vocabulary remains available when Spylls or dictionary payloads are not installed; API status explicitly reports engine readiness."
+  }
+}
