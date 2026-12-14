@@ -32,7 +32,7 @@ function isDataTable(table) {
 /** Small, list-friendly summary of an extraction result. */
 export function summarizeResult(result) {
   const pages = Array.isArray(result?.pages) ? result.pages : [];
-  const failedStatuses = new Set(["ocr_failed", "detection_error", "extraction_error", "ocr_pending", "awaiting_ocr"]);
+  const failedStatuses = new Set(["ocr_failed", "detection_error", "extraction_error", "rotated_page", "ocr_pending", "awaiting_ocr"]);
   let tables = 0;
   let rows = 0;
   let reviewCells = 0;

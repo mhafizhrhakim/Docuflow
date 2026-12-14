@@ -19,6 +19,12 @@ from typing import Any
 
 import pymupdf
 
+from backend.engine.render_budget import (
+    MAX_STAMP_RENDER_PIXELS,
+    bounded_dpi,
+    bounded_scale,
+)
+
 from backend.config.config import settings
 from backend.runtime.resource_scheduler import scheduler
 from backend.runtime.system_resources import adaptive_cache_budget_bytes
@@ -101,7 +107,7 @@ _OCR_CACHE_DIR = (
     else settings.data_dir / "ocr-cache"
 )
 _LEGACY_OCR_CACHE_DIR = Path(__file__).resolve().parents[1] / "storage" / "work" / "ocr-cache"
-_OCR_CACHE_VERSION = 6  # 6: v2.22 glued words split at visible gaps; 5: perspective-rectified frame + matrix
+_OCR_CACHE_VERSION = 8  # 8: v2.29 colored stamp ink (ring/box stamps) removed before OCR; 6: v2.22 glued words split at visible gaps; 5: perspective-rectified frame + matrix
 _STAMP_DETECTOR_VERSION = 2
 # Size backstop only (age limits below do most of the cleaning): the budget
 # follows free disk space, never below this floor. DOCUFLOW_OCR_CACHE_MAX_MB
@@ -1073,7 +1079,7 @@ def _detect_colored_stamp_regions(
     review hints. The detector never masks pixels or changes OCR text.
     Normalized boxes keep the cache independent from raster dimensions.
     """
-    if not image_bytes:
+    if not image_bytes and decoded_image is None:
         return []
     try:
         import cv2
@@ -1163,6 +1169,110 @@ def _detect_colored_stamp_regions(
         return []
 
 
+def _has_stamp_border(region_mask: Any) -> bool:
+    """True when colored ink in the region draws a closed outline (ring or box).
+
+    Round and rectangular stamps have a printed border. Colored printed text
+    (a blue form template, a red heading) has none, and is never erased.
+    """
+    import cv2
+    import numpy as np
+
+    height, width = region_mask.shape[:2]
+    if height < 20 or width < 20:
+        return False
+    near = cv2.dilate(region_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    closed = cv2.morphologyEx(region_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return False
+    largest = max(contours, key=cv2.contourArea)
+    if len(largest) < 20:
+        return False
+
+    def coverage(points: list[tuple[float, float]]) -> float:
+        hits = 0
+        for x, y in points:
+            xi, yi = int(round(x)), int(round(y))
+            if 0 <= xi < width and 0 <= yi < height and near[yi, xi]:
+                hits += 1
+        return hits / max(1, len(points))
+
+    (cx, cy), (major, minor), angle = cv2.fitEllipse(largest)
+    theta = np.deg2rad(angle)
+    ring = []
+    for step in range(96):
+        t = 2.0 * np.pi * step / 96.0
+        ex, ey = (major / 2.0) * np.cos(t), (minor / 2.0) * np.sin(t)
+        ring.append((cx + ex * np.cos(theta) - ey * np.sin(theta), cy + ex * np.sin(theta) + ey * np.cos(theta)))
+    x, y, box_width, box_height = cv2.boundingRect(largest)
+    box = []
+    for step in range(24):
+        f = step / 23.0
+        box += [(x + f * (box_width - 1), y + 1), (x + f * (box_width - 1), y + box_height - 2),
+                (x + 1, y + f * (box_height - 1)), (x + box_width - 2, y + f * (box_height - 1))]
+    return max(coverage(ring), coverage(box)) >= 0.7
+
+
+def _remove_colored_stamp_ink(image: Any) -> Any | None:
+    """v2.29: white out colored stamp ink before page OCR; None when nothing changed.
+
+    A blue or red stamp over printed text makes the line detector merge or drop
+    the text beneath it, so an item can vanish from the table. Inside each
+    stamp region found by the colored-stamp detector, saturated ink is turned
+    to paper. Pixels dark in every channel stay: where black text and stamp
+    ink overlap, the black text wins. A region that is mostly colored (a filled banner or cell
+    shading with white text in it) is left alone, so printed content is never
+    erased, and neither is colored ink without a stamp's ring or box border
+    (a blue form template, a red heading). The image used for crops, previews
+    and stamp flags is unchanged.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        if image is None or len(getattr(image, "shape", ())) != 3:
+            return None
+        height, width = image.shape[:2]
+        regions = _detect_colored_stamp_regions(None, decoded_image=image)
+        if not regions:
+            return None
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        colored = ((hsv[..., 1] >= 30) & (hsv[..., 2] >= 60)).astype(np.uint8)
+        pad = max(4, int(min(width, height) * 0.004))
+        cleaned = image.copy()
+        changed = False
+        for box in regions:
+            x0 = max(0, int(float(box[0]) * width) - pad)
+            y0 = max(0, int(float(box[1]) * height) - pad)
+            x1 = min(width, int(float(box[2]) * width) + pad)
+            y1 = min(height, int(float(box[3]) * height) + pad)
+            if x1 - x0 < 8 or y1 - y0 < 8:
+                continue
+            region = colored[y0:y1, x0:x1]
+            density = float(region.mean())
+            if density < 0.003 or density > 0.40:
+                continue
+            if not _has_stamp_border(region * 255):
+                continue  # colored printed text, not a stamp: keep it
+            spread = cv2.dilate(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            # Blue or red ink is bright in its own channel (V >= 95) even where
+            # its luminance is low; black text and black-over-stamp pixels are
+            # dark in every channel and stay.
+            local_hsv = hsv[y0:y1, x0:x1]
+            target = (spread > 0) & (local_hsv[..., 2] >= 95) & (
+                (local_hsv[..., 1] >= 30) | (gray[y0:y1, x0:x1] >= 150)
+            )
+            if not target.any():
+                continue
+            cleaned[y0:y1, x0:x1][target] = 255
+            changed = True
+        return cleaned if changed else None
+    except Exception:
+        return None
+
+
 def get_page_stamp_regions(page: Any, *, dpi: int = 150) -> list[list[float]]:
     """Return conservative colored-ink review regions in source-page points.
 
@@ -1198,8 +1308,10 @@ def get_page_stamp_regions(page: Any, *, dpi: int = 150) -> list[list[float]]:
         if width <= 0 or height <= 0:
             return []
         render_page = source_page
+        # v2.32: bounded, so an oversized page cannot exhaust memory.
+        stamp_dpi = bounded_dpi(rect, max(72, int(dpi)), MAX_STAMP_RENDER_PIXELS)
         pixmap = render_page.get_pixmap(
-            matrix=pymupdf.Matrix(max(72, int(dpi)) / 72.0, max(72, int(dpi)) / 72.0),
+            matrix=pymupdf.Matrix(stamp_dpi / 72.0, stamp_dpi / 72.0),
             alpha=False,
         )
         normalized = _detect_colored_stamp_regions(pixmap.tobytes("png"))
@@ -1253,6 +1365,8 @@ def render_source_crop(
     if not callable(getattr(source_page, "get_pixmap", None)):
         return None
     x0, y0, x1, y1 = (float(value) for value in bbox)
+    # v2.32: a crop of an oversized region stays within the pixel budget.
+    scale = bounded_scale(pymupdf.Rect(x0, y0, x1, y1), float(scale))
     shear = float(getattr(page, "_shear_k", 0.0) or 0.0)
     if abs(shear) < 1e-4:
         pixmap = source_page.get_pixmap(
@@ -1398,6 +1512,7 @@ def recognize_ocr_text_line_crop(
     bbox: tuple[float, float, float, float] | list[float],
     *,
     dpi: int = 450,
+    remove_colored_ink: bool = False,
 ) -> dict[str, Any] | None:
     """Read one geometrically isolated text line omitted by full-page OCR.
 
@@ -1426,6 +1541,13 @@ def recognize_ocr_text_line_crop(
         image = render_source_crop(page, (x0, y0, x1, y1), scale)
         if image is None or image.shape[1] < 30 or image.shape[0] < 12:
             return None
+        if remove_colored_ink:
+            # v2.29: a cell under a blue or red stamp is read without the stamp.
+            hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+            stamp_ink = (hsv[..., 2] >= 95) & (hsv[..., 1] >= 30)
+            if stamp_ink.any():
+                image = image.copy()
+                image[stamp_ink] = 255
         gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
         ink = cv2.threshold(
             gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
@@ -1925,8 +2047,8 @@ def resolve_ocr_dpi(page: Any, default_dpi: int = 150, *, max_dpi: int = 210) ->
             except Exception:
                 continue
         if not image_dpis:
-            return int(default_dpi)
-        return min(int(max_dpi), max(int(default_dpi), int(round(max(image_dpis)))))
+            return bounded_dpi(rect, int(default_dpi))
+        return bounded_dpi(rect, min(int(max_dpi), max(int(default_dpi), int(round(max(image_dpis))))))
     except Exception:
         return int(default_dpi)
 
@@ -1961,6 +2083,8 @@ def prepare_ocr_page(
     PyMuPDF page rendering stays outside inference workers; only independent
     raster files are handed to the bounded ONNX inference pool.
     """
+    # v2.32: a page far larger than paper is rendered within a pixel budget.
+    dpi = bounded_dpi(getattr(getattr(page, "_page", page), "rect", None), dpi)
     cache_path = (
         _ocr_cache_path(cache_key, int(page_number), dpi)
         if cache_key is not None and page_number is not None else None
@@ -2042,6 +2166,11 @@ def prepare_ocr_page(
                 if not cv2.imwrite(str(temp_path), corrected_image):
                     deskew_matrix = None
                     deskew_angle = 0.0
+            # v2.29: OCR reads the page with colored stamp ink removed.
+            ocr_source = corrected_image if deskew_matrix is not None else decoded_image
+            stamp_free = _remove_colored_stamp_ink(ocr_source)
+            if stamp_free is not None:
+                cv2.imwrite(str(temp_path), stamp_free)
         except Exception:
             # cv2 is optional at runtime; the dependency is declared for normal
             # installs, but OCR remains available if it cannot be imported.
@@ -2068,6 +2197,59 @@ def prepare_ocr_page(
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
         raise
+
+
+class OCRNoTextError(RuntimeError):
+    """OCR found no text at all on the page (v2.32).
+
+    Either the page is blank (the back of a sheet in a duplex scan) or its
+    print is too faint or too dark to read; ``page_image_is_blank`` tells
+    the two apart.
+    """
+
+
+def page_image_is_blank(image_bytes: bytes | None) -> bool:
+    """True when the rendered page has (almost) no marks at all.
+
+    Ink is anything clearly darker than the paper, so a grey photocopy
+    background is not ink while faint print still is. A page with only a few
+    specks or a fold line counts as blank; a faded page full of text does not.
+    """
+    if not image_bytes:
+        return False
+    try:
+        import cv2
+        import numpy as np
+
+        gray = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.size == 0:
+            return False
+        small = cv2.resize(gray, (max(1, gray.shape[1] // 2), max(1, gray.shape[0] // 2)), interpolation=cv2.INTER_AREA)
+        paper = float(np.percentile(small, 90))
+        ink = small < max(0.0, paper - 40.0)
+        return float(ink.mean()) < 0.0005
+    except Exception:
+        return False
+
+
+def page_text_is_turned(entries: list[dict[str, Any]] | None) -> bool:
+    """True when most read text runs top-to-bottom: the page lies on its side."""
+    tall = wide = 0
+    for entry in entries or []:
+        points = entry.get("points") or entry.get("box") or []
+        try:
+            xs = [float(point[0]) for point in points]
+            ys = [float(point[1]) for point in points]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if len(xs) < 2 or len(str(entry.get("text") or "").strip()) < 3:
+            continue
+        width, height = max(xs) - min(xs), max(ys) - min(ys)
+        if height > 1.5 * width:
+            tall += 1
+        elif width > 1.5 * height:
+            wide += 1
+    return tall >= 6 and tall > 3 * max(1, wide)
 
 
 def infer_prepared_ocr(prepared: dict[str, Any]) -> dict[str, Any]:
@@ -2128,7 +2310,7 @@ def infer_prepared_ocr(prepared: dict[str, Any]) -> dict[str, Any]:
             elapsed = time.perf_counter() - inference_started
 
     if not entries:
-        raise RuntimeError("RapidOCR tidak menghasilkan kotak teks per kata.")
+        raise OCRNoTextError("Tidak ada teks yang terbaca di halaman ini.")
     if cache_path is not None and not cache_hit:
         _write_ocr_cache(
             cache_path,

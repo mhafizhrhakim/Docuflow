@@ -262,7 +262,7 @@ _CODE_HEADER = re.compile(
     r"art(?:icle|\.)?\s*no\.?|catalog(?:ue)?\s*no\.?|stock\s*no\.?|material\s*(?:no\.?|code))$",
     re.I,
 )
-_ROW_NUMBER_HEADER = re.compile(r"^(?:no\.?|nr\.?|#|s\.?\s*no\.?|s/n|line|item\s*#)$", re.I)
+_ROW_NUMBER_HEADER = re.compile(r"^(?:no\.?|nr\.?|#|s\.?\s*no\.?|s/n|line(?:\s*no\.?)?|item\s*#|sr\.?\s*no\.?)$", re.I)
 _NUMBER_HEADER = re.compile(
     r"^(?:q'?ty\.?|qnty|quantity|kuantitas|banyak(?:nya)?|unit\s*price|price|harga(?:\s*satuan)?|rate|"
     r"amount|total|total\s*price|jumlah(?:\s*harga)?|nilai|sub\s*total|net\s*amount|line\s*total)$",
@@ -316,6 +316,17 @@ def check_column_patterns(table: dict[str, Any]) -> int:
                     suspicious = True
             if (row_number_header or number_header) and any(word in foreign for word in _plain_words(text)):
                 suspicious = True
+            numbers_in_cell = re.findall(r"\d+", text)
+            if row_number_header and len(numbers_in_cell) >= 2 and re.fullmatch(r"[\d\s]+", text):
+                # v2.28: "113 114" in one row-number cell: an item whose text
+                # could not be read (a stamp over it) was merged into this row.
+                _mark(
+                    table, r, [column], "row_number_cell_has_two_items",
+                    f"Sel nomor ini berisi lebih dari satu nomor barang ({', '.join(numbers_in_cell)}). "
+                    "Kemungkinan ada baris yang tidak terbaca (mis. tertutup cap) dan tergabung ke baris ini; cocokkan dengan PDF sumber.",
+                )
+                marked += 1
+                continue
             if not suspicious:
                 continue
             already = r < len(cell_flags) and isinstance(cell_flags[r], list) and column < len(cell_flags[r]) and cell_flags[r][column]
@@ -325,6 +336,102 @@ def check_column_patterns(table: dict[str, Any]) -> int:
                 table, r, [column], "cell_differs_from_column_pattern",
                 f"Isi sel ini ('{text}') tidak sesuai pola kolom {_header(table, column)}; "
                 "mungkin ada teks dari kolom sebelah. Cocokkan dengan PDF sumber.",
+            )
+            marked += 1
+    return marked
+
+
+def check_text_crossing_ruled_columns(table: dict[str, Any]) -> int:
+    """v2.28: in a ruled scanned table, mark cells holding a word that runs over
+    a column rule. Printed cell text stays inside its rules; a word that crosses
+    one is a stamp, a hand note or a strike-through, and may have replaced or
+    mixed with the cell's own text."""
+    if "raster_grid" not in str(table.get("detection_strategy") or ""):
+        return 0
+    if not any(_clean(header) for header in (table.get("headers") or [])):
+        return 0  # a boxed letterhead or address block, not an item table
+    rows = table.get("rows") or []
+    boxes = table.get("cell_source_bboxes") or []
+    ocr = table.get("cell_ocr_data") or []
+    marked = 0
+    for r, row in enumerate(rows):
+        if r >= len(boxes) or r >= len(ocr) or not isinstance(row, list):
+            continue
+        crossing_columns: set[int] = set()
+        for c in range(len(row)):
+            if c >= len(boxes[r]) or c >= len(ocr[r]) or not isinstance(ocr[r][c], dict):
+                continue
+            box = boxes[r][c]
+            if not (isinstance(box, (list, tuple)) and len(box) == 4):
+                continue
+            value = _clean(row[c])
+            for word in ocr[r][c].get("words") or []:
+                wbox = word.get("source_bbox") if isinstance(word, dict) else None
+                text = _clean(word.get("text") if isinstance(word, dict) else "")
+                if not (isinstance(wbox, (list, tuple)) and len(wbox) == 4 and text and text in value):
+                    continue
+                # Only rules between two columns count; the table's outer edge
+                # is often not ruled and long text may run past it.
+                over_left = float(box[0]) - float(wbox[0]) if c > 0 else 0.0
+                over_right = float(wbox[2]) - float(box[2]) if c < len(row) - 1 else 0.0
+                inside = min(float(wbox[2]), float(box[2])) - max(float(wbox[0]), float(box[0]))
+                if inside >= 4.0 and max(over_left, over_right) >= 6.0:
+                    crossing_columns.add(c)
+                    crossing_columns.add(c + 1 if over_right >= over_left else c - 1)
+        crossing_columns = {c for c in crossing_columns if 0 <= c < len(row)}
+        if not crossing_columns:
+            continue
+        _mark(
+            table, r, sorted(crossing_columns), "text_crosses_column_rule",
+            "Ada tulisan yang melewati garis kolom di baris ini (kemungkinan cap, coretan, atau tulisan tangan); "
+            "isi sel bisa tertutup atau tercampur. Cocokkan dengan PDF sumber.",
+        )
+        marked += 1
+    return marked
+
+
+def check_repeated_codes(table: dict[str, Any]) -> int:
+    """v2.28: a description that repeats one code ("IMPA: 991721, IMPA no:
+    991721") but shows two versions differing in one digit holds a misread
+    digit. The cell is marked; which version is right is for the reader.
+    v2.31: also when one version lost a digit ("999001" and "99001")."""
+    rows = table.get("rows") or []
+    marked = 0
+    for r, row in enumerate(rows):
+        if not isinstance(row, list):
+            continue
+        for c, value in enumerate(row):
+            # Codes of five or more characters, mostly digits ("991721", and a
+            # misread "99172T" or "99I721").
+            numbers = [
+                token for token in re.findall(r"(?<![\w.,])[0-9A-Z]{5,}(?![\w]|[.,]\d)", _clean(value))
+                if sum(ch.isdigit() for ch in token) >= max(4, len(token) - 1)
+            ]
+
+            def _one_apart(a: str, b: str) -> bool:
+                if abs(len(a) - len(b)) == 1 and a.isdigit() and b.isdigit():
+                    # v2.31: one digit dropped on a faint scan ("999001" read
+                    # as "99001" the second time).
+                    longer, shorter = (a, b) if len(a) > len(b) else (b, a)
+                    return any(longer[:k] + longer[k + 1:] == shorter for k in range(len(longer)))
+                if len(a) != len(b) or sum(x != y for x, y in zip(a, b)) != 1:
+                    return False
+                if not (a.isdigit() or b.isdigit()):
+                    return False  # "12345A" / "12345B": two real variant codes
+                if a.isdigit() and b.isdigit() and abs(int(a) - int(b)) == 1:
+                    return False  # consecutive numbers: a range, not a misread
+                return True
+
+            pair = next(
+                ((a, b) for i, a in enumerate(numbers) for b in numbers[i + 1:] if _one_apart(a, b)),
+                None,
+            )
+            if pair is None:
+                continue
+            _mark(
+                table, r, [c], "repeated_code_differs",
+                f"Kode yang sama tertulis dua kali di sel ini tetapi berbeda satu angka ({pair[0]} dan {pair[1]}). "
+                "Salah satunya kemungkinan salah baca; cocokkan dengan PDF sumber.",
             )
             marked += 1
     return marked

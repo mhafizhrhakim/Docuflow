@@ -1148,6 +1148,8 @@ def _extract_ocr_rows_by_horizontal_rules(
         import numpy as np
         import pymupdf
 
+        from backend.engine.render_budget import bounded_scale
+
         page_rect = page.rect
         page_width = float(page_rect.width)
         page_height = float(page_rect.height)
@@ -1156,8 +1158,10 @@ def _extract_ocr_rows_by_horizontal_rules(
 
         # OCRPageProxy forwards get_pixmap() to the original PDF page, letting
         # us inspect actual table rules while continuing to use OCR word boxes.
+        # v2.32: bounded, so an oversized page cannot exhaust memory.
+        rule_scale = bounded_scale(page_rect, 150 / 72)
         pixmap = page.get_pixmap(
-            matrix=pymupdf.Matrix(150 / 72, 150 / 72),
+            matrix=pymupdf.Matrix(rule_scale, rule_scale),
             alpha=False,
         )
         image_width = int(pixmap.width)

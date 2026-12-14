@@ -41,13 +41,23 @@ DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx)
 ## 6. Batasan: selalu cek manual
 
 - **Tulisan tangan** tidak dibaca.
-- **Angka tertutup stempel** atau coretan bisa tidak terbaca. Biasanya sel seperti ini ditandai kuning.
+- **Teks tertutup stempel** atau coretan bisa tidak terbaca. Stempel biru/merah pada scan berwarna dihapus otomatis sebelum dibaca; pada scan hitam-putih/grayscale stempel menyatu dengan teks. Baris yang terkena stempel atau coretan selalu ditandai kuning, dan nomor barang tidak dihilangkan walaupun isinya tidak terbaca.
 - **Tabel tanpa garis yang barisnya diawali teks biasa** (bukan nomor atau kode) hanya terdeteksi kalau header-nya diberi garis bawah atau latar berwarna. Kalau header-nya polos juga, tabel itu tidak bisa dibedakan dari teks biasa yang kebetulan sejajar.
 - **Scan buram atau miring parah** bisa menghasilkan typo, misalnya O tertukar 0, atau 1 tertukar l.
+- **Tanda baca di deskripsi panjang** pada scan jelek (100 DPI, buram, atau JPEG yang sangat terkompresi) bisa salah baca tanpa tanda kuning: koma terbaca titik, spasi hilang, tanda inci (") terbaca derajat (°). Angka Qty, harga, jumlah, dan kode tetap dicek silang; tanda baca tidak bisa dicek otomatis.
 - **PDF atau Word berpassword** tidak bisa dibuka. Format Word lama (.doc) belum didukung; simpan ulang sebagai .docx.
 - **Foto HP yang miring perspektif** (difoto dari samping), gelap, atau kertasnya melengkung bisa berantakan.
 - **Word dengan font khusus** bisa sedikit bergeser tata letaknya setelah diubah ke PDF; isi tabel tetap terbaca.
 
 ## 7. Tips scan dan foto
 
-Scan di 200 DPI dengan kertas lurus, pakai grayscale atau hitam-putih, dan usahakan stempel tidak menutupi angka. Untuk foto HP: taruh kertas di permukaan rata, foto tegak lurus dari atas, cari tempat terang tanpa bayangan, dan pastikan seluruh tabel masuk ke foto.
+Scan **berwarna (color)** di 200–300 DPI dengan kertas lurus. Di uji v2.31, scan 150–300 DPI (termasuk miring sampai 3°, fotokopi gelap atau pudar, dan scan ber-noise) tidak menghasilkan baris hilang atau angka salah tanpa tanda kuning. Di bawah 150 DPI, scan buram, atau file JPEG yang sangat terkompresi, salah baca tanda baca dan huruf di deskripsi mulai muncul. Scan berwarna membuat stempel biru/merah bisa dihapus otomatis sehingga teks di bawahnya tetap terbaca; scan grayscale atau hitam-putih membuat stempel menyatu dengan teks. Kalau bisa, stempel jangan menutupi tabel. Untuk foto HP: taruh kertas di permukaan rata, foto tegak lurus dari atas, cari tempat terang tanpa bayangan, dan pastikan seluruh tabel masuk ke foto.
+
+## 8. Arti pesan halaman
+
+- **Halaman kosong**: halaman scan tanpa tulisan, misalnya sisi belakang kertas pada scan bolak-balik. Bukan kegagalan.
+- **Halaman terputar**: halaman scan terbaca dalam posisi tidur (terputar 90°). Putar halaman itu di PDF (Rotate di Adobe Reader atau Microsoft Edge), simpan, lalu upload lagi.
+- **Tidak ada teks yang terbaca**: cetakan terlalu pudar atau terlalu gelap. Scan ulang berwarna 200–300 DPI.
+- **PERHATIAN: file PDF rusak/terpotong**: file belum terunduh lengkap (lampiran email atau unduhan terputus). Yang tampil hanya bagian yang masih terbaca. Unduh ulang file aslinya sebelum hasilnya dipakai untuk audit. Di Multi-document, kartu file seperti ini gagal dengan pesan yang sama.
+- **Gambar terlalu besar**: foto di atas ±180 megapiksel (misalnya mode 200 MP di HP). Foto ulang dengan resolusi kamera biasa.
+- **OCR gagal**: upload ulang sekali. Kalau tetap gagal, laporkan ke IT beserta nama file dan jamnya; penyebabnya tercatat di log server.

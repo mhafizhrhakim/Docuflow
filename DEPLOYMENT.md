@@ -24,6 +24,22 @@ Two scenarios are supported: the official internal deployment with Docker Compos
 
 Building on a developer machine and transferring the image (`docker save` / registry) is fine; the server itself then needs no outbound access.
 
+## Sizing (measured in the v2.32 audit)
+
+Measured on a 2 vCPU / 8 GB test machine with the production settings (backend process memory):
+
+| Workload | Time | Peak memory |
+| --- | --- | --- |
+| Digital PDF, 150 pages | 24 s | ≈ 0.55 GB |
+| Scanned PDF, 30 pages (14.6 MB, through Nginx) | 59–63 s | ≈ 1.9 GB |
+| 6 uploads at once (3 × 30-page scans, 2 × 150-page digital, 1 small) | all finished, queued | ≈ 2.4 GB |
+| Page larger than A0 (e.g. 5 m long) | renders capped at 36 MP | < 1 GB |
+| Same file again (cache) | 0.1 s | — |
+
+- **Minimum** (measured above): 2 vCPU and 4 GB RAM available to Docker. Uploads then queue and scans take about 2 s per page. **Recommended** for the audit team (README): 8 cores and 16 GB, so several auditors' scans run side by side. More cores mean more scan pages in parallel; nothing needs configuring.
+- **Disk:** the two images take roughly 2–3 GB (estimate; LibreOffice and the OCR runtime are the bulk); caches limit themselves to 5 % of free disk. 20 GB free is comfortable.
+- **Docker Desktop on Windows (WSL 2):** the VM gets a share of the host RAM. Give it at least 4 GB (`%UserProfile%\.wslconfig`: `[wsl2]` → `memory=6GB`, then `wsl --shutdown`). If the backend is killed for memory, `docker compose ps` shows a restart and the running upload fails; uploading again works.
+
 ## Configure
 
 ```sh
@@ -42,7 +58,7 @@ DOCUFLOW_HTTP_PORT=8080
 | --- | --- | --- |
 | `DOCUFLOW_FRONTEND_ORIGIN` | `http://localhost:8080` | Allowed browser origin. HTTPS required except for localhost testing. |
 | `DOCUFLOW_SESSION_COOKIE_SECURE` | `auto` | `auto` = Secure cookie in production. Browsers drop Secure cookies on plain HTTP, so a test via `http://<server-ip>:8080` needs `false` **temporarily**; use HTTPS for real use. |
-| `MAX_UPLOAD_MB` | `0` | `0` = no fixed size; an upload is refused only when the server's disk cannot hold it (free space minus `UPLOAD_MIN_FREE_DISK_MB`). A number is an optional cap; Nginx has no body limit (`client_max_body_size 0`). |
+| `MAX_UPLOAD_MB` | `0` | `0` = no fixed size; an upload is refused only when the server's disk cannot hold it (free space minus `UPLOAD_MIN_FREE_DISK_MB`). A number is an optional cap; Nginx has no body limit (`client_max_body_size 0`). On a shared server a cap such as `200` is reasonable: a 30-page scan at 300 DPI is about 15 MB. |
 | `MAX_PDF_PAGES` | `0` | `0` = no page limit. A number is an optional cap. |
 | `INSPECTION_WORKERS` | `auto` | Ceiling of concurrent documents, from the CPU count (`(cores+1)//2`). Free RAM is checked live before every document starts, not frozen at startup. |
 | `OCR_MAX_INFERENCES` | `auto` | Optional hard cap on concurrent OCR inferences. |
@@ -91,6 +107,10 @@ Upgrading: replace the source, `docker compose build`, `docker compose up -d`. D
 - Terminate TLS at the company reverse proxy/gateway and restrict access to company networks/VPN. The app has no login by design.
 - Production mode disables FastAPI's `/docs`. CORS allows only the configured origin. Write endpoints require the per-session CSRF token.
 - Do not expose the service on a public interface without company access control.
+- Nginx sends a **Content-Security-Policy** (v2.32): the page loads scripts, styles, workers and API calls only from its own origin, with no inline scripts and no `eval` (PDF.js runs with `isEvalSupported: false`). The same policy is repeated in the three header blocks of `nginx.conf`. If a company proxy injects its own scripts, or a later change needs another source, extend the policy in all three places, or rename it to `Content-Security-Policy-Report-Only` to test without blocking. The company reverse proxy should pass these headers through unchanged.
+- Spreadsheet exports cannot carry formulas: a cell that starts with `=`, `+`, `-` or `@` is written as text in XLSX, CSV and the clipboard copy (formula injection). Numbers longer than 15 digits (NIK, NPWP, account numbers) stay text so Excel does not round their last digits.
+- Uploads are staged under random names (`docuflow-upload-<uuid>`); the user's file name never becomes a path.
+- Dependency audit at v2.32: `pip-audit -r backend/requirements.lock` and `npm audit` report no known vulnerabilities (opentelemetry-api raised to 1.45.2 for a ReDoS advisory). Repeat both before each upgrade.
 
 ## Verification
 
@@ -120,6 +140,13 @@ Then in the browser, through the real company URL: upload a digital PDF, a scann
 | "Word (.docx) belum tersedia" in the footer / HTTP 503 on a .docx | LibreOffice is missing. In Docker this cannot happen (the build checks it); on a laptop install LibreOffice or set `DOCUFLOW_SOFFICE_PATH`. |
 | HTTP 422 "gagal diubah ke PDF" | The Word file or image is damaged, password-protected, or an old `.doc`; open and save it again as `.docx`/PNG/JPG. |
 | Scans slow under load | `docker stats` and `/api/health` → `resources`. More CPU cores (and RAM) give more parallel pages automatically; check that Docker does not limit the container's CPUs/memory. |
+| "OCR gagal" on a scan right after start | Models load in the first minute (`/api/health` → `ocr.engine_state`: `loading`). Wait for `ready` and `docker compose ps` → `healthy`, then upload again. A page is retried once automatically before it is reported failed. If it persists: `docker compose logs backend \| grep "OCR halaman"` shows the exception type and traceback. |
+| Page shows "Halaman kosong" | A scan page without any print (e.g. the back of a sheet). By design; not counted as failed. |
+| Page shows "Halaman terputar" | The scan page lies on its side (90°). Rotate it in the PDF and upload again. Turning it automatically is deliberately not done (row positions and highlights would shift). |
+| Red "PERHATIAN: file PDF ini rusak/terpotong" | The PDF is truncated or damaged (interrupted download or e-mail attachment). Only the readable part is shown; get the original file. In Multi-document such a file fails with the same advice. |
+| HTTP 422 "Gambar terlalu besar" | Image above ≈ 179 megapixels (Pillow's safety limit), e.g. a 200 MP phone photo. Take the photo at a normal resolution. |
+| Backend restarts or jobs fail during heavy use | Memory. `docker stats`; raise the Docker/VM memory (see Sizing). |
+| Browser console: "Refused to … Content Security Policy" | Something loads from another origin (often a script injected by a proxy). See Network and security. |
 
 ## Temporary demo through Ngrok
 
@@ -138,4 +165,7 @@ Share the HTTPS URL only with approved testers, use only documents approved for 
 - Build location (with model access or offline bundle) and image transfer method.
 - Exact `DOCUFLOW_FRONTEND_ORIGIN`, bind address and port.
 - Retention, backup and deletion policy for the `docuflow-data` volume.
-- Smoke test through the real company URL: digital + scan upload, progress, Excel/CSV export.
+- Smoke test through the real company URL: digital + scan upload, progress, Excel/CSV export, Word (.docx) and PNG/JPG upload, Riwayat. `/api/health` must show `ocr.engine_state: ready` and `formats.docx: true`.
+- Memory available to Docker (≥ 4 GB; see Sizing) and the reverse proxy's request-body limit and header handling.
+- Who receives problem reports: users send the file name and time; IT checks `docker compose logs backend --since <time>`.
+- Audit evidence and known limits: `docs/AUDIT_SERAH_TERIMA_v2.32.md`.

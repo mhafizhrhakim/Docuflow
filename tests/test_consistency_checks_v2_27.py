@@ -148,3 +148,60 @@ def test_two_codes_in_one_code_cell_are_marked():
     rows[2][1] = "SO.NO.SXO-00012347 62100000004"
     table = _table(rows)
     assert check_column_patterns(table) == 3
+
+
+# --- v2.28 ---------------------------------------------------------------
+from backend.engine.table_extraction.consistency_checks import (  # noqa: E402
+    check_repeated_codes,
+    check_text_crossing_ruled_columns,
+)
+
+
+def test_two_item_numbers_in_one_row_number_cell_are_marked():
+    rows = [
+        ["112", "BUCKET GALVANISED 12LTR", "12"],
+        ["113\n114", "SCRAPER TRIANGULAR 50MM", "15"],
+        ["116", "SANDPAPER SHEET GRIT 120", "15"],
+    ]
+    table = _table(rows, ["Line No.", "Item", "Quantity"])
+    assert check_column_patterns(table) == 1
+    issue = table["review_issues"][0]
+    assert issue["code"] == "row_number_cell_has_two_items" and issue["cells"] == [[1, 0]]
+    assert "113, 114" in issue["message"]
+
+
+def test_a_word_running_over_a_column_rule_marks_the_row():
+    table = {
+        "headers": ["Line No.", "Item", "Quantity"],
+        "detection_strategy": "ocr_raster_grid",
+        "rows": [["116", "SANDPAPER SHEET IMPA no: 02/12/2026", "15"], ["117", "PAINT THINNER 5LTR", "50"]],
+        "cell_source_bboxes": [
+            [[44, 621, 99, 645], [99, 621, 424, 645], [424, 621, 494, 645]],
+            [[44, 645, 99, 669], [99, 645, 424, 669], [424, 645, 494, 669]],
+        ],
+        "cell_ocr_data": [
+            [{"words": [{"text": "116", "source_bbox": [66, 629, 82, 645]}]},
+             {"words": [{"text": "02/12/2026", "source_bbox": [382, 633, 461, 653]}]},
+             {"words": [{"text": "15", "source_bbox": [455, 625, 465, 640]}]}],
+            [{"words": [{"text": "117", "source_bbox": [67, 653, 83, 668]}]},
+             {"words": [{"text": "PAINT", "source_bbox": [104, 645, 130, 659]}]},
+             {"words": [{"text": "50", "source_bbox": [456, 645, 465, 658]}]}],
+        ],
+    }
+    assert check_text_crossing_ruled_columns(table) == 1
+    assert table["review_issues"][0]["cells"] == [[0, 1], [0, 2]]
+    # Tables without ruled cells are left alone.
+    table["detection_strategy"] = "ocr_geometry"
+    table.pop("review_issues")
+    assert check_text_crossing_ruled_columns(table) == 0
+
+
+def test_a_repeated_code_with_one_different_digit_is_marked():
+    rows = [
+        ["117", "PAINT THINNER 5LTR, Ordered from catalog IMPA: 990721, IMPA no: 990727", "50"],
+        ["118", "ROPE, Ordered from catalog IMPA: 990594, IMPA no: 990594", "5"],
+        ["119", "SERIAL 10021 / 10022", "2"],
+    ]
+    table = _table(rows, ["Line No.", "Item", "Quantity"])
+    assert check_repeated_codes(table) == 1
+    assert "990721 dan 990727" in table["review_issues"][0]["message"]

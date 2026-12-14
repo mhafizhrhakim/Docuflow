@@ -30,6 +30,18 @@ function statusMessage(status) {
         message: "Halaman scan tidak dapat dibaca. Lihat pesan error di bawah panel scan.",
         className: "status-error",
       };
+    case "blank_page":
+      return {
+        title: "Halaman kosong",
+        message: "Halaman ini tidak berisi tulisan (misalnya sisi belakang kertas yang ikut ter-scan).",
+        className: "status-neutral",
+      };
+    case "rotated_page":
+      return {
+        title: "Halaman terputar",
+        message: "Halaman scan ini dalam posisi tidur (terputar 90°). Putar halamannya di PDF, simpan, lalu upload lagi.",
+        className: "status-error",
+      };
     case "no_table_detected":
       return {
         title: "Tidak ada tabel terdeteksi",
@@ -67,6 +79,14 @@ function reviewReasonLabel(reason) {
     visual_annotation_overlap: "Ada area berwarna (cap, logo, atau anotasi) di atas sel ini; cocokkan dengan PDF sumber.",
     line_arithmetic_mismatch: "Qty × harga tidak sama dengan jumlah di baris ini; cocokkan angkanya dengan PDF sumber.",
     cell_differs_from_column_pattern: "Isi sel berbeda pola dari kolomnya; mungkin ada teks dari kolom sebelah.",
+    row_number_cell_has_two_items: "Dua nomor barang dalam satu baris; mungkin ada baris yang tidak terbaca.",
+    text_crosses_column_rule: "Ada cap, coretan, atau tulisan tangan yang melewati garis kolom di baris ini.",
+    repeated_code_differs: "Kode yang tertulis dua kali berbeda satu angka; salah satunya mungkin salah baca.",
+    row_recovered_from_merged_number: "Baris ini sempat tergabung ke baris di atasnya (kemungkinan tertutup cap); dipisah lagi dan dibaca ulang dari gambar.",
+    row_number_split_from_code: "Nomor baris dan kode terbaca menempel jadi satu; sudah dipisah ke kolomnya masing-masing.",
+    number_separator_corrected: "Titik/koma pada angka ini terbaca salah dan sudah ditulis ulang sesuai format kolomnya.",
+    row_fragment_merged: "Baris ini sempat terbelah (dicoret atau ada catatan tangan) dan sudah digabung kembali.",
+    line_number_stray_text_removed: "Teks di luar urutan nomor (kemungkinan cap) disisihkan dari sel nomor.",
   };
   return labels[reason] ?? "Baris ini perlu dibandingkan dengan halaman sumber PDF.";
 }
@@ -566,7 +586,11 @@ export function getTableContextRows(tableData, columnCount) {
     && allowedContextTypes.has(item.type)
     && (item.row_index === undefined || item.row_index === null || !Number.isInteger(Number(item.row_index))));
   const parent = tableData?.parent_item_context;
-  if (parent && (parent.identifier || parent.description || parent.detail_lines?.length)) {
+  if (
+    parent
+    && (parent.identifier || parent.description || parent.detail_lines?.length)
+    && !parentDuplicatesARow(tableData, parent)
+  ) {
     const descriptionLines = String(parent.description ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -614,6 +638,22 @@ export function getTableContextRows(tableData, columnCount) {
     }
     return row;
   });
+}
+
+// v2.31.2: a "parent" heading that is really one of the table's own items
+// (same identifier in the identifier column, or its label starts a row's own
+// text) would show that item twice. Saved results from older versions are
+// covered too.
+function parentDuplicatesARow(tableData, parent) {
+  const norm = (value) => String(value ?? "").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+  const rows = (Array.isArray(tableData?.rows) ? tableData.rows : [])
+    .map((row) => (Array.isArray(row) ? row : Object.values(row ?? {})));
+  const identifier = norm(parent.identifier);
+  const column = Number.isInteger(parent.identifier_column_index) && parent.identifier_column_index >= 0
+    ? [parent.identifier_column_index] : [0, 1];
+  if (identifier && rows.some((row) => column.some((index) => norm(row[index]) === identifier))) return true;
+  const label = norm(String(parent.description ?? "").split(/\r?\n/)[0]);
+  return label.length >= 8 && rows.some((row) => row.some((cell) => norm(cell).startsWith(label)));
 }
 
 /**
@@ -670,7 +710,7 @@ export function detectCodeColumns(rows, columnCount) {
   const codeColumns = new Set();
   for (let column = 0; column < columnCount; column += 1) {
     const values = rows.map((row) => String(Array.isArray(row) ? row[column] ?? "" : "").trim()).filter(Boolean);
-    // A code is one token (at most two parts, e.g. "ISSA 7500365") and short.
+    // A code is one token (at most two parts, e.g. "ISSA 7500999") and short.
     // Multi-word descriptions that merely contain a number are not codes and
     // must keep wrapping inside their column.
     const compactCodes = values.filter((value) => {
@@ -1970,7 +2010,7 @@ export function renderDetectedTables({
     status.setAttribute("role", "status");
     status.textContent = effectiveStatus === "ocr_pending" || effectiveStatus === "awaiting_ocr"
       ? "Belum ada evidence kata sumber. Saran penggantian akan diperiksa setelah pemrosesan halaman selesai."
-      : effectiveStatus === "ocr_failed" || effectiveStatus === "detection_error" || effectiveStatus === "extraction_error"
+      : effectiveStatus === "ocr_failed" || effectiveStatus === "detection_error" || effectiveStatus === "extraction_error" || effectiveStatus === "rotated_page"
         ? "Saran penggantian tidak dapat dibuat karena analisis halaman belum berhasil."
         : "Tidak ada tabel atau kolom data pada halaman ini, sehingga tidak ada isi yang perlu disarankan untuk diganti.";
     pageCorrection.append(heading, status);
@@ -1994,6 +2034,10 @@ export function renderDetectedTables({
       subtitle.textContent = `Halaman PDF ${pageNumber ?? "-"} · OCR sedang berjalan`;
     } else if (effectiveStatus === "ocr_failed") {
       subtitle.textContent = `Halaman PDF ${pageNumber ?? "-"} · OCR gagal`;
+    } else if (effectiveStatus === "rotated_page") {
+      subtitle.textContent = `Halaman PDF ${pageNumber ?? "-"} · halaman terputar`;
+    } else if (effectiveStatus === "blank_page") {
+      subtitle.textContent = `Halaman PDF ${pageNumber ?? "-"} · halaman kosong`;
     } else if (effectiveStatus === "detection_error" || effectiveStatus === "extraction_error") {
       subtitle.textContent = `Halaman PDF ${pageNumber ?? "-"} · ekstraksi gagal`;
     } else {
@@ -2136,9 +2180,21 @@ function tableExportBlocks(
     });
 }
 
+// v2.32: a value read from a document that starts like a spreadsheet formula
+// (=HYPERLINK(...), +62 812..., @SUM, -Diskon) would run as a formula when the
+// CSV or a pasted copy is opened in Excel. Such cells get a leading apostrophe,
+// which Excel reads as "this is text". Plain numbers (-5.00, +12,5) are kept.
+export function neutralizeSpreadsheetFormula(value) {
+  const text = String(value ?? "");
+  if (!/^[=+\-@\t\r]/.test(text)) return text;
+  if (text === "-" || text === "+") return text;
+  if (/^[+-]\s*[\d.,]+%?$/.test(text)) return text;
+  return `'${text}`;
+}
+
 function encodeDelimitedRows(rows, delimiter) {
   return rows.map((row) => row.map((value) => {
-    const text = String(value ?? "");
+    const text = neutralizeSpreadsheetFormula(value);
     return /["\r\n\t,;]/.test(text)
       ? `"${text.replaceAll('"', '""')}"`
       : text;
@@ -2158,6 +2214,18 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+// v2.32: values Excel would silently change when pasted: codes with leading
+// zeros (0520700 -> 520700), numbers longer than 15 digits (a 16-digit NPWP
+// loses its last digit), fractions/dates (1/2 -> 2-Jan), formula look-alikes.
+export function keepAsTextInExcel(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return false;
+  if (/^0\d+$/.test(text)) return true;
+  if (/^\d+$/.test(text) && text.replace(/^0+/, "").length > 15) return true;
+  if (/^\d{1,4}\s*[/-]\s*\d{1,4}([/-]\d{1,4})?$/.test(text)) return true;
+  return neutralizeSpreadsheetFormula(text) !== text;
 }
 
 export function serializeTablesForHtml(options = {}) {
@@ -2194,7 +2262,8 @@ export function serializeTablesForHtml(options = {}) {
     const value = preserveLineBreaks ? rawValue.trim() : normalizeCell(rawValue);
     const width = columnWidths[column];
     const htmlValue = escapeHtml(value).replace(preserveLineBreaks ? /\n/g : /$^/g, lineBreak);
-    return `<${tag} width="${width}" style="${style}${preserveLineBreaks ? "white-space:pre-line;" : ""}width:${width}px;min-width:${width}px;mso-width-source:userset;mso-width-alt:${Math.round(width / 7 * 256)};">${htmlValue}</${tag}>`;
+    const textFormat = keepAsTextInExcel(value) ? "mso-number-format:'\\@';" : "";
+    return `<${tag} width="${width}" style="${style}${textFormat}${preserveLineBreaks ? "white-space:pre-line;" : ""}width:${width}px;min-width:${width}px;mso-width-source:userset;mso-width-alt:${Math.round(width / 7 * 256)};">${htmlValue}</${tag}>`;
   }).join("");
   const body = blocks.map(({ header, rows, continuationCells = [], multilineCells = false }, index) => {
     const spacer = index > 0
@@ -2664,6 +2733,8 @@ function orderedSourceTables(tables) {
 function pageExportNote(page) {
   const status = String(page?.table_extraction_status ?? "");
   if (status === "ocr_failed") return "OCR gagal";
+  if (status === "rotated_page") return "halaman terputar, putar lalu upload ulang";
+  if (status === "blank_page") return "halaman kosong";
   if (status === "detection_error" || status === "extraction_error") return "ekstraksi gagal";
   return "tidak ada tabel terdeteksi";
 }

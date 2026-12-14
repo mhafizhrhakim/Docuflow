@@ -441,6 +441,16 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             return [run]
         return [_positioned_word_group(group) for group in groups]
 
+    def _reads_as_data_row(line: dict[str, Any]) -> bool:
+        """A line with two or more number values (or a decimal amount) is a row."""
+        try:
+            texts = [_clean_cell(run.get("text", "")).strip() for run in line.get("runs", [])]
+            numbers = sum(1 for text in texts if text and _is_numeric_token(text))
+            decimals = sum(1 for text in texts if re.search(r"\d[.,]\d", text))
+            return numbers >= 2 or decimals >= 1
+        except Exception:
+            return False
+
     def _merge_stacked_header_labels(
         header: dict[str, Any],
         lines: list[dict[str, Any]],
@@ -471,6 +481,11 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                 continue
             delta = float(line["y"]) - header_y
             if delta == 0 or delta < -14.0 or delta > 15.0 or abs(delta) < 2.5:
+                continue
+            if delta > 0 and _reads_as_data_row(line):
+                # v2.31: the first item row printed close under the labels
+                # ("70.00 1441745 ... 12.00 CAN TUNA") is data, not a second
+                # header line; "Delivered (12.00 CAN)" was the result.
                 continue
             for source_run in line["runs"]:
                 stacked_runs = (
@@ -837,6 +852,59 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             return column
         return None
 
+    def _lane_crossed_by_body_text(lane: float, rows: list[list[tuple[float, float]]]) -> bool:
+        """True when words in several data rows run through ``lane``.
+
+        A real column's left edge is a gutter: text of the column before it
+        ends before it in every row. Two crossing rows (and at least a fifth
+        of the rows) mean the position is inside a cell.
+        """
+        try:
+            crossing = sum(
+                1 for spans in rows
+                if any(x0 < lane - 3.0 and x1 > lane + 3.0 for x0, x1 in spans)
+            )
+            return crossing >= 2 and crossing >= 0.2 * max(1, len(rows))
+        except Exception:  # an unreadable box gives no evidence
+            return False
+
+    def _word_spans(line: dict[str, Any]) -> list[tuple[float, float]]:
+        spans: list[tuple[float, float]] = []
+        for run in line.get("runs", []):
+            for word in (run.get("words") or [run]):
+                try:
+                    if str(word.get("text", "")).strip():
+                        spans.append((float(word["x0"]), float(word["x1"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return spans
+
+    def _split_at_widest_gaps(words: list[dict[str, Any]], mapped: set[int], assignments: list[Any]) -> list[Any]:
+        """Assign a header run's words to lanes by its clearly widest gaps."""
+        try:
+            gaps = [
+                float(words[index]["x0"]) - float(words[index - 1]["x1"])
+                for index in range(1, len(words))
+            ]
+            cut_count = len(mapped) - 1
+            ranked = sorted(range(len(gaps)), key=lambda index: gaps[index], reverse=True)
+            cuts = set(ranked[:cut_count])
+            if len(cuts) != cut_count:
+                return assignments
+            next_gap = gaps[ranked[cut_count]] if len(ranked) > cut_count else 0.0
+            if min(gaps[index] for index in cuts) < max(4.0, 2.0 * next_gap):
+                return assignments
+            ordered_lanes = sorted(mapped)
+            group = 0
+            result = [ordered_lanes[0]]
+            for index in range(1, len(words)):
+                if index - 1 in cuts:
+                    group += 1
+                result.append(ordered_lanes[group])
+            return result
+        except Exception:  # keep the nearest-lane assignment
+            return assignments
+
     def _split_header_runs_by_observed_lanes(
         header: dict[str, Any], lines: list[dict[str, Any]], *, ocr_page: bool = False,
     ) -> dict[str, Any]:
@@ -863,6 +931,9 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
         # v2.27: right edge of each numeric value recorded as a lane start.
         numeric_right_edges: dict[tuple[float, int], float] = {}
         likely_data_row_count = 0
+        # v2.31: every word box of each data row, to see whether body text runs
+        # through a lane (a description's second word is not a column start).
+        data_row_word_spans: list[list[tuple[float, float]]] = []
         observed_page_width = max(
             (float(line.get("x1", 0.0)) for line in lines), default=600.0
         )
@@ -878,6 +949,7 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             if sum(bool(run.get("text", "").strip()) for run in line["runs"]) < 2:
                 continue
             likely_data_row_count += 1
+            data_row_word_spans.append(_word_spans(line))
             # Keep the identifier lane as evidence too. When the first OCR header
             # run contains both an identifier label and the adjacent description
             # label, excluding this first data run leaves the identifier word with
@@ -1168,11 +1240,28 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             if len(mapped) < 2:
                 rebuilt.append(run)
                 continue
+            if ocr_page and len(words) > len(mapped):
+                # v2.31: on a slightly rotated scan a short word next to the
+                # boundary ("Pkg No | Description") can sit nearer the wrong
+                # lane. Labels are separated by the widest gaps between their
+                # words; when those gaps stand out clearly, they decide.
+                assignments = _split_at_widest_gaps(words, mapped, assignments)
             # Require the split words to map to adjacent data lanes; this avoids
             # splitting normal multi-word labels where inner words merely start
             # farther to the right inside one wide cell.
             mapped_sorted = sorted(mapped)
             if any(b - a > 1 for a, b in zip(mapped_sorted, mapped_sorted[1:])):
+                rebuilt.append(run)
+                continue
+            if ocr_page and any(
+                _lane_crossed_by_body_text(lanes[lane_index], data_row_word_spans)
+                for lane_index in mapped_sorted[1:]
+            ):
+                # v2.31: a column starts where no row's text runs across it. On
+                # a blurred scan the second words of a description ("Nama
+                # Barang" over "Kuas cat 3 inch", "Thinner A 1 liter") can line
+                # up loosely; words that run through that position in other
+                # rows show it is inside one cell, so the label stays whole.
                 rebuilt.append(run)
                 continue
             groups: list[dict[str, Any]] = []

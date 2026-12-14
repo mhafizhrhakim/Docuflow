@@ -313,7 +313,7 @@ Keluhan dari uji pengguna: pada PDF scan yang panjang (delivery note ratusan bar
   - Satuan yang jarang muncul di satu halaman (mis. "doz" 3×) belum dikoreksi lintas halaman.
 
 ## Pembaca teks PP-OCRv6, perbaikan baris scan, dan tiga perbaikan pemakaian (v2.23, 2026-12-07)
-Uji pengguna kedua: akurasi scan masih dirasa kurang (contoh: baris yang dicoret pecah jadi judul, spasi hilang setelah tanda baca, `catalogIMPA:311051,IMPAno:311051`). Kunci jawaban diambil dari invoice digital di dokumen yang sama (dua dokumen pengguna, 261 baris scan; tidak disimpan di repo).
+Uji pengguna kedua: akurasi scan masih dirasa kurang (contoh: baris yang dicoret pecah jadi judul, spasi hilang setelah tanda baca, `catalogIMPA:990051,IMPAno:990051`). Kunci jawaban diambil dari invoice digital di dokumen yang sama (dua dokumen pengguna, 261 baris scan; tidak disimpan di repo).
 
 - **Pembaca teks: PP-OCRv6 small** (`OCR_MODEL=ppocrv6-small`, default).
   - Asal model: rilis resmi tim PaddleOCR (Juni 2026), satu model untuk aksara Latin dan CJK.
@@ -441,3 +441,149 @@ Hasil A/B terhadap v2.26:
 - `_CACHE_VERSION` 35. Cache OCR tidak berubah.
 
 Batas: pemeriksaan ini tidak bisa menemukan kata deskripsi yang hilang tanpa jejak, dan relasi qty × harga hanya dipakai kalau tabel itu sendiri membuktikannya. Pemeriksaan jumlah total (Σ Amount = Total) belum ada karena total sering berada di halaman lain.
+
+## Uji OCR berat: cap di atas teks, baris dicoret, digit salah baca (v2.28, 2026-12-09)
+Uji: tiruan 15 halaman berdata fiktif (7 halaman invoice digital, 8 halaman delivery note scan 150 dpi, miring sampai 1,6°, noise, blur, JPEG, cap "RECEIVED" di atas teks, satu baris dicoret dengan tulisan tangan "NOT RECEIVED"). Invoice digital 138/138 baris benar. Di scan, v2.27 punya tiga kesalahan tanpa tanda: satu barang hilang di bawah cap (nomornya menempel ke baris sebelumnya, "113 114"), teks cap menggantikan nomor IMPA, dan satu digit salah baca (991721 terbaca 991727).
+
+Perbaikan (semuanya pemeriksaan; nilai sel tidak diubah):
+- **Dua nomor barang dalam satu sel nomor** (kolom berjudul No, Line No., S.No, dst.) ditandai: kemungkinan ada baris yang tidak terbaca dan tergabung.
+- **Tulisan yang melewati garis kolom** di tabel scan bergaris ditandai di baris itu. Teks cetak selalu berada di dalam garis selnya; tulisan yang melewati garis antarkolom adalah cap, coretan, atau tulisan tangan. Tepi luar tabel dan kotak kop surat (tabel tanpa judul kolom) tidak dihitung.
+- **Kode yang tertulis dua kali tetapi berbeda satu angka** dalam satu sel ("IMPA: 991721, IMPA no: 991727") ditandai. Pasangan angka berurutan (10021 / 10022) tidak ditandai.
+
+Hasil:
+- Tiruan 15 halaman: semua kesalahan di hasil scan kini ditandai; yang tersisa tanpa tanda hanya spasi yang hilang ("no:998701").
+- 414 berkas uji: 5 tanda baru, semuanya di baris yang memang salah (teks cap "RECEIVED" masuk ke deskripsi pada korpus stress_stamp). Tidak ada tanda palsu; isi tabel identik dengan v2.27.
+- `_CACHE_VERSION` 36.
+
+Batas: baris yang tertutup cap belum dibaca ulang; v2.28 hanya memastikan baris itu tidak hilang tanpa tanda.
+
+## Stempel di atas tabel: dihapus sebelum OCR, baris tidak boleh hilang (v2.29, 2026-12-09)
+Masalah: di uji 15 halaman, stempel yang menutupi baris membuat OCR melewatkan satu baris barang seluruhnya. Hanya nomornya yang terbaca, lalu dianggap sambungan baris di atasnya ("113 114"), dan barang itu hilang dari tabel. Teks stempel ("RECEIVED", tanggal, nama kapal) juga masuk ke sel. v2.28 hanya menandai kejadian ini; v2.29 memperbaiki penyebabnya.
+
+Perbaikan:
+- **Tinta stempel berwarna dihapus sebelum OCR membaca halaman.** Di dalam area stempel yang ditemukan detektor stempel berwarna, tinta biru/merah dibuat putih; piksel yang gelap di semua kanal (teks hitam, termasuk teks hitam yang tertimpa stempel) tetap. Pengaman: hanya area yang punya bingkai stempel (lingkaran atau kotak) yang dibersihkan, sehingga teks cetak berwarna (template formulir biru, judul merah) tidak pernah terhapus; area yang hampir penuh warna (pita header berisi teks putih) juga tidak disentuh. Gambar untuk crop, pratinjau, dan tanda kuning tidak berubah. `_OCR_CACHE_VERSION` 8.
+- **Nomor barang tidak boleh hilang.** Sel nomor berisi dua nomor yang sama-sama cocok dengan urutan (113 dan 114, di antara 112 dan 116), pada tabel scan bergaris yang punya celah setinggi baris: nomor kedua dipisah ke barisnya sendiri di celah itu, lalu tiap sel baris itu dibaca ulang dari gambar (per baris teks, tinta stempel berwarna dibuang, hanya bacaan yakin yang dipakai). Baris baru selalu ditandai kuning. Semua struktur per-baris (kotak sumber, tanda, bukti OCR, klasifikasi, referensi baris di pesan) ikut digeser.
+- **Teks yang melewati garis kolom dikeluarkan dari sel** (stempel, coretan, tulisan tangan) dan disebut di pesan tanda kuning, misalnya "tidak dimasukkan ke sel: '02/12/2026'".
+- **Baris yang terbelah garis coretan disatukan lagi**: dua baris pendek berurutan, hanya satu yang punya nomor, sel angkanya tidak bertabrakan, dan tingginya bersama-sama tidak lebih dari satu baris normal.
+- **Kode berulang yang beda satu karakter** kini juga ditandai kalau salah satunya bukan angka murni ("991721" dan "99172T"); dua kode varian yang sama-sama mengandung huruf ("12345A"/"12345B") tidak.
+- **Spasi setelah titik dua** yang hilang di OCR dikembalikan ("IMPA no:998701" → "IMPA no: 998701"); jam ("10:30") dan tautan tidak disentuh.
+- Panduan pengguna: scan **berwarna** 200–300 DPI (sebelumnya disarankan grayscale), karena hanya scan berwarna yang memungkinkan stempel dihapus otomatis.
+
+Hasil:
+- Tiruan 15 halaman (138 barang), empat varian delivery note scan: stempel abu-abu tembus pandang, stempel abu-abu menutup penuh, berkas yang dikirim ke pengguna kemarin (dibuat ulang), dan scan berwarna dengan stempel biru. v2.28 pada berkas kemarin: barang 113/114 tergabung dan 114 hilang. v2.29 pada keempat varian: **0 barang hilang, 0 kesalahan tanpa tanda**. Sel yang masih salah (teks yang benar-benar tertutup stempel abu-abu, tulisan tangan "NOT RECEIVED") semuanya ditandai.
+- Invoice berwarna dengan pita header biru bertulisan putih dan stempel merah "PAID" berbingkai: v2.28 membaca "PC PAID" di kolom Unit; v2.29 semua sel benar dan header utuh.
+- 414 berkas uji (OCR dibaca ulang dari awal): jumlah dan jenis tanda kuning identik dengan v2.28. Isi yang berubah: 5 scan stress_stamp (teks stempel "RECEIVED" keluar dari deskripsi) dan 21 sel yang spasinya kembali ("DATE: 14/09/2026", "IMPA no: 174271"). Tidak ada hasil yang memburuk.
+- pytest 745 lulus (8 tes baru; 3 gagal yang sama karena unduhan model); tes frontend 102 lulus. `_CACHE_VERSION` 37.
+
+Batas yang tersisa: teks yang tertutup stempel abu-abu/hitam pada scan grayscale tidak bisa dipisahkan dari stempelnya; v2.29 memastikan barisnya tetap ada dan ditandai, tetapi isinya harus dicek manual. Scan berwarna menghindari masalah ini untuk stempel biru/merah.
+
+## Kolom Unit yang menempel ke kolom sebelahnya (v2.30, 2026-12-10)
+Temuan pengguna (delivery note scan, kolom Line | Our item | ISSA/IMPA | Ordered | Delivered | Unit | Description): satuan dicetak rapat di antara angka Delivered dan deskripsi. Hasilnya: judul "Unit" menempel ke "Description" ("Unit Description"; di scan bahkan "Delivered Unit Description"), satuan masuk ke sel Delivered ("12.00 CAN"), kolom Unit hilang, baris kedua kode ISSA/IMPA ("000105") hilang di scan, dan di Excel kode barang tampil "1,441,745". Tiruan fiktif dengan tata letak yang sama mengulang semua kesalahan ini di v2.25 sampai v2.29, tanpa tanda kuning.
+
+Perbaikan:
+- **Kolom yang tergabung dipisah lagi berdasarkan kata judulnya dan bukti isinya.** Judul berisi lebih dari satu label dengan salah satunya label satuan (Unit, UoM, Satuan) dipisah kalau sedikitnya 7 dari 10 sel terbaca tepat sebagai angka, kode satuan yang dikenal, lalu teks, sesuai urutan label. Kolom angka yang selnya berakhir dengan kode satuan, di sebelah judul yang diawali "Unit", juga dipisah. Judul "Unit Price" di atas angka tidak terpengaruh karena selnya tidak diawali kode satuan. Semua struktur per kolom (kotak sumber, batas kolom, tanda, bukti OCR) ikut dipisah dengan fungsi yang sudah ada.
+- **Kode kedua di bawah kode** (dua baris kode ISSA/IMPA dalam satu sel) tetap masuk ke sel itu kalau keduanya kode angka panjang tanpa tanda desimal. Angka Qty atau harga tetap tidak ikut.
+- **Excel:** angka diberi pemisah ribuan hanya kalau dokumennya mencetak pemisah ribuan. Kode barang 1441745 tetap 1441745.
+
+Hasil:
+- Tiruan digital dan scan: kolom Unit kembali, 15/15 baris benar di scan (termasuk kode dua baris), tanpa tanda kuning.
+- 414 berkas uji: identik dengan v2.29 (tidak ada tabel dengan pola ini di set uji lama). Uji tata letak lain (PO Indonesia, quotation bergaris, packing list, invoice jasa, tiruan invoice/delivery note pengguna): tetap benar.
+- pytest 749 lulus (4 tes baru; satu tes lama diperbarui: judul "Q'TY UNIT" di atas "1 PCS" kini jadi dua kolom); tes frontend 102 lulus. `_CACHE_VERSION` 38.
+
+## Uji OCR berat 12 kondisi scan (v2.31, 2026-12-10)
+Pertanyaan pengguna: apakah OCR sudah aman. Untuk menjawabnya dengan angka dibuat matriks uji: 7 dokumen fiktif (invoice, delivery note, PO Indonesia, quotation bergaris, packing list, invoice jasa, delivery note berkolom rapat) × 12 kondisi scan (100, 150, 200, 300 DPI; miring +2° dan −3°; buram; noise; JPEG kualitas 30; fotokopi gelap; fotokopi pudar; scan berwarna 200 DPI). Acuan benar = hasil ekstraksi PDF digital aslinya. Yang dihitung: sel salah, sel salah tanpa tanda kuning, baris hilang, dan judul kolom salah.
+
+v2.30 pada 4.752 sel: 218 sel salah (79 tanpa tanda), 9 baris hilang, 7 judul salah. Penyebabnya:
+1. Nomor baris kecil tidak terbaca. Baris yang hanya dijangkar oleh kodenya dibuang; sebagian isinya ditempel ke baris atas dan sisa deskripsinya hilang (scan 150 DPI).
+2. Nomor baris dan kode terbaca sebagai satu kata ("2 31000000027"). Baris itu tidak dikenali sebagai baris baru, digabung ke baris atas, dan Qty/harga/jumlahnya hilang (100 DPI).
+3. Di scan buram, kata kedua deskripsi ("Kuas **cat**", "Kabel **NYY**") berderet longgar di bawah kata kedua judul "Nama Barang". Deretan itu dianggap batas kolom, sehingga judul dan seluruh kolom terbelah dua.
+4. Baris barang pertama yang tercetak rapat di bawah judul dibaca sebagai baris kedua judul: "Delivered (12.00 CAN)".
+5. Angka tunggal ("0" di Disc%, "2" di Qty) terlewat OCR pada fotokopi gelap dan scan ber-noise. Kolom yang sebagian besar selnya terlewat tidak dibaca ulang dan tidak ditandai; tabel lanjutan tiga baris juga dilewati.
+6. Saat sel nomor kosong dibaca ulang, potongannya ikut mengambil digit kode di sebelahnya ("231" untuk nomor 2).
+7. Salah baca tanda: "40 x 30 x 25" menjadi "40× 30× 25", 1/2" menjadi "1/2°", dan "3,290.40" menjadi "3.290.40" (Excel menyimpannya sebagai teks, jadi tidak ikut dijumlah).
+8. Di scan miring, kata "No" dari judul "Pkg No" masuk ke judul kolom Description.
+
+Perbaikan. Semuanya generik dan hanya berlaku di halaman OCR, kecuali yang disebut lain.
+- **Baris tanpa nomor tetap baris.** Baris lengkap (sebagian besar kolom terisi, minimal dua nilai angka, dan diakhiri angka) yang nomornya tidak terbaca dipertahankan sebagai baris sendiri dan ditandai "nomor tidak terbaca".
+- **Nomor dan kode yang menempel** ("2 31000000027") diterima sebagai awal baris. Di tabel akhir keduanya dikembalikan ke kolomnya masing-masing, hanya kalau nomornya cocok dengan urutan dan sisanya berbentuk sama dengan kode lain di kolom sebelah. Baris itu ditandai.
+- **Judul tidak dibelah oleh deret kata deskripsi.** Batas kolom yang ditembus teks badan tabel di beberapa baris (minimal 2 baris dan seperlima dari semua baris) tidak dipakai untuk membelah judul. Prinsipnya sama dengan v2.26: tepi kiri kolom selalu celah kosong.
+- **Baris data bukan sub-judul.** Baris tepat di bawah judul yang berisi dua angka atau lebih, atau angka desimal, tidak digabung ke judul. Ini juga berlaku untuk PDF digital.
+- **Judul yang terbelah di scan miring** dipisah di celah antar-kata yang paling lebar, kalau celah itu jelas lebih lebar (minimal dua kali) dari celah lainnya.
+- **Angka tunggal yang terlewat.** Di kolom angka yang masih punya minimal dua nilai, sel kosong yang memuat tinta seukuran huruf (bukan bintik atau garis) dibaca ulang dari potongan gambar. Kalau berhasil, sel ditandai sebagai hasil baca ulang; kalau tidak, sel kosong itu ditandai. Kini berlaku juga untuk tabel dua baris.
+- **Nomor dari baca ulang harus cocok dengan urutan.** "231" di antara nomor 1 dan 3 adalah 2 ditambah awal kode di sebelahnya; hanya kasus persis itu yang dipotong menjadi 2. Bacaan lain yang tidak cocok dengan urutan tidak dipakai, dan selnya ditandai.
+- **Tanda yang salah baca:**
+  - "×" di antara angka ditulis "x" dengan spasi yang seragam.
+  - "°" sesudah pecahan ditulis sebagai tanda inci (pecahan tidak pernah diikuti derajat).
+  - Angka yang semua pemisahnya sama ("3.290.40") ditulis ulang mengikuti format angka lain di kolomnya, lalu ditandai. Kolom yang formatnya campur atau tidak jelas dibiarkan.
+- **Kode berulang yang kehilangan satu digit** ("IMPA: 999001, IMPA no: 99001") kini juga ditandai. Sebelumnya hanya kode yang berbeda satu digit di posisi yang sama. Berlaku juga untuk PDF digital.
+
+Hasil:
+- **Matriks uji (4.752 sel):**
+  - v2.30: 218 sel salah, 79 tanpa tanda, 9 baris hilang, 7 judul salah.
+  - v2.31: 20 sel salah, 5 tanpa tanda, 0 baris hilang, 0 judul salah.
+  - Pada 150–300 DPI, scan berwarna, miring, noise, fotokopi gelap, dan fotokopi pudar: 0 sel salah tanpa tanda.
+  - Lima sel tanpa tanda yang tersisa semuanya tanda baca di deskripsi (koma terbaca titik), pada JPEG kualitas 30 dan 100 DPI.
+- **Uji terpisah: 5 dokumen fiktif yang tidak dipakai saat menyetel (13.164 sel).** Isinya faktur bergaris Indonesia, PO tanpa garis, invoice berwarna, delivery note, dan invoice 7 halaman.
+  - Baik di v2.30 maupun v2.31: 0 baris hilang dan 0 judul salah.
+  - Sel salah tanpa tanda: 75 di v2.30, 65 di v2.31.
+  - Dari 65 itu, 64 ada di kolom deskripsi: koma/titik tertukar, spasi hilang, "from" terbaca "trom". Satu sel angka ("-" terbaca "+") ada di scan 100 DPI.
+  - Pada 150–300 DPI: 7 sel tanpa tanda dari 9.873 sel, semuanya tanda baca/spasi di deskripsi.
+- **414 berkas uji lama.** Semua perubahan isi adalah perbaikan:
+  - "×" menjadi "x" di 38 berkas scan; PDF sumbernya memang mencetak "x".
+  - Judul "Item description" yang dulu terbelah jadi dua kolom kembali menjadi satu kolom di 2 berkas, dan tanda "posisi baris tidak pasti" di kedua berkas itu (5 per berkas) hilang karena isinya kini benar.
+  - 3 tanda baru untuk nomor Line yang memang tidak terbaca; sebelumnya sel itu kosong tanpa tanda.
+  - Benchmark dan 5 dokumen asli identik dengan v2.30.
+- **Tes:** pytest 762 lulus (13 tes baru; 3 gagal yang sama karena unduhan model tidak tersedia di mesin uji). Tes frontend 102 lulus.
+- `_CACHE_VERSION` 39. Cache OCR tidak berubah.
+
+Batas: tanda baca, spasi, dan huruf di dalam deskripsi panjang tidak bisa dicek otomatis. Pada scan di bawah 150 DPI, scan buram, atau JPEG yang sangat terkompresi, kesalahan seperti ini bisa lolos tanpa tanda. Angka (Qty, harga, jumlah) tetap dicek silang lewat qty × harga, dan kode yang tertulis dua kali dicek satu sama lain.
+
+### v2.31.1 (2026-12-10): langkah perapian tabel tidak lagi menggagalkan halaman
+Satu halaman scan di komputer pengguna berstatus "OCR gagal" setelah v2.31, padahal berkas yang sama terbaca normal di mesin uji: Python 3.11 dan versi library sama dengan image Docker, OCR dari nol, lewat endpoint web, dan 80 kali dengan kotak OCR digeser atau sebagian dihilangkan. Penyebabnya belum diketahui karena pengecualian di halaman OCR tidak dicatat di log server.
+- Setiap langkah perapian sesudah tabel terbentuk (v2.27–v2.31: pemisahan kolom, perbaikan stempel, perbaikan scan, baca ulang sel kosong, cek silang) kini dijalankan terpisah. Kalau satu langkah error, langkah itu dilewati dan dicatat di log serta `skipped_refinements`, lalu tabel tetap tampil.
+- Heuristik geometri baru v2.31 (baris tanpa nomor, nomor menempel kode, batas kolom yang ditembus teks, pemisahan judul di celah terlebar, baris data di bawah judul) kembali ke perilaku lama kalau menemui data yang tidak terduga.
+- Halaman yang tetap gagal kini mencatat traceback lengkap di `docker compose logs backend`, dan pesan di layar menyertakan jenis error.
+
+### v2.31.2 (2026-12-10): item yang muncul dua kali sebagai "judul grup"
+Laporan pengguna, contoh fotokopi gelap: di bawah item 1 muncul baris tebal "31000000012) PAIL GALVANISED 12LTR, Ordered from catalog …", yaitu item 1 yang ditampilkan lagi sebagai judul grup (parent item).
+
+Penyebabnya:
+1. Nomor 1 dan kode item 1 terbaca menempel menjadi satu kata, sehingga sel Code item 1 masih kosong saat sistem mencari judul grup. Kolom kode baru dipisah belakangan (v2.31).
+2. Pencarian judul grup mengambil kode atau label di atas anak pertama yang tidak dipunyai baris mana pun. Akibatnya item 1 sendiri terpilih sebagai judul grup.
+3. Varian tanpa kode (miring −3°, pudar, berwarna) gagal lewat jalur cadangan dengan penyebab yang sama. Di jalur ini deskripsi item 1 beserta baris "Ordered from catalog IMPA:" dianggap label grup dengan detailnya.
+
+Alat uji sebelumnya hanya membandingkan sel data, jadi baris tampilan tambahan tidak terhitung. Penilai stress test kini meniru tampilan: baris konteks, judul grup, dan teks lanjutan yang digabung ke sel. Uji A/B juga kini menyimpan judul grup dan status tiap halaman.
+
+Aturan baru:
+- **Baris item bukan judul grup.** Baris yang sudah menjadi baris item tabel (punya minimal dua angka seperti Qty, harga, atau jumlah) tidak bisa menjadi judul grup. Ini juga berlaku untuk baris di halaman yang punya dua angka atau lebih di kanan labelnya. Aturan dipakai di ketiga jalur pencarian judul grup.
+- **Pemeriksaan akhir di backend.** Judul grup yang kodenya sama dengan kode di kolom kode sebuah baris, atau yang labelnya adalah awal teks sebuah baris, dihapus setelah semua perapian selesai. Ini juga berlaku untuk baris konteks `parent_item_heading`.
+- **Pemeriksaan di tampilan.** Frontend tidak menampilkan judul grup seperti itu, termasuk pada hasil lama yang tersimpan di Riwayat.
+
+Hasil:
+- **Stress test 84 scan:** baris tampilan palsu turun dari 4 menjadi 0. Angka lain tidak berubah: 20 sel salah, 5 tanpa tanda, 0 baris hilang.
+- **Uji terpisah 60 scan:** 0 baris palsu, tidak ada perubahan.
+- **414 berkas uji:** isi, tanda, baris konteks, judul grup, dan status halaman identik dengan v2.31.1. Ketujuh judul grup asli (antara lain quotation bersub-bagian dan delivery note multiline) tetap ada.
+- **Tes:** pytest 765 lulus; 3 gagal yang sama seperti sebelumnya karena unduhan model tidak tersedia di mesin uji. Tes frontend 103 lulus.
+
+## Audit kesiapan serah terima ke tim IT (v2.32, 2026-12-10)
+Permintaan pengguna: proyek siap diserahkan ke tim IT dan dipakai tanpa gagal. Setiap jalur yang bisa membuat proses gagal diuji: 28 berkas fiktif yang sengaja dibuat aneh lewat API HTTP sungguhan, dokumen panjang, 6 upload bersamaan, backend yang dimatikan paksa di tengah job, Chrome di atas build produksi, dan Nginx dengan `nginx.conf` proyek. Bukti lengkap dan batasannya ada di [AUDIT_SERAH_TERIMA_v2.32.md](AUDIT_SERAH_TERIMA_v2.32.md).
+
+Temuan dan aturan baru:
+- **Batas piksel render.** Halaman 14.400 pt dirender untuk deteksi stempel pada 900 megapiksel; backend memakai 6 GB lalu dimatikan sistem. Setiap render kini dibatasi: 36 MP untuk OCR dan potongan sel, 12 MP untuk deteksi stempel (`backend/engine/render_budget.py`). Resolusi hanya turun untuk halaman di atas batas itu, jadi A4 sampai A0 tidak berubah.
+- **Halaman kosong bukan kegagalan.** Kalau OCR tidak menemukan teks sama sekali, gambar halaman diperiksa: tinta kurang dari 0,05 % piksel berarti halaman kosong (status `blank_page`). Halaman yang ada tintanya tetap `ocr_failed`, dengan pesan apa yang harus dilakukan. Di PDF yang diperbaiki otomatis (rusak), halaman scan yang tampak kosong dilaporkan sebagai tidak terbaca karena file rusak, karena gambarnya terpotong.
+- **Halaman terputar.** Halaman scan tanpa tabel yang kotak teksnya kebanyakan tegak (minimal 6, dan lebih dari 3 kali jumlah kotak mendatar) berstatus `rotated_page`, dihitung gagal, dengan pesan untuk memutar halaman di PDF. Pemutaran otomatis tidak dipakai karena memindahkan koordinat sorotan dan posisi baris.
+- **PDF rusak.** `document_repaired` dan `document_warnings` diisi kalau MuPDF harus memperbaiki file. Frontend menampilkan peringatan merah. Di Single PDF, tabel tetap ditampilkan walau pratinjau PDF.js gagal membuka file, dan kegagalan pratinjau halaman scan tidak lagi menggagalkan seluruh analisis. Di Multi-document kartu file seperti itu gagal dengan pesan berbahasa Indonesia (rusak/terpotong atau berpassword).
+- **Strategi deteksi yang error dilewati.** Kalau satu strategi deteksi tabel (kandidat native, geometri, grid raster OCR, baris OCR, konteks parent, stempel) melempar error, strategi itu diganti hasil kosong, halaman diproses ulang tanpanya, dan namanya dicatat di `skipped_strategies`. Error di luar daftar strategi tetap dilempar. Halaman digital yang error menjadi `detection_error` tanpa menghentikan halaman lain. Langkah tingkat dokumen (tabel lanjutan, judul lanjutan, bukti nilai antarhalaman) dijalankan terpisah.
+- **OCR dicoba ulang sekali** (persiapan dan inferensi) sebelum halaman dinyatakan gagal.
+- **Ekspor tanpa rumus.** Sel XLSX bertipe rumus diubah menjadi teks sebelum disimpan. CSV dan salinan clipboard memberi awalan `'` pada nilai yang diawali `=`, `+`, `-`, `@`, tab, atau CR, kecuali angka biasa seperti "-5" atau "+2,5%". Angka dengan lebih dari 15 digit signifikan tetap teks. Salinan HTML memberi format teks (`mso-number-format:'\@'`) untuk kode berawalan nol, angka panjang, dan nilai yang mirip tanggal.
+- **Job yang terputus karena restart.** Saat start, backend sudah menandai job yang belum selesai sebagai `failed`/`interrupted`. Endpoint hasil kini langsung menjawab HTTP 410 "Ekstraksi terhenti karena server dimulai ulang. Upload ulang dokumennya." Sebelumnya browser menunggu 60 detik lalu menampilkan "Hasil ekstraksi belum tersedia".
+- **Gambar raksasa.** Gambar di atas batas Pillow (±179 MP) ditolak dengan pesan "Gambar terlalu besar", bukan "gambar rusak".
+- **Keamanan.** Header Content-Security-Policy di ketiga blok header `nginx.conf`; PDF.js dibuka dengan `isEvalSupported: false` sehingga tidak butuh `unsafe-eval`. opentelemetry-api dinaikkan ke 1.45.2 (advisori ReDoS). `pip-audit` dan `npm audit`: 0 kerentanan.
+- **Tes yang butuh PDF lokal** (`test_real_rapidocr_scan_pages_match_expected_physical_grid_counts`) kini dilewati kalau PDF-nya tidak ada, sama seperti dua tes lain di berkas itu, sehingga `pytest` di mesin IT tidak gagal karena berkas yang memang tidak ikut repo.
+
+Hasil:
+- **Akurasi tidak berubah.** Stress test 84 scan: 20 sel salah, 5 tanpa tanda, 0 baris hilang, 0 baris tampilan palsu. Uji terpisah 60 scan: 109 salah, 65 tanpa tanda, 0 baris hilang. Keduanya sama per baris dengan v2.31.2. 414 berkas uji: isi, tanda, baris konteks, judul grup, dan status halaman identik.
+- **Ketahanan:** 28 berkas aneh selesai atau ditolak dengan pesan jelas. PDF digital 150 halaman 24 detik (puncak 0,55 GB); scan 30 halaman sekitar 60 detik (puncak 1,9 GB); 6 upload bersamaan selesai semua (puncak 2,4 GB); backend yang dimatikan paksa di tengah job memberi pesan upload ulang dan upload berikutnya normal.
+- **Browser:** Chrome + Nginx asli + CSP, Single PDF, Multi-document, ekspor XLSX/CSV, dan Riwayat: 0 error konsol, 0 pelanggaran CSP.
+- **Tes:** pytest 781 lulus, 0 gagal, 3 dilewati (PDF lokal). Tes frontend 106 lulus.
+- `_CACHE_VERSION` 40 (status halaman baru dan `document_repaired`; juga membuang hasil cache v2.31 yang masih memuat judul grup ganda dari sebelum v2.31.2). Cache OCR tidak berubah.

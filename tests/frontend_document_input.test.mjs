@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  describePdfOpenError,
   ACCEPT_ATTRIBUTE,
   ensurePdfFile,
   formatBadge,
@@ -61,4 +62,16 @@ test("ensurePdfFile converts once and keeps the original name", async () => {
   assert.equal(calls, 1);
   const pdf = file("a.pdf", "application/pdf");
   assert.equal(await ensurePdfFile(pdf, { convert }), pdf);
+});
+
+test("describePdfOpenError gives a plain reason for damaged and locked PDFs", () => {
+  const damaged = describePdfOpenError({ name: "InvalidPDFException", message: "Invalid PDF structure." });
+  assert.equal(damaged.title, "File PDF rusak atau terpotong");
+  assert.match(damaged.hint, /Unduh ulang/);
+  const locked = describePdfOpenError({ name: "PasswordException", message: "No password given" });
+  assert.equal(locked.title, "PDF dilindungi kata sandi");
+  const other = describePdfOpenError(new Error("boom"));
+  assert.equal(other.title, "PDF tidak dapat dibuka");
+  assert.match(other.hint, /boom/);
+  assert.equal(describePdfOpenError(undefined).title, "PDF tidak dapat dibuka");
 });

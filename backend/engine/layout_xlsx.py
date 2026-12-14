@@ -20,6 +20,7 @@ only when its column uses one unambiguous separator convention.
 from __future__ import annotations
 
 import io
+import math
 import re
 from typing import Any, Iterable
 
@@ -126,6 +127,24 @@ def _column_convention(values: Iterable[Any], page_default: str | None = None) -
     return "plain"
 
 
+def neutralize_formulas(workbook: Any) -> int:
+    """Store every cell that looks like a formula as plain text (v2.32).
+
+    DocuFlow writes values read from documents, never formulas. openpyxl turns
+    any text starting with "=" into a live formula, so a document line such as
+    =HYPERLINK("http://...") would run when the auditor opens the file.
+    Such cells keep their exact text but are stored as text.
+    """
+    changed = 0
+    for sheet in workbook.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+                    changed += 1
+    return changed
+
+
 def _to_number(raw: Any, convention: str) -> tuple[float | int, str] | None:
     text = _strip(raw)
     if not text:
@@ -140,8 +159,17 @@ def _to_number(raw: Any, convention: str) -> tuple[float | int, str] | None:
         number = float(normalized)
     except ValueError:
         return None
+    # v2.32: Excel keeps only 15 significant digits. A longer number (a
+    # 16-digit NIK/NPWP, an account or reference number) would come out with
+    # its last digits changed, so it stays text exactly as printed.
+    significant = re.sub(r"\D", "", normalized).lstrip("0")
+    if len(significant) > 15 or not math.isfinite(number):
+        return None
     decimals = len(normalized.split(".")[1]) if "." in normalized else 0
-    fmt = "#,##0" + ("." + "0" * decimals if decimals else "")
+    # v2.30: thousands separators only where the document printed them. An
+    # item code such as 1441745 stays 1441745 in Excel, not "1,441,745".
+    grouped = (convention == "id" and "." in text) or (convention == "en" and "," in text)
+    fmt = ("#,##0" if grouped else "0") + ("." + "0" * decimals if decimals else "")
     return (int(number) if decimals == 0 else number), fmt
 
 
@@ -497,6 +525,7 @@ def build_layout_workbook(result: dict[str, Any], *, source_name: str = "dokumen
     index.column_dimensions["B"].width = 14
     index.column_dimensions["C"].width = 62
     index["E1"] = f"Sumber: {source_name}"
+    neutralize_formulas(wb)
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

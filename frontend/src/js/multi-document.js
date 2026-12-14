@@ -2,6 +2,7 @@ import { createPdfViewer } from "./pdf-viewer.js";
 import { convertDocumentToPdf, inspectPdfDocument, suggestTableCorrections } from "./api.js";
 import {
   SUPPORTED_FORMATS_TEXT,
+  describePdfOpenError,
   describeSourceKind,
   ensurePdfFile,
   formatBadge,
@@ -411,11 +412,15 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       if (!isCurrent()) return false;
       canvas.hidden = true;
       empty.hidden = false;
-      empty.querySelector("strong").textContent = "PDF tidak dapat dibuka";
-      empty.querySelector("p").textContent = "Pastikan file valid dan tidak dilindungi kata sandi.";
+      const reason = describePdfOpenError(error);
+      if (reason.title === "File PDF rusak atau terpotong") {
+        reason.hint += " Bagian yang masih terbaca bisa dicek lewat mode Single PDF.";
+      }
+      empty.querySelector("strong").textContent = reason.title;
+      empty.querySelector("p").textContent = reason.hint;
       updateProgress({ phase: "failed", status: "failed", total_pages: 0 });
-      setCardState("failed", `Gagal membaca ${file.name}: ${error?.message ?? "kesalahan tidak diketahui"}`);
-      classificationBadge.textContent = "Gagal membuka PDF";
+      setCardState("failed", `${file.name}: ${reason.title}. ${reason.hint}`);
+      classificationBadge.textContent = reason.title;
       return false;
     }
   }
@@ -436,7 +441,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       });
       if (!isCurrent()) return;
       const pages = pageResults();
-      const failedStatuses = new Set(["ocr_failed", "detection_error", "extraction_error", "ocr_pending", "awaiting_ocr"]);
+      const failedStatuses = new Set(["ocr_failed", "detection_error", "extraction_error", "rotated_page", "ocr_pending", "awaiting_ocr"]);
       const failedPages = pages.filter((page) => failedStatuses.has(page.table_extraction_status));
       const reviewPages = pages.filter(pageHasReviewWarnings);
       const scanned = pages.filter((page) => page.ocr_applied).length;
@@ -450,13 +455,16 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
         failed_pages: failedPages.length,
         review_pages: reviewPages.length,
       });
+      const damaged = Boolean(inspectionResult?.document_repaired);
       setCardState(
-        resultFailed ? "failed" : reviewPages.length ? "needs_review" : "completed",
+        resultFailed ? "failed" : (reviewPages.length || damaged) ? "needs_review" : "completed",
         failedPages.length
           ? `Tidak selesai pada ${failedPages.length} halaman · periksa hasil dan pesan halaman aktif`
-          : reviewPages.length
-            ? `Selesai · ${scanned} halaman scan dibaca · perlu ditinjau di ${reviewPages.length} halaman`
-            : `Selesai · ${pages.length} halaman diperiksa · ${scanned} halaman scan dibaca OCR`,
+          : damaged
+            ? "PERHATIAN: file PDF rusak/terpotong dan diperbaiki otomatis · sebagian isi bisa hilang"
+            : reviewPages.length
+              ? `Selesai · ${scanned} halaman scan dibaca · perlu ditinjau di ${reviewPages.length} halaman`
+              : `Selesai · ${pages.length} halaman diperiksa · ${scanned} halaman scan dibaca OCR`,
       );
       renderCurrentPage();
       if (saveToHistory) {

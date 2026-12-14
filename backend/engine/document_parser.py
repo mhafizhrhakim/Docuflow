@@ -1,6 +1,7 @@
 """Inspect PDF pages, extracting native text/tables and OCR for scan pages."""
 from __future__ import annotations
 
+import gc
 import logging
 import hashlib
 import math
@@ -13,7 +14,10 @@ import pymupdf
 
 from backend.config.config import settings
 from backend.engine.ocr_adapter import (
+    OCRNoTextError,
     build_ocr_page_proxy,
+    page_image_is_blank,
+    page_text_is_turned,
     map_rectified_geometry,
     get_page_stamp_regions,
     discard_prepared_ocr,
@@ -25,6 +29,42 @@ from backend.engine.ocr_adapter import (
     run_ocr_for_page,  # compatibility for existing test and integration hooks
     take_ocr_crop_diagnostics,
 )
+
+OCR_NO_TEXT_MESSAGE = (
+    "Tidak ada teks yang terbaca di halaman scan ini, padahal halamannya tidak kosong. "
+    "Biasanya cetakannya terlalu pudar atau terlalu gelap. Scan ulang halaman ini "
+    "(berwarna, 200-300 DPI), lalu upload lagi."
+)
+OCR_TURNED_PAGE_MESSAGE = (
+    "Halaman scan ini terbaca dalam posisi tidur (terputar 90 derajat), jadi tabelnya "
+    "tidak bisa disusun. Putar halaman ini di PDF (misalnya Rotate di Adobe Reader atau "
+    "Microsoft Edge), simpan, lalu upload lagi."
+)
+
+
+DAMAGED_PAGE_MESSAGE = (
+    "Halaman scan ini tidak terbaca karena file PDF-nya rusak atau terpotong (gambar "
+    "halamannya tidak utuh). Minta atau unduh ulang file aslinya, lalu upload lagi."
+)
+
+DAMAGED_PDF_MESSAGE = (
+    "File PDF ini rusak atau terpotong dan diperbaiki otomatis. Isi yang tampil hanya bagian "
+    "yang masih bisa dibaca; sebagian halaman atau baris bisa hilang. Minta atau unduh ulang "
+    "file aslinya sebelum dipakai untuk audit."
+)
+
+
+class _TurnedPageError(RuntimeError):
+    """The scanned page lies on its side (v2.32)."""
+
+
+def _document_step(name: str, step: Any, *args: Any) -> Any:
+    try:
+        return step(*args)
+    except Exception:
+        logger.exception("Langkah dokumen %s gagal; langkah ini dilewati.", name)
+        return None
+
 
 OCR_NOT_INSTALLED_MESSAGE = (
     "Paket OCR (rapidocr, onnxruntime) belum terpasang di environment backend yang sedang berjalan. "
@@ -270,7 +310,7 @@ def _merge_pdfjs_grid_candidate(
     table_result["region_non_table_candidates"] = previous_non_table_candidates + region_classification["non_table_regions"]
     if source_tables:
         table_result["status"] = "table_found"
-    elif table_result.get("status") not in {"ocr_pending", "ocr_failed", "detection_error"}:
+    elif table_result.get("status") not in {"ocr_pending", "ocr_failed", "detection_error", "blank_page", "rotated_page"}:
         table_result["status"] = "no_table_detected"
     if "pdfjs_source_grid" not in table_result.setdefault("methods_attempted", []):
         table_result["methods_attempted"].append("pdfjs_source_grid")
@@ -1234,7 +1274,31 @@ def inspect_pdf(
                 failed_pages=ocr_inference_failed,
             )
             try:
-                context["ocr_result"] = context["ocr_future"].result()
+                try:
+                    context["ocr_result"] = context["ocr_future"].result()
+                except (TimeoutError, OCRNoTextError):
+                    raise
+                except Exception as first_exc:
+                    # v2.32: one more try for a passing fault (memory spike,
+                    # the engine still loading); a real fault fails again.
+                    logger.warning(
+                        "OCR halaman %d gagal (%s); dicoba sekali lagi.",
+                        page_index + 1, first_exc,
+                    )
+                    gc.collect()
+                    time.sleep(0.5)
+                    context["ocr_result"] = infer_prepared_ocr(context["ocr_prepared"])
+            except OCRNoTextError as exc:
+                # v2.32: no text at all. A blank page (the back of a sheet in
+                # a duplex scan) is not a failure; a page with print OCR
+                # cannot read is reported as such, with what to do.
+                context["ocr_no_text"] = True
+                context["ocr_blank_page"] = page_image_is_blank(
+                    (context.get("ocr_prepared") or {}).get("table_image_bytes")
+                )
+                context["ocr_prepare_error"] = str(exc)[:500]
+                if not context["ocr_blank_page"]:
+                    ocr_inference_failed += 1
             except Exception as exc:
                 context["ocr_prepare_error"] = str(exc)[:500]
                 ocr_inference_failed += 1
@@ -1319,6 +1383,23 @@ def inspect_pdf(
                 ocr_pages_failed += 1
                 ocr_error = OCR_NOT_INSTALLED_MESSAGE
                 table_result = _empty_table_result("ocr_failed", ocr_error)
+            elif use_ocr and context.get("ocr_no_text"):
+                ocr_pages_attempted += 1
+                if context.get("ocr_blank_page") and getattr(document, "is_repaired", False):
+                    # A "blank" page in a damaged file is an image that could
+                    # not be decoded, not an empty sheet.
+                    ocr_pages_failed += 1
+                    ocr_error = DAMAGED_PAGE_MESSAGE
+                    table_result = _empty_table_result("ocr_failed", ocr_error)
+                elif context.get("ocr_blank_page"):
+                    ocr_pages_completed += 1
+                    ocr_applied = True
+                    table_result = _empty_table_result("blank_page")
+                else:
+                    ocr_pages_failed += 1
+                    ocr_error = OCR_NO_TEXT_MESSAGE
+                    table_result = _empty_table_result("ocr_failed", ocr_error)
+                discard_prepared_ocr(context.get("ocr_prepared"))
             elif use_ocr:
                 ocr_pages_attempted += 1
                 try:
@@ -1342,6 +1423,10 @@ def inspect_pdf(
                     ocr_cache_hit = bool(getattr(ocr_page, "ocr_cache_hit", False))
                     deskew_angle_degrees = float(getattr(ocr_page, "deskew_angle_degrees", 0.0))
                     table_result = extract_tables_from_page(ocr_page, timing_metrics=table_timings)
+                    if not table_result.get("tables") and page_text_is_turned(ocr_result.get("entries")):
+                        # v2.32: the page lies on its side (a landscape sheet
+                        # scanned upright). Say so instead of "no table".
+                        raise _TurnedPageError(OCR_TURNED_PAGE_MESSAGE)
                     if getattr(ocr_page, "perspective_matrix", None):
                         # Extraction ran on the straightened paper; report every
                         # source box on the original page for highlights.
@@ -1356,9 +1441,16 @@ def inspect_pdf(
                     ocr_inference_timing = getattr(
                         ocr_page, "ocr_inference_elapsed_seconds", ocr_elapsed_seconds
                     )
-                except Exception as exc:
+                except _TurnedPageError as exc:
                     ocr_pages_failed += 1
-                    ocr_error = str(exc)[:500]
+                    ocr_error = str(exc)
+                    table_result = _empty_table_result("rotated_page", ocr_error)
+                except Exception as exc:
+                    # v2.31.1: keep the traceback in the server log
+                    # (docker compose logs backend) so the cause can be found.
+                    logger.exception("OCR halaman %s gagal", page_index + 1)
+                    ocr_pages_failed += 1
+                    ocr_error = f"{type(exc).__name__}: {exc}"[:500]
                     table_result = _empty_table_result("ocr_failed", ocr_error)
                 finally:
                     discard_prepared_ocr(context.get("ocr_prepared"))
@@ -1371,10 +1463,18 @@ def inspect_pdf(
                 # every distinct physical table. PDF.js is retained as a
                 # high-confidence candidate, not as a one-table early return
                 # that hides other tables on the same page.
-                table_result = extract_tables_from_page(page, timing_metrics=table_timings)
-                if fast_table is not None:
-                    table_result = _merge_pdfjs_grid_candidate(
-                        table_result, fast_table, page_index + 1
+                try:
+                    table_result = extract_tables_from_page(page, timing_metrics=table_timings)
+                    if fast_table is not None:
+                        table_result = _merge_pdfjs_grid_candidate(
+                            table_result, fast_table, page_index + 1
+                        )
+                except Exception as exc:
+                    # v2.32: a digital page that cannot be analysed fails on
+                    # its own; the other pages of the document still arrive.
+                    logger.exception("Ekstraksi halaman %s gagal", page_index + 1)
+                    table_result = _empty_table_result(
+                        "detection_error", f"{type(exc).__name__}: {exc}"[:500]
                     )
                 total_native_tables += int(
                     table_result.get("source_table_count", len(table_result.get("tables", [])))
@@ -1384,16 +1484,21 @@ def inspect_pdf(
             # inspection. In those states no OCR-backed text association exists,
             # so detected colored regions are surfaced as candidates, not facts.
             if "page_review_issues" not in table_result:
-                visual_regions = get_page_stamp_regions(page)
-                page_review_issues = _build_page_visual_review_issues(
-                    page,
-                    visual_regions,
-                    list(table_result.get("tables") or []),
-                    include_unmatched=table_result.get("status") in {"ocr_pending", "ocr_failed"},
-                )
-                page_review_issues.extend(_build_region_review_issues(
-                    page, list(table_result.get("region_review_candidates") or []),
-                ))
+                try:
+                    visual_regions = get_page_stamp_regions(page)
+                    page_review_issues = _build_page_visual_review_issues(
+                        page,
+                        visual_regions,
+                        list(table_result.get("tables") or []),
+                        include_unmatched=table_result.get("status") in {"ocr_pending", "ocr_failed"},
+                    )
+                    page_review_issues.extend(_build_region_review_issues(
+                        page, list(table_result.get("region_review_candidates") or []),
+                    ))
+                except Exception:
+                    # v2.32: stamp marking is a side channel; the tables stay.
+                    logger.exception("Penandaan cap/area berwarna halaman %s gagal", page_index + 1)
+                    visual_regions, page_review_issues = [], []
                 table_result["page_visual_regions"] = visual_regions
                 table_result["page_review_issues"] = page_review_issues
                 table_result["smart_review_summary"] = build_smart_review_summary(
@@ -1540,7 +1645,7 @@ def inspect_pdf(
                 current_page=page_index + 1,
                 failed_pages=sum(
                     page_result.get("table_extraction_status") in {
-                        "ocr_failed", "detection_error", "extraction_error",
+                        "ocr_failed", "detection_error", "extraction_error", "rotated_page",
                     }
                     for page_result in pages
                 ),
@@ -1680,11 +1785,25 @@ def inspect_pdf(
                                 default_dpi=settings.ocr_dpi_default,
                                 max_dpi=max(settings.ocr_dpi_default, settings.ocr_dpi_max),
                             )
-                            prepared = prepare_ocr_page(
-                                context["page"], dpi=ocr_dpi,
-                                cache_key=document_cache_key,
-                                page_number=page_index + 1,
-                            )
+                            try:
+                                prepared = prepare_ocr_page(
+                                    context["page"], dpi=ocr_dpi,
+                                    cache_key=document_cache_key,
+                                    page_number=page_index + 1,
+                                )
+                            except Exception as first_exc:
+                                # v2.32: one more try for a passing fault.
+                                logger.warning(
+                                    "Persiapan OCR halaman %d gagal (%s); dicoba sekali lagi.",
+                                    page_index + 1, first_exc,
+                                )
+                                gc.collect()
+                                time.sleep(0.5)
+                                prepared = prepare_ocr_page(
+                                    context["page"], dpi=ocr_dpi,
+                                    cache_key=document_cache_key,
+                                    page_number=page_index + 1,
+                                )
                         finally:
                             context["ocr_prepare_seconds"] = (
                                 time.perf_counter() - prepare_started
@@ -1749,7 +1868,7 @@ def inspect_pdf(
 
         extract_pages(list(range(len(page_contexts))))
         pages.sort(key=lambda page_result: int(page_result.get("page_number") or 0))
-        _repair_scanned_rows(pages)
+        _document_step("repair_scanned_rows", _repair_scanned_rows, pages)
 
         report_progress(
             "validating_tables",
@@ -1757,7 +1876,7 @@ def inspect_pdf(
             total_pages=total_pages,
             failed_pages=sum(
                 page_result.get("table_extraction_status") in {
-                    "ocr_failed", "detection_error", "extraction_error",
+                    "ocr_failed", "detection_error", "extraction_error", "rotated_page",
                 }
                 for page_result in pages
             ),
@@ -1767,10 +1886,14 @@ def inspect_pdf(
             ocr_pages_processed=ocr_inference_finished,
             ocr_pages_total=counted_ocr_pages,
         )
-        _inherit_continuation_table_headers(pages)
-        _inherit_continuation_table_titles(pages)
-        _link_continued_tables(pages)
-        carry_forward_links = _link_cross_page_value_evidence(pages)
+        # v2.32: links between pages refine finished pages; a fault in one
+        # of them is logged and skipped instead of failing the document.
+        _document_step("inherit_continuation_table_headers", _inherit_continuation_table_headers, pages)
+        _document_step("inherit_continuation_table_titles", _inherit_continuation_table_titles, pages)
+        _document_step("link_continued_tables", _link_continued_tables, pages)
+        carry_forward_links = _document_step(
+            "link_cross_page_value_evidence", _link_cross_page_value_evidence, pages,
+        ) or []
         for page in pages:
             page.pop("_page_height", None)
 
@@ -1868,10 +1991,15 @@ def inspect_pdf(
             "ocr_pages_completed": ocr_pages_completed,
             "ocr_status": ocr_status,
             "table_extraction_status": overall_status,
+            # v2.32: MuPDF had to rebuild a damaged or cut-off file. What it
+            # could read is shown, but part of the document may be missing.
+            "document_repaired": bool(getattr(document, "is_repaired", False)),
         }
+        if result["document_repaired"]:
+            result["document_warnings"] = [DAMAGED_PDF_MESSAGE]
         page_failures = sum(
             page.get("table_extraction_status") in {
-                "ocr_failed", "detection_error", "extraction_error",
+                "ocr_failed", "detection_error", "extraction_error", "rotated_page",
             }
             for page in pages
         )

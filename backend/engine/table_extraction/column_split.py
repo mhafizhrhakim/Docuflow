@@ -356,3 +356,153 @@ def _apply_split(table, column, boundary, left_header, right_header, values) -> 
 
     for key in ("row_continuations", "row_continuation_evidence", "context_rows"):
         shift(table.get(key))
+
+
+# --------------------------------------------------------------- v2.30 ---
+# A unit column printed tight against its neighbours ("4.99 KG BEAN SPROUT")
+# is read as part of them, and its header word is glued to the next label
+# ("Unit Description", or on a scan even "Delivered Unit Description"). The
+# Unit column then disappears and its codes sit in the quantity or the
+# description cells. The header words say which columns were packed together
+# and the cells prove it: a column is split only when at least seven of ten
+# filled cells read exactly as number, unit code and text in the header's
+# order, with the unit a known unit code.
+
+_NUMBER_LABEL = re.compile(r"^(?:ordered|delivered|received|shipped|supplied|qty\.?|q'ty|quantity|kuantitas|jumlah)$", re.I)
+_UNIT_LABEL = re.compile(r"^(?:unit|uom|u/m|satuan|sat\.?)$", re.I)
+_NUMBER_VALUE = re.compile(r"^[-+(]?\d[\d.,]*\)?$")
+
+
+def _clean_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _unit_codes() -> frozenset[str]:
+    from .column_vocabulary import _KNOWN_CODES
+    return _KNOWN_CODES
+
+
+def _roles(header: str) -> list[tuple[str, str]]:
+    """[(role, words)] with role n (number label), u (unit label), t (text)."""
+    groups: list[tuple[str, str]] = []
+    for word in header.split():
+        role = "n" if _NUMBER_LABEL.match(word) else "u" if _UNIT_LABEL.match(word) else "t"
+        if groups and role == "t" and groups[-1][0] == "t":
+            groups[-1] = ("t", groups[-1][1] + " " + word)
+        else:
+            groups.append((role, word))
+    return groups
+
+
+def _parse(value: str, roles: list[str]) -> list[str] | None:
+    tokens = value.split()
+    out: list[str] = []
+    for position, role in enumerate(roles):
+        if role == "t":
+            if position != len(roles) - 1:
+                return None
+            out.append(" ".join(tokens))
+            tokens = []
+            break
+        if not tokens:
+            return None
+        token = tokens.pop(0)
+        if role == "n" and not _NUMBER_VALUE.match(token):
+            return None
+        if role == "u" and token.casefold() not in _unit_codes():
+            return None
+        out.append(token)
+    return out if not tokens else None
+
+
+def _proven(values: list[str], roles: list[str]) -> list[list[str] | None] | None:
+    filled = [value for value in values if value]
+    parsed = [_parse(value, roles) if value else None for value in values]
+    if len(filled) < 3 or sum(1 for item in parsed if item) * 10 < len(filled) * 7:
+        return None
+    return parsed
+
+
+def _split_boundary(table: dict[str, Any], column: int, right_texts: list[str]) -> float:
+    """x where the right-hand part starts: median start of its first word."""
+    starts = []
+    grid = table.get("cell_ocr_data") or table.get("cell_word_evidence") or []
+    for index, text in enumerate(right_texts):
+        first = text.split()[0] if text.split() else ""
+        if not first or index >= len(grid) or not isinstance(grid[index], list) or column >= len(grid[index]):
+            continue
+        cell = grid[index][column]
+        for word in (cell.get("words") or []) if isinstance(cell, dict) else []:
+            box = _box(word.get("source_bbox")) if isinstance(word, dict) else None
+            if box and _norm(word.get("text")) == _norm(first):
+                starts.append(box[0])
+                break
+    if starts:
+        return round(sorted(starts)[len(starts) // 2] - 0.5, 2)
+    bound = (table.get("column_source_bounds") or [])[column]
+    return round((float(bound[0]) + float(bound[-1])) / 2.0, 2)
+
+
+def _rename_header(table: dict[str, Any], column: int, label: str) -> None:
+    table["headers"][column] = label
+    rows = table.get("header_rows")
+    if isinstance(rows, list) and rows and isinstance(rows[-1], list) and column < len(rows[-1]):
+        rows[-1][column] = label
+    for cell in table.get("header_cells") or []:
+        if isinstance(cell, dict) and int(cell.get("column", -1) or 0) == column and int(cell.get("colspan", 1) or 1) == 1:
+            cell["text"] = label
+
+
+def _split_first(table: dict[str, Any], column: int, groups: list[tuple[str, str]], parsed: list[list[str] | None]) -> None:
+    """Split ``column`` into its first label group and the rest."""
+    values = []
+    rest_texts = []
+    for row, item in zip(table["rows"], parsed):
+        original = _clean_text(row[column]) if column < len(row) else ""
+        if item:
+            left, right = item[0], " ".join(part for part in item[1:] if part)
+        else:
+            left, right = ("", original) if groups[-1][0] == "t" else (original, "")
+        values.append((left, right))
+        rest_texts.append(right if item else "")
+    boundary = _split_boundary(table, column, rest_texts)
+    _apply_split(table, column, boundary, groups[0][1], " ".join(words for _role, words in groups[1:]), values)
+
+
+def split_label_packed_columns(table: dict[str, Any]) -> bool:
+    """Give a unit column packed into its neighbours its own column again."""
+    if not isinstance(table.get("rows"), list) or not table.get("headers"):
+        return False
+    if len(table.get("column_source_bounds") or []) != len(table["headers"]):
+        return False
+    changed = False
+    column = 0
+    while column < len(table["headers"]):
+        headers = table["headers"]
+        groups = _roles(_clean_text(headers[column]))
+        roles = [role for role, _words in groups]
+        values = [_clean_text(row[column]) if column < len(row) else "" for row in table["rows"]]
+        if len(groups) >= 2 and "u" in roles:
+            parsed = _proven(values, roles)
+            if parsed:
+                _split_first(table, column, groups, parsed)
+                changed = True
+                continue  # the right part may hold more packed labels
+        # A number column whose cells end with the unit, next to a header that
+        # starts with the unit label ("Delivered" | "Unit Description").
+        if roles == ["n"] and column + 1 < len(headers):
+            following = _roles(_clean_text(headers[column + 1]))
+            if len(following) >= 2 and following[0][0] == "u":
+                parsed = _proven(values, ["n", "u"])
+                next_values = [_clean_text(row[column + 1]) if column + 1 < len(row) else "" for row in table["rows"]]
+                next_starts_with_unit = sum(
+                    1 for value in next_values if value and value.split()[0].casefold() in _unit_codes()
+                )
+                if parsed and next_starts_with_unit * 2 < max(1, sum(1 for value in next_values if value)):
+                    _split_first(table, column, [("n", groups[0][1]), ("u", following[0][1])], parsed)
+                    _rename_header(table, column + 2, " ".join(words for _role, words in following[1:]))
+                    changed = True
+        column += 1
+    if changed:
+        table["column_count"] = len(table["headers"])
+    return changed

@@ -25,6 +25,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from backend.engine.layout_xlsx import (
+    neutralize_formulas,
     BORDER,
     HEADER_FILL,
     HEADER_FONT,
@@ -217,6 +218,7 @@ def build_book_workbook(book: dict[str, Any], *, source_name: str = "dokumen") -
     contents.page_setup.fitToHeight = 0
     contents.sheet_properties.pageSetUpPr.fitToPage = True
 
+    neutralize_formulas(wb)
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

@@ -544,6 +544,61 @@ def _collect_parent_description_details(
     return details, boxes
 
 
+_ITEM_NUMBER = re.compile(r"[-+]?[\d.,]*\d[\d.,]*%?")
+
+
+def _item_row_bands(table: dict[str, Any]) -> list[tuple[float, float]]:
+    """Vertical extent of every table row that is a priced/quantified item.
+
+    v2.31.2: a parent heading is a label above its child items. A line that
+    already belongs to an item row of this table (it has its own quantity,
+    price or amount) is that item, never a heading over the others.
+    """
+    rows = table.get("rows") or []
+    boxes = table.get("row_source_bboxes") or []
+    bands: list[tuple[float, float]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, (list, tuple)) or index >= len(boxes):
+            continue
+        numbers = sum(
+            1 for value in list(row)[1:]
+            if _ITEM_NUMBER.fullmatch(_clean_cell(value).strip() or "-") and re.search(r"\d", str(value))
+        )
+        if numbers < 2:
+            continue
+        box = boxes[index]
+        try:
+            y0, y1 = float(box[1]), float(box[3])
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+        if y1 > y0:
+            bands.append((y0, y1))
+    return bands
+
+
+def _inside_item_row(bands: list[tuple[float, float]], run: dict[str, Any]) -> bool:
+    try:
+        center = (float(run.get("y0", 0.0)) + float(run.get("y1", run.get("y0", 0.0)))) / 2.0
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return any(top - 1.0 <= center <= bottom + 1.0 for top, bottom in bands)
+
+
+def _line_reads_as_item(line: dict[str, Any], after_x: float) -> bool:
+    """Two or more number values right of the label: an item line, not a heading."""
+    count = 0
+    for run in line.get("runs", []):
+        try:
+            if float(run.get("x0", 0.0)) <= after_x:
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        for token in _clean_cell(run.get("text", "")).split():
+            if _ITEM_NUMBER.fullmatch(token) and re.search(r"\d", token):
+                count += 1
+    return count >= 2
+
+
 def _attach_pre_row_context(page: Any, table: dict[str, Any], visual_lines: list[dict[str, Any]]) -> None:
     """Keep source text between a table header and its first item as context."""
     if table.get("context_rows"):
@@ -683,6 +738,8 @@ def _attach_repeated_numeric_parent_context(
                 or not re.search(r"[A-Za-zÀ-ž]", label)
             ):
                 continue
+            if _line_reads_as_item(line, float(label_run.get("x1", label_x))):
+                continue  # v2.31.2: an item with its own numbers, not a heading
             for id_run in runs[:label_index]:
                 identifier_text = _clean_cell(id_run.get("text", "")).strip()
                 normalized_id = identifier_text.rstrip(".)")
@@ -848,6 +905,7 @@ def _attach_parent_item_context(page: Any, table: dict[str, Any], visual_lines: 
     child_lane_x = float(median(word["x0"] for word in child_words))
     first_child_y = min(word["cy"] for word in child_words)
 
+    item_bands = _item_row_bands(table)
     candidates: list[tuple[float, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     for line in visual_lines:
         line_y = float(line.get("y", 0.0))
@@ -862,6 +920,13 @@ def _attach_parent_item_context(page: Any, table: dict[str, Any], visual_lines: 
                 not _is_compact_item_identifier(token)
                 or token.casefold() in normalized_ids
                 or _identifier_matches_own_column_header(token, table, identifier_column)
+            ):
+                continue
+            # v2.31.2: the code of an item row whose code cell came out empty
+            # (OCR read it together with the row number) is that item, not a
+            # parent heading over the items below it.
+            if _inside_item_row(item_bands, run) or _line_reads_as_item(
+                line, float(run.get("x1", run.get("x0", 0.0)))
             ):
                 continue
             if abs(float(run.get("x0", 0.0)) - child_lane_x) > page_width * 0.025:
@@ -912,6 +977,10 @@ def _attach_parent_item_context(page: Any, table: dict[str, Any], visual_lines: 
                 continue
             for run in line.get("runs", []):
                 text = _clean_cell(run.get("text", "")).strip()
+                if _inside_item_row(item_bands, run) or _line_reads_as_item(
+                    line, float(run.get("x1", run.get("x0", 0.0)))
+                ):
+                    continue  # v2.31.2: part of an item row, not a parent label
                 if (
                     len(text.split()) < 3 or len(text) > 120 or ":" in text
                     or not re.search(r"[A-Za-zÀ-ž]", text)
@@ -990,3 +1059,52 @@ def _attach_parent_item_context(page: Any, table: dict[str, Any], visual_lines: 
             "message": "Konteks induk terlihat, tetapi nomor induknya tidak terbaca OCR dan perlu diperiksa.",
             "source_bbox": parent_bbox,
         })
+
+
+def drop_parent_context_duplicating_a_row(table: dict[str, Any]) -> bool:
+    """Remove a parent heading that is really one of the table's own items.
+
+    v2.31.2: whatever led to it, a "parent" whose identifier is a row's own
+    identifier, or whose label is the start of a row's own description, would
+    show that item twice (once as a bold heading). The rows stay as they are.
+    """
+    rows = [row for row in table.get("rows") or [] if isinstance(row, (list, tuple))]
+    if not rows:
+        return False
+
+    def norm(value: Any) -> str:
+        return re.sub(r"\s+", " ", _clean_cell(value)).strip().casefold()
+
+    cells = [norm(cell) for row in rows for cell in row]
+    contexts = table.get("context_rows")
+    removed_heading = False
+    if isinstance(contexts, list):
+        kept = []
+        for item in contexts:
+            if isinstance(item, dict) and item.get("type") == "parent_item_heading":
+                first = norm(str(item.get("text") or "").splitlines()[0] if item.get("text") else "")
+                label = re.sub(r"^[^\s)]+\)\s*", "", first)  # without the "12)" key
+                if len(label) >= 8 and any(cell.startswith(label) for cell in cells):
+                    removed_heading = True
+                    continue
+            kept.append(item)
+        contexts[:] = kept
+
+    parent = table.get("parent_item_context")
+    if not isinstance(parent, dict):
+        return removed_heading
+
+    identifier = norm(parent.get("identifier"))
+    column = parent.get("identifier_column_index")
+    columns = [column] if isinstance(column, int) and column >= 0 else [0, 1]
+    duplicate = bool(identifier) and any(
+        index < len(row) and norm(row[index]) == identifier for row in rows for index in columns
+    )
+    label = norm(str(parent.get("description") or "").splitlines()[0] if parent.get("description") else "")
+    if not duplicate and len(label) >= 8:
+        duplicate = any(norm(cell).startswith(label) for row in rows for cell in row)
+    if not duplicate:
+        return removed_heading
+    table["parent_item_context"] = None
+    table.pop("row_parent_links", None)
+    return True

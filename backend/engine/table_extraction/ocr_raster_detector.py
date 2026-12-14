@@ -45,6 +45,8 @@ def _scan_source_raster(page: Any) -> tuple[Any, float, float] | None:
         import numpy as np
         import pymupdf
 
+        from backend.engine.render_budget import bounded_dpi
+
         original = getattr(page, "_page", page)
         rect = page.rect
         page_area = max(1.0, float(rect.width) * float(rect.height))
@@ -73,6 +75,8 @@ def _scan_source_raster(page: Any) -> tuple[Any, float, float] | None:
         if image_dpis:
             target_dpi = max(target_dpi, int(round(max(image_dpis))))
         target_dpi = min(240, max(96, target_dpi))
+        # v2.32: never render beyond the pixel budget (oversized pages).
+        target_dpi = bounded_dpi(original.rect, target_dpi)
         pixmap = original.get_pixmap(
             matrix=pymupdf.Matrix(target_dpi / 72.0, target_dpi / 72.0),
             alpha=False,

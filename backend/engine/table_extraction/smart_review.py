@@ -36,6 +36,12 @@ _CATEGORY_BY_CODE = {
     "ocr_numeric_confusable_normalized": "cell_assignment",
     "line_arithmetic_mismatch": "cell_assignment",
     "cell_differs_from_column_pattern": "cell_assignment",
+    "row_number_cell_has_two_items": "cell_assignment",
+    "text_crosses_column_rule": "cell_assignment",
+    "repeated_code_differs": "cell_assignment",
+    "row_recovered_from_merged_number": "cell_assignment",
+    "row_number_split_from_code": "cell_assignment",
+    "number_separator_corrected": "cell_assignment",
 }
 
 _HIGH_PRIORITY = {"missing_value", "stamp_overlap"}

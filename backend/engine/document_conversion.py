@@ -118,6 +118,13 @@ def _image_payload(source: bytes, kind: str) -> tuple[bytes, int, int, float | N
             probe.verify()
         image = Image.open(io.BytesIO(source))
         image.load()
+    except Image.DecompressionBombError as exc:
+        # v2.32: Pillow refuses images above ~179 megapixels (e.g. a 200 MP phone
+        # photo). Say so plainly instead of calling the file broken.
+        raise ConversionError(
+            "Gambar terlalu besar untuk diproses (di atas ±180 megapiksel). "
+            "Foto ulang dengan resolusi kamera biasa atau kecilkan gambarnya, lalu unggah lagi."
+        ) from exc
     except Exception as exc:  # Pillow raises many types for broken files
         raise ConversionError("Gambar tidak dapat dibaca. Pastikan file PNG/JPG tidak rusak.") from exc
 

@@ -260,7 +260,9 @@ export function createPdfViewer({
 
     pdfWorkerPort = new PdfWorker();
     pdfWorker = new pdfjsLib.PDFWorker({ port: pdfWorkerPort });
-    loadingTask = pdfjsLib.getDocument({ data: bytes, worker: pdfWorker });
+    // isEvalSupported: false keeps PDF.js off eval/new Function, so the page
+    // works under the Content-Security-Policy in nginx.conf (script-src 'self').
+    loadingTask = pdfjsLib.getDocument({ data: bytes, worker: pdfWorker, isEvalSupported: false });
     pdfDocument = await loadingTask.promise;
 
     const availablePages = getAvailablePages();

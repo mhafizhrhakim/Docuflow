@@ -250,6 +250,8 @@ def test_single_wide_table_with_compact_code_quantity_unit_lanes_is_not_split():
     # This digital fixture does not provide OCR sub-word boxes for the merged
     # final header. It must still remain one physical table; OCR-specific lane
     # splitting is covered separately with positioned word evidence.
-    assert table["headers"] == ["NO.", "DESCRIPTION", "CODE", "Q'TY UNIT"]
+    # v2.30: the merged "Q'TY UNIT" header over "1 PCS" cells is two packed
+    # columns (quantity, unit code); they are split, still one table.
+    assert table["headers"] == ["NO.", "DESCRIPTION", "CODE", "Q'TY", "UNIT"]
     assert table["row_count"] == 5
-    assert table["rows"][0] == ["1", "Valve assembly with mounting kit", "612431", "1 PCS"]
+    assert table["rows"][0] == ["1", "Valve assembly with mounting kit", "612431", "1", "PCS"]

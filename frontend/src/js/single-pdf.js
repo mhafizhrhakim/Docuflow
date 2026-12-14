@@ -226,6 +226,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     if (type === "scan") {
       if (page.ocr_applied) return "Scan · hasil OCR";
       if (page.table_extraction_status === "ocr_failed") return "Scan · OCR gagal";
+      if (page.table_extraction_status === "rotated_page") return "Scan · halaman terputar";
       if (page.source_candidate === "scan_with_text_layer") {
         return "Scan · teks bawaan diabaikan, dibaca ulang dengan OCR";
       }
@@ -286,6 +287,12 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
       case "ocr_failed":
         return "OCR gagal";
+
+      case "rotated_page":
+        return "Halaman terputar";
+
+      case "blank_page":
+        return "Halaman kosong";
 
       case "awaiting_ocr":
         return "Menunggu OCR";
@@ -397,6 +404,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     if (page.table_extraction_status === "ocr_failed" && page.ocr_error) {
       footer.textContent = `OCR gagal: ${page.ocr_error}`;
+    } else if (page.table_extraction_status === "rotated_page" && page.ocr_error) {
+      footer.textContent = page.ocr_error;
     }
 
     subtitle.textContent =
@@ -528,6 +537,10 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     } else if (page.table_extraction_status === "ocr_failed") {
       scanStatus.textContent =
         `OCR gagal: ${page.ocr_error || "penyebab tidak diketahui"}`;
+    } else if (page.table_extraction_status === "rotated_page") {
+      scanStatus.textContent = page.ocr_error || "Halaman terputar 90°: putar lalu upload ulang.";
+    } else if (page.table_extraction_status === "blank_page") {
+      scanStatus.textContent = `Halaman kosong · PDF halaman ${activeScanPage}`;
     } else {
       scanStatus.textContent =
         `Preview halaman scan · PDF halaman ${activeScanPage}`;
@@ -582,12 +595,24 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     focusedPage = pageNumber;
     updateActivePageChip();
 
+    // v2.32: without a PDF preview (the browser could not open a damaged
+    // file the server repaired), switch the table directly.
     if (digitalPages.includes(pageNumber)) {
+      if (digitalViewer.getPageCount() === 0) {
+        activeDigitalPage = pageNumber;
+        renderDigitalPanel();
+        return;
+      }
       void digitalViewer.goToPage(pageNumber);
       return;
     }
 
     if (scanPages.includes(pageNumber)) {
+      if (scanViewer.getPageCount() === 0) {
+        activeScanPage = pageNumber;
+        renderScanPanel();
+        return;
+      }
       void scanViewer.goToPage(pageNumber);
       return;
     }
@@ -1144,7 +1169,10 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
       if (token !== selectionToken) return;
 
-      if (digitalPages.length > 0) {
+      if (digitalPages.length > 0 && !previewPageCount) {
+        // Preview unavailable: keep its notice, show the tables anyway.
+        activeDigitalPage = digitalPages[0];
+      } else if (digitalPages.length > 0) {
         digitalEmpty.hidden = true;
         digitalCanvas.hidden = false;
       } else {
@@ -1163,12 +1191,29 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       // Load the same PDF into an independent viewer, restricted to scan pages.
       if (scanPages.length > 0) {
         await scanViewer.setNavigationPages(scanPages);
-        await scanViewer.loadFile(selectedFile);
+        let scanPreviewLoaded = Boolean(previewPageCount);
+        if (scanPreviewLoaded) {
+          try {
+            await scanViewer.loadFile(selectedFile);
+          } catch (scanPreviewError) {
+            scanPreviewLoaded = false;
+            console.warn("Scan preview could not be loaded; results stay visible:", scanPreviewError);
+          }
+        }
 
         if (token !== selectionToken) return;
 
-        scanEmpty.hidden = true;
-        scanCanvas.hidden = false;
+        if (scanPreviewLoaded) {
+          scanEmpty.hidden = true;
+          scanCanvas.hidden = false;
+        } else {
+          activeScanPage = scanPages[0];
+          scanCanvas.hidden = true;
+          scanEmpty.hidden = false;
+          scanEmpty.querySelector("strong").textContent = "Pratinjau PDF tidak tersedia";
+          scanEmpty.querySelector("p").textContent =
+            "Hasil ekstraksi tetap ditampilkan di tabel, tetapi pratinjau halaman gagal dimuat.";
+        }
       } else {
         await scanViewer.clear();
         await scanViewer.setNavigationPages([]);
@@ -1189,7 +1234,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       const totalTables = result.total_native_tables_detected ?? 0;
       const scanResults = allPages.filter((page) => scanPages.includes(page.page_number));
       const failedScanPages = scanResults.filter((page) => page.table_extraction_status === "ocr_failed");
-      const failedPages = allPages.filter((page) => ["ocr_failed", "detection_error", "extraction_error"].includes(page.table_extraction_status)).length;
+      const failedPages = allPages.filter((page) => ["ocr_failed", "detection_error", "extraction_error", "rotated_page"].includes(page.table_extraction_status)).length;
       updateProgress({
         phase: failedPages ? "partial_failure" : "completed",
         status: failedPages ? "partial_failure" : "completed",
@@ -1204,6 +1249,13 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
         ? `Analisis selesai · OCR gagal di ${failedScanPages.length} halaman scan`
         : `Analisis selesai · ${digitalPages.length} halaman digital · ${ocrPages.length} halaman scan dibaca OCR`,
         failedScanPages.length ? "error" : "pending");
+      // v2.32: a damaged/cut-off PDF was rebuilt by the reader; say so loudly.
+      if (result.document_repaired) {
+        setClassificationMessage(
+          "PERHATIAN: file PDF ini rusak/terpotong dan diperbaiki otomatis. Sebagian isi bisa hilang; minta file aslinya.",
+          "error",
+        );
+      }
 
       documentMeta.textContent =
         `${formatBytes(selectedFile.size)} · ${totalPages} halaman · analisis selesai`;

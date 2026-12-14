@@ -254,6 +254,36 @@ def _join_cell_fragments(
     return re.sub(r"[ \t]{2,}", " ", output).strip()
 
 
+def _is_number_glued_identifier(text: Any) -> bool:
+    """A row number and a code read together as one OCR word."""
+    try:
+        match = re.fullmatch(r"\(?\d{1,4}[.)]?\s+(\S+)", str(text or "").strip())
+        if not match:
+            return False
+        from .text_utils import _is_item_identifier as is_identifier
+
+        return bool(is_identifier(match.group(1))) and any(
+            character.isdigit() for character in match.group(1)
+        )
+    except Exception:
+        return False
+
+
+def _is_full_item_row(cells: list[str]) -> bool:
+    """A complete item row: most columns filled, at least two digit values,
+    and a digit-bearing last value (an amount). Wrapped description lines,
+    section titles and total lines do not pass."""
+    try:
+        others = [str(cell or "").strip() for cell in cells[1:]]
+        if sum(bool(value) for value in others) < max(3, math.ceil(len(others) * 0.6)):
+            return False
+        digit_values = [value for value in others if re.search(r"\d", value)]
+        last = next((value for value in reversed(others) if value), "")
+        return len(digit_values) >= 2 and bool(re.search(r"\d", last))
+    except Exception:
+        return False
+
+
 def extract_geometry_table(
     page: Any,
     lines: list[dict[str, Any]],
@@ -489,7 +519,13 @@ def extract_geometry_table(
             anchor_column_left = aligned_column_starts[0] if aligned_column_starts else first_col_left
             first_candidates = [
                 run for run in cells[0]
-                if _is_item_identifier(run["text"])
+                if (
+                    _is_item_identifier(run["text"])
+                    # v2.31: OCR can read the row number and the code beside
+                    # it as one word ("2 31000000027"); the row was then glued
+                    # onto the item above and its numbers were lost.
+                    or (is_ocr_page and _is_number_glued_identifier(run["text"]))
+                )
                 # A compact code embedded after a label (for example
                 # "Hull No. H2535") is metadata, not an item row ID. Keep
                 # anchors near the observed first-column start, with tolerance
@@ -1579,6 +1615,21 @@ def extract_geometry_table(
                         and bisect_right(column_boundaries, float(aligned_run["x0"])) == column
                         and bisect_right(column_boundaries, float(aligned_run["x1"])) == column
                     )
+                    # v2.30: a second code under a code ("0520700" over
+                    # "000105" in an ISSA/IMPA cell) is part of that cell, not
+                    # a value. Both must be long digit codes with no decimal
+                    # mark, so quantities and amounts still stay out.
+                    code_shape = re.compile(r"\d{5,}(?:[-/]\d+)*")
+                    inside_code_cell = (
+                        column is not None
+                        and 0 < column < len(headers)
+                        and bool(cells[column])
+                        and all(code_shape.fullmatch(str(part).strip()) for part in cells[column])
+                        and bool(code_shape.fullmatch(text.strip()))
+                        and bisect_right(column_boundaries, float(aligned_run["x0"])) == column
+                        and bisect_right(column_boundaries, float(aligned_run["x1"])) == column
+                    )
+                    inside_text_cell = inside_text_cell or inside_code_cell
                     if not inside_text_cell and (
                         column is None
                         or not _is_wide_observed_text_lane(column, continuation_lanes)
@@ -1616,6 +1667,18 @@ def extract_geometry_table(
             _join_cell_fragments(cell, continuation_break_positions.get(column))
             for column, cell in enumerate(cells)
         ]
+        if (
+            is_ocr_page
+            and not clean_cells[0]
+            and not anchor.get("missing_identifier")
+            and len(clean_cells) >= 5
+            and _is_full_item_row(clean_cells)
+        ):
+            # v2.31: the row was anchored by its code, but OCR did not read the
+            # small row number. Dropping it lost the whole item (and a later
+            # recovery glued part of it onto the row above). Keep it as its own
+            # row, flagged, like the other unread-number rows.
+            anchor = dict(anchor, missing_identifier=True)
         # A candidate row must have content in the identifier cell and at least
         # one other column. Empty columns remain present to preserve structure.
         if (

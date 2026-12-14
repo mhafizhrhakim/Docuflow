@@ -198,6 +198,7 @@ def test_pdfjs_partial_header_does_not_replace_complete_source_grid() -> None:
     assert len(result["region_document_forms"]) == 1
 
 
+@pytest.mark.skipif(not FIXTURE.is_file(), reason="synthetic digital/scan parity fixture is not included")
 @pytest.mark.skipif(not ocr_dependencies_available(), reason="RapidOCR + ONNX Runtime are not installed")
 def test_real_rapidocr_scan_pages_match_expected_physical_grid_counts() -> None:
     document = pymupdf.open(FIXTURE)

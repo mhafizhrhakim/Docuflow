@@ -62,6 +62,33 @@ export function describeSourceKind(file) {
   return "PDF";
 }
 
+/**
+ * Plain-language reason why the browser could not open a PDF (PDF.js error).
+ * Returns { title, hint } for the empty preview state and the card status.
+ */
+export function describePdfOpenError(error) {
+  const name = String(error?.name ?? "");
+  const message = String(error?.message ?? "");
+  if (name === "PasswordException" || /password/i.test(message)) {
+    return {
+      title: "PDF dilindungi kata sandi",
+      hint: "Buka kunci PDF ini dulu (simpan ulang tanpa kata sandi), lalu unggah lagi.",
+    };
+  }
+  if (name === "InvalidPDFException" || /invalid pdf|pdf structure|unexpected end|bad xref|xref/i.test(message)) {
+    return {
+      title: "File PDF rusak atau terpotong",
+      hint: "File kemungkinan belum terunduh lengkap. Unduh ulang file aslinya dari email/sumbernya, lalu unggah lagi.",
+    };
+  }
+  return {
+    title: "PDF tidak dapat dibuka",
+    hint: message
+      ? `Pastikan file valid dan tidak dilindungi kata sandi. Detail: ${message}`
+      : "Pastikan file valid dan tidak dilindungi kata sandi.",
+  };
+}
+
 /** "invoice.docx" -> "invoice"; used for export and download file names. */
 export function stripDocumentExtension(name) {
   return String(name ?? "").replace(/\.(pdf|docx|png|jpe?g)$/i, "");

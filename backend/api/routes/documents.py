@@ -444,6 +444,12 @@ def inspect_job_result(
         progress = get_inspection_progress(str(job_id), owner)
         if progress is None:
             raise HTTPException(status_code=404, detail="Job tidak ditemukan atau sudah kedaluwarsa.")
+        if progress.get("status") == "failed" and progress.get("phase") == "interrupted":
+            # v2.32: the server restarted while this job ran (see initialize_database).
+            raise HTTPException(
+                status_code=410,
+                detail="Ekstraksi terhenti karena server dimulai ulang. Upload ulang dokumennya.",
+            )
         raise HTTPException(status_code=409, detail="Hasil ekstraksi belum siap.")
     if "error" in payload and "pages" not in payload:
         raise HTTPException(status_code=int(payload.get("status_code") or 500), detail=str(payload["error"]))

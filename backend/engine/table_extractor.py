@@ -960,6 +960,70 @@ def extract_tables_from_page(
     remain defined/imported in this module for existing call sites.
     """
     helpers = {name: globals()[name] for name in PAGE_PIPELINE_HELPER_NAMES}
-    return run_page_extraction_pipeline(
-        page, timing_metrics=timing_metrics, helpers=helpers,
-    )
+    skipped: list[str] = []
+    while True:
+        try:
+            result = run_page_extraction_pipeline(
+                page, timing_metrics=timing_metrics, helpers=helpers,
+            )
+        except Exception as exc:
+            # v2.32: one detection strategy that crashes on an unusual page
+            # must not fail the whole page. The strategy that raised is
+            # replaced by "found nothing" and the page is extracted again
+            # with the others; anything else still raises as before.
+            name = _failing_strategy(exc, helpers)
+            if name is None or name in skipped or len(skipped) >= len(_STRATEGY_FALLBACKS):
+                raise
+            logger.exception(
+                "Strategi ekstraksi %s gagal pada halaman ini; halaman diproses ulang tanpa strategi itu.",
+                name,
+            )
+            helpers[name] = _STRATEGY_FALLBACKS[name]
+            skipped.append(name)
+            continue
+        if skipped:
+            result["skipped_strategies"] = list(skipped)
+        return result
+
+
+def _none(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+# Neutral "found nothing" results, by the shape each strategy returns.
+_STRATEGY_FALLBACKS: dict[str, Any] = {
+    "_extract_from_native_candidates": lambda *_a, **_k: ([], None),
+    "_extract_geometry_tables": lambda *_a, **_k: ([], None),
+    "_extract_ocr_raster_grid_tables": lambda *_a, **_k: [],
+    "_extract_ocr_rows_by_dynamic_identifier_anchors": _none,
+    "_extract_ocr_rows_by_horizontal_rules": _none,
+    "_extract_ocr_rows_by_quantity_anchors": _none,
+    "_extract_ocr_rows_by_repeated_numeric_lanes": _none,
+    "_extract_ocr_rows_by_vertical_item_anchors": _none,
+    "_extract_repeated_identifier_table": lambda *_a, **_k: (None, None),
+    "_extract_ruled_header_only_tables": lambda *_a, **_k: [],
+    "_attach_parent_item_context": _none,
+    "_attach_pre_row_context": _none,
+    "_annotate_colored_stamp_overlaps": _none,
+    "_recover_missing_ocr_text_line_from_geometry": _none,
+}
+
+
+def _failing_strategy(exc: BaseException, helpers: dict[str, Any] | None = None) -> str | None:
+    """Name of the strategy the page pipeline was running when ``exc`` arose."""
+    codes: list[Any] = []
+    tb = exc.__traceback__
+    while tb is not None:
+        codes.append(tb.tb_frame.f_code)
+        tb = tb.tb_next
+    by_code = {
+        getattr(function, "__code__", None): name
+        for name, function in (helpers or {}).items()
+        if name in _STRATEGY_FALLBACKS
+    }
+    for index, code in enumerate(codes[:-1]):
+        if code.co_name == "run_page_extraction_pipeline":
+            called = codes[index + 1]
+            name = by_code.get(called) or called.co_name
+            return name if name in _STRATEGY_FALLBACKS else None
+    return None

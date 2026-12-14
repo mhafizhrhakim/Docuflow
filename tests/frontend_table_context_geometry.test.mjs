@@ -129,8 +129,8 @@ test("context rows between items keep their source position", async () => {
 test("only short identifier columns are code columns; descriptions with numbers keep wrapping", async () => {
   const module = await import("../frontend/src/js/extraction-table.js");
   const rows = [
-    ["1.00", "7500365", "DETECTOR TUBES BENZENE #121L 10 PCS GASTEC"],
-    ["2.00", "IMPA 311051", "DETECTOR TUBES CARBON DIOXIDE #4H 10 PCS GASTEC"],
+    ["1.00", "7500999", "DETECTOR TUBES BENZENE #121L 10 PCS GASTEC"],
+    ["2.00", "IMPA 990051", "DETECTOR TUBES CARBON DIOXIDE #4H 10 PCS GASTEC"],
     ["3.00", "811289-B", "GAS DETECTION TUBE MERCAPTANS,70LN"],
   ];
   const codes = module.detectCodeColumns(rows, 3);
@@ -182,4 +182,59 @@ test("section heading printed from the left edge spans the table; uncertain cont
   const uncertain = rows.find((row) => row.includes("Box 12.50"));
   assert.ok(uncertain && uncertain.__review, "uncertain context row carries the review mark");
   assert.equal(module.startsInFirstColumn(table, [300, 290, 360, 300]), false);
+});
+
+test("a parent heading that repeats one of the table's own items is not shown", () => {
+  const table = {
+    column_count: 4,
+    headers: ["No", "Code", "Description", "Amount"],
+    rows: [
+      ["1", "99000000012", "PAIL GALVANISED 12LTR, Ordered from catalog", "19.20"],
+      ["2", "99000000027", "HULL SURVEY KIT", "4.50"],
+    ],
+    parent_item_context: {
+      identifier: "99000000012",
+      identifier_column_index: 1,
+      description: "PAIL GALVANISED 12LTR,",
+      detail_lines: ["Ordered from catalog"],
+      source_bbox: [62, 240, 257, 276],
+      column_index: 2,
+    },
+  };
+  assert.deepEqual(module.getTableContextRows(table, 4), []);
+  table.parent_item_context = { ...table.parent_item_context, identifier: null };
+  assert.deepEqual(module.getTableContextRows(table, 4), []);
+  table.parent_item_context = { identifier: "4", identifier_column_index: 0, description: "DECK STORES GROUP", column_index: 2, source_bbox: [40, 150, 250, 160] };
+  assert.equal(module.getTableContextRows(table, 4).length, 1, "a real group heading is still shown");
+});
+
+test("values that look like spreadsheet formulas are exported as text", () => {
+  assert.equal(module.neutralizeSpreadsheetFormula('=HYPERLINK("http://x","klik")'), `'=HYPERLINK("http://x","klik")`);
+  assert.equal(module.neutralizeSpreadsheetFormula("+62 812 0000 1111"), "'+62 812 0000 1111");
+  assert.equal(module.neutralizeSpreadsheetFormula("@SUM(1+1)"), "'@SUM(1+1)");
+  assert.equal(module.neutralizeSpreadsheetFormula("-Diskon"), "'-Diskon");
+  assert.equal(module.neutralizeSpreadsheetFormula("-5.00"), "-5.00");
+  assert.equal(module.neutralizeSpreadsheetFormula("-1.250,50"), "-1.250,50");
+  assert.equal(module.neutralizeSpreadsheetFormula("-"), "-");
+  assert.equal(module.neutralizeSpreadsheetFormula("PAIL 12LTR"), "PAIL 12LTR");
+  const csv = module.serializeTablesForCsv({
+    tables: [{ headers: ["No", "Description", "Amount"], rows: [["1", "=1+1", "-5.00"]] }],
+    sourceName: "x.pdf", pageNumber: 1, includeSourceColumns: false,
+  });
+  assert.ok(csv.includes("'=1+1"), csv);
+  assert.ok(csv.includes("-5.00"));
+});
+
+test("values Excel would change on paste are marked as text in the HTML copy", () => {
+  assert.equal(module.keepAsTextInExcel("0520700"), true);
+  assert.equal(module.keepAsTextInExcel("12345678".repeat(2)), true); // 16 digits
+  assert.equal(module.keepAsTextInExcel("1/2"), true);
+  assert.equal(module.keepAsTextInExcel("=1+1"), true);
+  assert.equal(module.keepAsTextInExcel("1441745"), false);
+  assert.equal(module.keepAsTextInExcel("12.50"), false);
+  assert.equal(module.keepAsTextInExcel("PAIL 12LTR"), false);
+  const html = module.serializeTablesForHtml({
+    tables: [{ headers: ["Code", "Qty"], rows: [["0520700", "12"]] }], sourceName: "x.pdf", pageNumber: 1,
+  });
+  assert.ok(html.includes("mso-number-format:'\\@';"), html.slice(0, 400));
 });

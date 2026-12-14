@@ -12,9 +12,22 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .column_split import split_merged_columns
+from .column_split import split_label_packed_columns, split_merged_columns
 from .column_vocabulary import correct_ocr_column_vocabulary
-from .consistency_checks import check_column_patterns, check_line_arithmetic
+from .occlusion_repair import (
+    merge_complementary_fragments,
+    remove_words_crossing_rules,
+    space_after_label_colons,
+    split_rows_with_two_item_numbers,
+)
+from .parent_child import drop_parent_context_duplicating_a_row
+from .scan_cell_repairs import (
+    normalize_dimension_marks,
+    normalize_inch_marks,
+    normalize_number_separators,
+    split_glued_row_numbers,
+)
+from .consistency_checks import check_column_patterns, check_line_arithmetic, check_repeated_codes, check_text_crossing_ruled_columns
 from .models import PageExtractionResult
 from .table_classifier import _looks_like_two_column_metadata_form
 from .structural_recognition import annotate_table_structure, build_document_header_regions
@@ -1546,16 +1559,46 @@ def run_page_extraction_pipeline(
     # Columns merged by text grouping (adjacent cells whose words nearly touch)
     # are split when the header and every data row share the same word
     # boundary. Runs on the final tables so candidate selection is unaffected.
+    scanned = bool(getattr(page, "ocr_word_count", 0))
     for table in result_tables:
-        split_merged_columns(page, table)
-        _promote_visual_header_row(page, table)
-        _compact_header_layout(table)
-        _apply_source_line_breaks(table)
-        _recover_empty_cells_by_crop(page, table)
+        # v2.31.1: every step below only refines a table that already
+        # exists. A fault in one of them is logged and that step is skipped;
+        # it never turns the whole page into "OCR gagal".
+        _refine(table, "split_merged_columns", split_merged_columns, page, table)
+        _refine(table, "split_label_packed_columns", split_label_packed_columns, table)  # v2.30
+        _refine(table, "promote_visual_header_row", _promote_visual_header_row, page, table)
+        _refine(table, "compact_header_layout", _compact_header_layout, table)
+        _refine(table, "apply_source_line_breaks", _apply_source_line_breaks, table)
+        # v2.29: a stamp or hand note over a ruled scan table: its text is
+        # taken out of the cells, and an item merged into the row above is
+        # given its own row again and read from the image.
+        _refine(table, "remove_words_crossing_rules", remove_words_crossing_rules, table)
+        _refine(table, "merge_complementary_fragments", merge_complementary_fragments, table)
+        _refine(
+            table, "split_rows_with_two_item_numbers",
+            split_rows_with_two_item_numbers, page, table, _read_cell_text,
+        )
+        if scanned:
+            _refine(table, "space_after_label_colons", space_after_label_colons, table)
+            # v2.31: "1 31000000012" read as one word on a dark copy,
+            # "40× 30× 25" for "40 x 30 x 25", "1/2°" for 1/2" and
+            # "3.290.40" for 3,290.40.
+            _refine(table, "split_glued_row_numbers", split_glued_row_numbers, table)
+            _refine(table, "normalize_dimension_marks", normalize_dimension_marks, table)
+            _refine(table, "normalize_inch_marks", normalize_inch_marks, table)
+            _refine(table, "normalize_number_separators", normalize_number_separators, table)
+        _refine(table, "recover_empty_cells_by_crop", _recover_empty_cells_by_crop, page, table)
         # v2.27: cross-checks on the finished values. A plausible-looking
         # wrong value is marked for review instead of passing silently.
-        check_line_arithmetic(table, scanned=bool(getattr(page, "ocr_word_count", 0)))
-        check_column_patterns(table)
+        _refine(table, "check_line_arithmetic", check_line_arithmetic, table, scanned=scanned)
+        _refine(table, "check_column_patterns", check_column_patterns, table)
+        _refine(table, "check_text_crossing_ruled_columns", check_text_crossing_ruled_columns, table)
+        _refine(table, "check_repeated_codes", check_repeated_codes, table)
+        # v2.31.2: an item shown a second time as a bold "parent" heading.
+        _refine(
+            table, "drop_parent_context_duplicating_a_row",
+            drop_parent_context_duplicating_a_row, table,
+        )
 
     # Only physical/source-backed tables receive public table indices.
     # No key/value panel, document-form, metadata, or free-form summary
@@ -2327,6 +2370,64 @@ def _derived_cell_box(table: dict[str, Any], row_index: int, column: int, width:
     return [left, row_box[1], right, row_box[3]]
 
 
+def _read_cell_text(page: Any, box: list[float], column: int) -> str:
+    """v2.29: read the text lines inside one ruled cell from the page image.
+
+    The cell is cut just inside its rules, split into text lines by its ink
+    rows, and each line is read with stamp color removed. Only confident
+    readings are kept; an empty string means nothing could be read.
+    """
+    try:
+        import cv2
+        import numpy as np
+        from backend.engine.ocr_adapter import recognize_ocr_text_line_crop, render_source_crop
+    except Exception:
+        return ""
+    cell = _box4(box)
+    if not cell or cell[2] - cell[0] < 6.0 or cell[3] - cell[1] < 6.0:
+        return ""
+    inner = [cell[0] + 2.0, cell[1] + 1.5, cell[2] - 2.0, cell[3] - 1.5]
+    scale = 150.0 / 72.0
+    image = render_source_crop(page, inner, scale)
+    if image is None or image.size == 0:
+        return ""
+    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    gray[(hsv[..., 2] >= 95) & (hsv[..., 1] >= 30)] = 255
+    ink = (gray < 140).astype(np.uint8)
+    # Rule remnants at the crop edges are long horizontal runs; drop them.
+    long_rows = ink.sum(axis=1) > 0.85 * ink.shape[1]
+    ink[long_rows] = 0
+    profile = ink.sum(axis=1) > max(1, int(0.004 * ink.shape[1]))
+    bands: list[list[int]] = []
+    for y, has_ink in enumerate(profile):
+        if has_ink and bands and y - bands[-1][1] <= 2:
+            bands[-1][1] = y
+        elif has_ink:
+            bands.append([y, y])
+    texts: list[str] = []
+    for top, bottom in bands:
+        if (bottom - top + 1) / scale < 4.0:
+            continue
+        y0 = inner[1] + max(0, top - 3) / scale
+        y1 = inner[1] + min(ink.shape[0], bottom + 4) / scale
+        columns_with_ink = np.where(ink[top:bottom + 1].any(axis=0))[0]
+        if columns_with_ink.size == 0:
+            continue
+        x0 = inner[0] + max(0, int(columns_with_ink[0]) - 4) / scale
+        x1 = inner[0] + min(ink.shape[1], int(columns_with_ink[-1]) + 5) / scale
+        if x1 - x0 < 20.0:
+            middle = (x0 + x1) / 2.0
+            x0, x1 = middle - 10.0, middle + 10.0
+        reading = recognize_ocr_text_line_crop(page, [x0, y0, x1, y1], remove_colored_ink=True)
+        text = str((reading or {}).get("text") or "").strip()
+        confidence = float((reading or {}).get("confidence") or 0.0)
+        alphanumeric = len(re.findall(r"[A-Za-z0-9]", text))
+        if confidence >= 0.75 and (alphanumeric >= 2 or (alphanumeric == 1 and confidence >= 0.9)):
+            texts.append(text)
+    return " ".join(texts).strip()
+
+
 def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
     """Re-read empty scan cells in columns that are otherwise filled.
 
@@ -2345,7 +2446,7 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
         return
     rows = table.get("rows") or []
     cell_boxes = table.get("cell_source_bboxes") or []
-    if len(rows) < 3:
+    if len(rows) < 2:
         return
     width = max(len(row) for row in rows)
     try:
@@ -2359,12 +2460,20 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
     for column in range(width):
         values = [str(row[column] if column < len(row) else "").strip() for row in rows]
         filled = [bool(value) for value in values]
-        if sum(filled) / len(rows) < 0.75 or all(filled):
+        if all(filled) or not any(filled):
             continue
         # v2.25: a stamp already misread into one or two cells ("SEA LARK
         # CASE") must not stop the column from counting as numbers.
         present = [value for value in values if value]
         numeric = sum(1 for value in present if _NUMERIC_CELL.match(value)) >= 0.85 * len(present)
+        # v2.31: a lone "0" or "2" is the value OCR misses most on a dark or
+        # noisy copy; when it is missed in most rows the column no longer
+        # looks filled. In a number column that still holds two values, an
+        # empty cell with printed glyphs in it is read again (and marked).
+        sparse = sum(filled) / len(rows) < 0.75
+        if sparse and not (numeric and len(present) >= 2 and len(rows) >= 3):
+            continue
+        sequence = _is_row_number_sequence(present)
         for row_index, is_filled in enumerate(filled):
             if is_filled:
                 continue
@@ -2381,9 +2490,11 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
                         crop[3] = crop[1] + 18.0
                     ink = _ink_extent(page, crop)
                     if ink is False:
-                        if numeric and _cell_is_blank_paper(page, crop):
+                        if numeric and not sparse and _cell_is_blank_paper(page, crop):
                             verified_blank.append((row_index, column))
                         continue  # blank paper: the source cell is empty
+                    if sparse and not _has_glyph_ink(page, crop):
+                        continue  # specks or a rule, no printed character
                     if isinstance(ink, list):
                         crop = ink  # a lone "8" reads far better without the empty margin
                     if crop[2] - crop[0] < 20.0:
@@ -2411,6 +2522,30 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
             )
             if numeric and accepted and not _NUMERIC_CELL.match(text):
                 accepted = False  # a numeric column only takes a number
+            if accepted and sequence:
+                # v2.31: a row number read from a crop must fit between its
+                # neighbours. "231" for row 2 is the 2 plus the first digits of
+                # the code printed next to it ("31000000027"): the crop took in
+                # the next column. Only that exact case is trimmed.
+                previous, following = _sequence_neighbours(values, row_index)
+                if (
+                    previous is not None and following is not None
+                    and following - previous == 2
+                    and column + 1 < len(rows[row_index])
+                ):
+                    expected = str(previous + 1)
+                    neighbour = re.sub(r"\s+", "", str(rows[row_index][column + 1] or ""))
+                    rest = text[len(expected):]
+                    if text.startswith(expected) and rest and neighbour.startswith(rest):
+                        text = expected
+                number = int(text) if re.fullmatch(r"\d{1,4}", text) else None
+                accepted = (
+                    number is not None
+                    and (previous is None or number > previous)
+                    and (following is None or number < following)
+                    and not (previous is not None and following is not None
+                             and following - previous == 2 and number != previous + 1)
+                )
             if not accepted:
                 if numeric and (row_index, column) not in still_empty:
                     still_empty.append((row_index, column))
@@ -2510,6 +2645,76 @@ def _read_number_under_stamp(page: Any, crop: list[float]) -> dict[str, Any] | N
     if not _NUMERIC_CELL.match(text) or confidence < 0.92 or re.fullmatch(r"0+", text):
         return None
     return reading
+
+
+def _refine(table: dict[str, Any], name: str, step: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run one refinement step; on a fault keep the table and note the step."""
+    try:
+        return step(*args, **kwargs)
+    except Exception:  # pragma: no cover - exercised by the fault test
+        logger.exception("Langkah tabel %s gagal; langkah ini dilewati.", name)
+        table.setdefault("skipped_refinements", []).append(name)
+        return None
+
+
+def _is_row_number_sequence(present: list[str]) -> bool:
+    """Values are small whole numbers that only increase (item numbers)."""
+    if len(present) < 2 or not all(re.fullmatch(r"\d{1,4}", value) for value in present):
+        return False
+    numbers = [int(value) for value in present]
+    return all(right > left for left, right in zip(numbers, numbers[1:]))
+
+
+def _sequence_neighbours(values: list[str], index: int) -> tuple[int | None, int | None]:
+    previous = next(
+        (int(values[k]) for k in range(index - 1, -1, -1) if re.fullmatch(r"\d{1,4}", values[k] or "")), None
+    )
+    following = next(
+        (int(values[k]) for k in range(index + 1, len(values)) if re.fullmatch(r"\d{1,4}", values[k] or "")), None
+    )
+    return previous, following
+
+
+def _has_glyph_ink(page: Any, crop: list[float]) -> bool:
+    """True when the crop holds at least one character-sized mark.
+
+    Scanner specks and dust are too small to count; a rule running through
+    the whole crop height is not a character either.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        getter = getattr(page, "get_table_image_bytes", None)
+        image_bytes = getter() if callable(getter) else None
+        if not image_bytes:
+            return False
+        gray = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            return False
+        sx = gray.shape[1] / max(1.0, float(page.rect.width))
+        sy = gray.shape[0] / max(1.0, float(page.rect.height))
+        shift = _page_shear_offset(page, (float(crop[0]) + float(crop[2])) / 2.0)
+        x0, x1 = int(crop[0] * sx), int(crop[2] * sx)
+        y0, y1 = int((crop[1] + shift) * sy), int((crop[3] + shift) * sy)
+        band = gray[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+        if band.size == 0:
+            return False
+        # A thin stroke on a low-resolution or faint scan breaks into pieces;
+        # joining pixels one step apart keeps the character whole.
+        ink = cv2.dilate((band < 150).astype(np.uint8), np.ones((2, 2), np.uint8))
+        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+        height = band.shape[0]
+        for index in range(1, count):
+            _x, top, w, h, _area = stats[index]
+            if h < 3.0 * sy or h > 14.0 * sy or w < 0.6 * sx:
+                continue
+            if top <= 0 and top + h >= height:
+                continue  # a rule through the whole crop
+            return True
+        return False
+    except Exception:
+        return False
 
 
 def _cell_is_blank_paper(page: Any, crop: list[float]) -> bool:
