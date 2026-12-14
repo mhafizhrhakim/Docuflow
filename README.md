@@ -22,6 +22,8 @@ PDF digital dibaca dari teks aslinya. PDF hasil scan dibaca dengan OCR lokal (Ra
 | **Koreksi** | Klik dua kali sel atau header untuk mengubah. Koreksi ikut ke ekspor dan riwayat. |
 | **Ekspor** | Per halaman (CSV, atau Excel yang mirip dokumen plus sheet data), semua halaman (Excel sheet per halaman + Daftar Isi; CSV per halaman dalam ZIP), dan gabungan Multi-document (sheet per dokumen). |
 | **Antrean** | Tidak ada batas jumlah antrean. Pengguna melihat "antrean ke-N" dan halaman scan tidak gagal hanya karena antre. |
+| **Baris bernomor** | Baris yang hanya berisi nomornya (hari libur berarsir di formulir lembur, baris kosong bernomor), baris yang hanya terisi sedikit ("3 \| x \| x \| Izin Sakit"), dan baris di atas footer seperti "Jumlah Lembur :" tetap menjadi baris sendiri sesuai nomornya. Nomor baris tidak pernah lagi ditumpuk menjadi satu sel ("20 / 21 / 22"); nomor di arsiran gelap yang tidak terbaca menjadi baris dengan sel nomor kosong di posisinya (v2.33). |
+| **Perbesar tabel** | Tombol ⤢ Perbesar menampilkan tabel hasil ekstraksi memenuhi layar; Esc untuk kembali (v2.33). |
 | **Keandalan** | Halaman scan kosong ("Halaman kosong"), scan yang terputar 90° ("Halaman terputar"), PDF rusak/terpotong (peringatan merah, bagian yang masih terbaca tetap tampil), PDF berpassword, dan gambar di atas ±180 megapiksel diberi pesan yang jelas. Satu langkah deteksi yang error dilewati tanpa menggagalkan halaman, OCR dicoba ulang sekali, halaman berukuran ekstrem tidak lagi membuat server kehabisan memori, dan job yang terputus karena server restart langsung meminta upload ulang (v2.32). |
 
 ## Cara kerja singkat

@@ -15,7 +15,7 @@ from statistics import median
 from typing import Any, Callable
 
 from ..table_geometry import _bbox_overlap_ratio
-from .text_utils import _clean_cell
+from .text_utils import _clean_cell, row_number_value
 
 logger = logging.getLogger(__name__)
 
@@ -1187,6 +1187,61 @@ def _anchored_word_center(
     return x0 + plausible / 2.0
 
 
+
+def _row_numbers_per_band(
+    raw_words: Any,
+    page_rect: Any,
+    region: tuple[int, int, int, int],
+    column_edges: list[float],
+    row_edges: list[float],
+    scale_x: float,
+    scale_y: float,
+) -> list[int]:
+    """How many plain row numbers ("21") sit in the first column of each row band."""
+    x, y, _width, _height = region
+    counts = [0] * max(0, len(row_edges) - 1)
+    if len(column_edges) < 2 or not counts:
+        return counts
+    for raw in raw_words or []:
+        if len(raw) < 5 or row_number_value(raw[4]) is None:
+            continue
+        try:
+            cx = ((float(raw[0]) + float(raw[2])) / 2.0 - float(page_rect.x0)) * scale_x - x
+            cy = ((float(raw[1]) + float(raw[3])) / 2.0 - float(page_rect.y0)) * scale_y - y
+        except (TypeError, ValueError):
+            continue
+        if not column_edges[0] <= cx <= column_edges[1]:
+            continue
+        band = bisect_right(row_edges, cy) - 1
+        if 0 <= band < len(counts):
+            counts[band] += 1
+    return counts
+
+
+def _partition_merges_numbered_rows(
+    raw_words: Any,
+    page_rect: Any,
+    region: tuple[int, int, int, int],
+    column_edges: list[float],
+    raster_edges: list[float],
+    inferred_edges: list[float],
+    scale_x: float,
+    scale_y: float,
+) -> bool:
+    """The OCR-baseline rows would put two numbered printed rows into one row.
+
+    v2.33: signatures and handwriting that cross the printed row rules made
+    the text-baseline partition look better than the rules themselves, and
+    rows "18 / 19 / 20" came out as one row. The printed rules win whenever
+    they keep row numbers apart that the baseline partition would join.
+    """
+    raster = _row_numbers_per_band(raw_words, page_rect, region, column_edges, raster_edges, scale_x, scale_y)
+    inferred = _row_numbers_per_band(raw_words, page_rect, region, column_edges, inferred_edges, scale_x, scale_y)
+    if not any(count >= 2 for count in inferred):
+        return False
+    return sum(1 for count in raster if count) > sum(1 for count in inferred if count)
+
+
 def _words_in_raster_grid_cells(
     page: Any,
     region: tuple[int, int, int, int],
@@ -1243,7 +1298,12 @@ def _words_in_raster_grid_cells(
             # repeated multi-column baselines better than the raster mask. This
             # catches missing rules and short/noisy border fragments while
             # preserving clean physical grids when their row lines are reliable.
-            if baseline_partition_score > raster_partition_score + 0.04:
+            if (
+                baseline_partition_score > raster_partition_score + 0.04
+                and not _partition_merges_numbered_rows(
+                    raw_words, page_rect, region, column_edges, row_edges, inferred_row_edges, scale_x, scale_y,
+                )
+            ):
                 row_edges = inferred_row_edges
                 row_count = len(row_edges) - 1
 
@@ -1303,6 +1363,7 @@ def _words_in_raster_grid_cells(
         row_boxes: list[list[float]] = []
         cell_boxes: list[list[list[float]]] = []
         band_indexes: list[int] = []
+        empty_bands: list[dict[str, Any]] = []
         min_page_x = float(page_rect.x0)
         min_page_y = float(page_rect.y0)
         for row_index in range(row_count):
@@ -1352,6 +1413,21 @@ def _words_in_raster_grid_cells(
                     round(min_page_x + (region_x0 + local_right) / scale_x, 2),
                     round(min_page_y + (region_y0 + row_edges[row_index + 1]) / scale_y, 2),
                 ])
+            if not any(row_values):
+                # v2.33: an empty printed row (a shaded day off whose number OCR
+                # could not read) is remembered with its position; the table
+                # keeps it only when the row numbering around it proves it.
+                empty_bands.append({
+                    "before_row": len(rows),
+                    "height": float(row_edges[row_index + 1] - row_edges[row_index]),
+                    "row_bbox": [
+                        round(min_page_x + (region_x0 + column_edges[0]) / scale_x, 2),
+                        round(min_page_y + (region_y0 + row_edges[row_index]) / scale_y, 2),
+                        round(min_page_x + (region_x0 + column_edges[-1]) / scale_x, 2),
+                        round(min_page_y + (region_y0 + row_edges[row_index + 1]) / scale_y, 2),
+                    ],
+                    "cell_bboxes": row_cell_boxes,
+                })
             if any(row_values):
                 rows.append(row_values)
                 multiline_rows.append(row_multiline_values)
@@ -1379,8 +1455,15 @@ def _words_in_raster_grid_cells(
         populated_rows = sum(sum(bool(value) for value in row) >= 2 for row in rows)
         if populated_rows == 0:
             return None
+        pitches = [float(row_edges[i + 1] - row_edges[i]) for i in band_indexes if i + 1 < len(row_edges)]
+        typical = float(median(pitches)) if pitches else 0.0
+        empty_bands = [
+            band for band in empty_bands
+            if typical and 0.6 * typical <= band["height"] <= 1.6 * typical
+        ]
         return {
             "strategy": "ocr_raster_grid",
+            "empty_bands": empty_bands,
             "rows": rows,
             "multiline_rows": multiline_rows,
             "row_bboxes": row_boxes,
@@ -1693,6 +1776,11 @@ def _merge_ocr_raster_grid_tables(
         populated_rows = 0
         populated_cells = 0
         width_consistent_rows = 0
+        # Rows the row numbering proves (an empty day off) are real rows but
+        # carry no text; they must not make the grid look sparse (v2.33).
+        numbering_rows = set(table.get("numbering_rows") or [])
+        if numbering_rows and len(numbering_rows) < len(rows):
+            rows = [row for position, row in enumerate(rows) if position not in numbering_rows]
         for row in rows:
             if not isinstance(row, (list, tuple)):
                 continue

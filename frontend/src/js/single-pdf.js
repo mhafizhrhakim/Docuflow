@@ -11,6 +11,7 @@ import {
 import { isScanPage, pageHasNativeText, pageType } from "./page-classification.mjs";
 import { buildExportBook, copyTablesToClipboard, downloadExportBook, downloadLayoutXlsx, downloadTablesAsCsv, renderDetectedTables, isSourceDataTable } from "./extraction-table.js";
 import { createElapsedTimer } from "./elapsed-timer.js";
+import { addTableMaximizeButton } from "./table-maximize.js";
 import { getHistoryStore } from "./history-store.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -54,6 +55,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   const scanTableSubtitle = $("#scan-table-subtitle");
   const scanTableFooter = $("#scan-table-footer");
   const digitalCopyButton = $("#digital-copy-button");
+  for (const kind of ["digital", "scan"]) {
+    const panel = document.querySelector(`.extraction-card[data-page-kind="${kind}"]`);
+    const actions = panel?.querySelector(".table-actions");
+    if (panel && actions) addTableMaximizeButton(panel, actions, { label: `tabel halaman ${kind === "scan" ? "scan" : "digital"}` });
+  }
   const digitalExportButton = $("#digital-export-button");
   const digitalXlsxButton = $("#digital-xlsx-button");
   const documentXlsxExportButton = $("#document-xlsx-export-button");

@@ -982,3 +982,21 @@ button:disabled { opacity: .47; cursor: not-allowed !important; }
 #single-workflow[data-page-filter="scan"] .preview-grid,
 #single-workflow[data-page-filter="digital"] .extraction-grid,
 #single-workflow[data-page-filter="scan"] .extraction-grid { grid-template-columns: minmax(0, 1fr); }
+
+/* v2.33: "Perbesar" — an extraction table panel lifted over the page. */
+body.has-maximized-table { overflow: hidden; }
+body.has-maximized-table::before { content: ""; position: fixed; inset: 0; z-index: 900; background: rgba(15, 23, 42, 0.55); }
+.extraction-card.is-maximized,
+.multi-card-extraction.is-maximized {
+  position: fixed; inset: 16px; z-index: 901;
+  display: flex; flex-direction: column; min-height: 0;
+  background: #fff; border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35); overflow: hidden;
+}
+.is-maximized .data-table-wrap { flex: 1 1 auto; max-height: none; min-height: 0; }
+.is-maximized .data-table { font-size: 12px; }
+.is-maximized .data-table th { font-size: 11px; }
+.is-maximized .table-card-heading h2,
+.is-maximized .multi-card-extraction-heading h3 { font-size: 14px; }
+.table-maximize-button[aria-pressed="true"] { background: #172a4e; border-color: #172a4e; color: #fff; }
+@media (max-width: 620px) { .extraction-card.is-maximized, .multi-card-extraction.is-maximized { inset: 0; border-radius: 0; } }

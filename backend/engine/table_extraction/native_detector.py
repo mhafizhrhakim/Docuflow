@@ -6,9 +6,12 @@ injected by the legacy facade so existing helper overrides remain effective.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 import re
 from statistics import median
 from typing import Any, Callable, Mapping
+
+from backend.engine.table_extraction.text_utils import next_in_sequence, row_number_value
 
 NATIVE_DETECTOR_HELPER_NAMES: tuple[str, ...] = (
     "_bbox_overlap_ratio",
@@ -1082,6 +1085,8 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                             "source_bbox": [round(float(value), 2) for value in pre_box],
                         })
 
+            sparse_numbered_rows: list[tuple[int, list[str], Any, list[str]]] = []
+            sparse_context_entry: dict[int, int] = {}
             for index in range(data_start, len(rows)):
                 raw_row = rows[index]
                 if source_indexes:
@@ -1132,6 +1137,14 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                         if best_target is not None:
                             row[best_target[1]] = _clean_cell(source_text)
                 populated = [cell for cell in row if cell and cell.strip()]
+                sparse_number = len(populated) < threshold and bool(row) and row_number_value(row[0]) is not None
+                if sparse_number:
+                    # v2.33: a numbered row with few filled cells (an empty
+                    # weekend line, "3 | x | x | Izin Sakit") is decided after
+                    # the loop by the row numbering, not dropped as a footer.
+                    # Its usual context entry is kept until then.
+                    sparse_numbered_rows.append((index, row, row_bbox, raw_row))
+                    sparse_context_entry[index] = len(context_rows)
                 if len(populated) < threshold:
                     if row_bbox and any(re.search(r"[A-Za-zÀ-ž]", cell) for cell in populated):
                         context_rows.append({
@@ -1167,6 +1180,46 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                 item_rows.append(row)
                 kept_source_rows.append(index)
 
+            order_key: dict[Any, float] = {}
+            empty_band_cells: dict[Any, list[Any]] = {}
+            output_width = len(source_indexes) if source_indexes else int(logical_column_count or 0)
+            for band_number, band in enumerate(candidate.get("empty_bands") or []):
+                before_row = int(band.get("before_row", -1))
+                if before_row <= data_start or before_row > len(rows) or not output_width:
+                    continue
+                key = ("empty_band", band_number)
+                order_key[key] = before_row - 0.5 + band_number * 1e-4
+                band_cells = list(band.get("cell_bboxes") or [])
+                empty_band_cells[key] = [
+                    band_cells[source_index] if source_index < len(band_cells) else None
+                    for source_index in (source_indexes or range(output_width))
+                ]
+                sparse_numbered_rows.append((key, [""] * output_width, band.get("row_bbox"), [""] * output_width))
+            numbering_accepted: set[Any] = set()
+            if item_rows and sparse_numbered_rows:
+                accepted = _numbered_rows_in_sequence(item_rows, kept_source_rows, sparse_numbered_rows, order_key)
+                numbering_accepted = set(accepted)
+                drop_context: set[int] = set()
+                for index, row, row_bbox, raw_row in sparse_numbered_rows:
+                    if index not in accepted:
+                        continue
+                    sort_value = order_key.get(index, index)
+                    position = bisect_left([order_key.get(value, value) for value in kept_source_rows], sort_value)
+                    kept_source_rows.insert(position, index)
+                    item_rows.insert(position, row)
+                    record = [round(float(value), 2) for value in row_bbox] if row_bbox else None
+                    item_bbox_records.insert(position, record)
+                    if row_bbox:
+                        item_bboxes.append(row_bbox)
+                        source_boxes.append(row_bbox)
+                    entry = sparse_context_entry.get(index) if isinstance(index, int) else None
+                    if entry is not None and entry < len(context_rows):
+                        entry_text = " ".join(cell for cell in raw_row if cell).strip()
+                        if context_rows[entry].get("text") == entry_text:
+                            drop_context.add(entry)
+                if drop_context:
+                    context_rows[:] = [row for position, row in enumerate(context_rows) if position not in drop_context]
+
             if not item_rows:
                 continue
 
@@ -1198,6 +1251,12 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                 "column_count": column_count,
                 "row_count": len(item_rows),
                 "rows": item_rows,
+                # v2.33: rows kept only because the row numbering proves them
+                # (empty or nearly empty); quality scores do not count them.
+                "numbering_rows": [
+                    position for position, row_index in enumerate(kept_source_rows)
+                    if row_index in numbering_accepted
+                ],
                 "source_bbox": table_source_bbox,
                 "header_source_bbox": header_source_bbox,
                 "header_source_bboxes": header_source_bboxes,
@@ -1205,11 +1264,15 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                 "cell_source_bboxes": [
                     [
                         [round(float(value), 2) for value in candidate["cell_bboxes"][row_index][source_index]]
-                        if row_index < len(candidate.get("cell_bboxes", []))
+                        if isinstance(row_index, int)
+                        and row_index < len(candidate.get("cell_bboxes", []))
                         and source_index < len(candidate["cell_bboxes"][row_index])
                         and candidate["cell_bboxes"][row_index][source_index] is not None
                         else None
                         for source_index in (source_indexes or range(column_count))
+                    ] if not isinstance(row_index, tuple) else [
+                        [round(float(value), 2) for value in box] if box else None
+                        for box in empty_band_cells.get(row_index, [])
                     ]
                     # One geometry row per published row, so skipped context
                     # rows never shift the cell boxes of later rows.
@@ -1253,3 +1316,90 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
         '_build_document_form_table': _build_document_form_table,
         '_extract_from_native_candidates': _extract_from_native_candidates,
     }
+
+
+def _numbered_rows_in_sequence(
+    item_rows: list[list[str]],
+    kept_source_rows: list[int],
+    sparse_rows: list[tuple[Any, list[str], Any, list[str]]],
+    order_key: Mapping[Any, float] | None = None,
+) -> set[Any]:
+    """Keys of sparse rows that the table's own row numbering proves are rows.
+
+    The population threshold keeps footers and legal blocks out of item
+    tables. A row that carries the next row number of the table is an item
+    row however few cells it fills: a timesheet day off, a cancelled line
+    ("3 | x | x | Izin Sakit"). An empty printed row without a readable number
+    is a row only when the numbers around it leave exactly room for it
+    (20, [ ], [ ], 23). Before v2.33 such rows vanished, or a later pass
+    glued their number onto the row above.
+    """
+    order_key = order_key or {}
+    entries = sorted(
+        [(index, row_number_value(row[0]) if row else None, "kept") for index, row in zip(kept_source_rows, item_rows)]
+        + [
+            (index, row_number_value(row[0]) if row else None, "empty" if not any(str(cell).strip() for cell in row) else "sparse")
+            for index, row, _box, _raw in sparse_rows
+        ],
+        key=lambda item: order_key.get(item[0], item[0]),
+    )
+    kept_numbers = sum(1 for _index, value, kind in entries if kind == "kept" and value is not None)
+    kept_total = sum(1 for _index, _value, kind in entries if kind == "kept")
+    # The table must itself be numbered row by row. When the kept rows carry
+    # no numbers and the numbers stand in rows of their own, the grid is
+    # offset from the print (each number sits half a row from its item) and
+    # adding the number rows would double the table.
+    if kept_numbers < 2 or kept_numbers < 0.6 * kept_total:
+        return set()
+
+    def fits(previous: int | None, skipped: int, value: int | None) -> bool:
+        if previous is None or value is None:
+            return False
+        expected = previous + 1 + skipped
+        if value == expected:
+            return True
+        # Day numbers wrap at the end of a month (30, [ ], 1).
+        return value <= 4 and previous >= 27 and expected - value in (28, 29, 30, 31)
+
+    accepted: set[Any] = set()
+    previous: int | None = None
+    pending_empty: list[Any] = []
+    for position, (index, value, kind) in enumerate(entries):
+        if kind == "empty":
+            pending_empty.append(index)
+            continue
+        if kind == "kept":
+            if value is not None:
+                if fits(previous, len(pending_empty), value):
+                    accepted.update(pending_empty)
+                previous = value
+            pending_empty = []
+            continue
+        following = next(
+            (other_value for _other, other_value, other_kind in entries[position + 1:]
+             if other_kind == "kept" and other_value is not None),
+            None,
+        )
+        if value is not None and fits(previous, len(pending_empty), value) and (
+            following is None or following > value or next_in_sequence(value, following)
+            or (value >= 27 and following <= 4)
+        ):
+            accepted.add(index)
+            accepted.update(pending_empty)
+            previous = value
+            pending_empty = []
+            continue
+        # A misread number ("2" for 22, "28" twice) is a row whose number did
+        # not survive OCR: it counts like an unread row, and stays when the
+        # next number leaves room for it.
+        pending_empty.append(index)
+    # Rows above the first kept numbered row: walk upwards (16 above 17).
+    first_kept = next((pos for pos, (_i, value, kind) in enumerate(entries) if kind == "kept" and value is not None), None)
+    if first_kept is not None:
+        below = entries[first_kept][1]
+        for index, value, kind in reversed(entries[:first_kept]):
+            if kind != "sparse" or value is None or below is None or not next_in_sequence(value, below):
+                break
+            accepted.add(index)
+            below = value
+    return accepted

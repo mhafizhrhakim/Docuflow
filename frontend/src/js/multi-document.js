@@ -1,5 +1,6 @@
 import { createPdfViewer } from "./pdf-viewer.js";
 import { convertDocumentToPdf, inspectPdfDocument, suggestTableCorrections } from "./api.js";
+import { addTableMaximizeButton } from "./table-maximize.js";
 import {
   SUPPORTED_FORMATS_TEXT,
   describePdfOpenError,
@@ -139,6 +140,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   csvButton.disabled = true;
   xlsxButton.disabled = true;
   extractionActions.append(searchLabel, copyButton, exportMenu);
+  addTableMaximizeButton(extractionSection, extractionActions, { label: `tabel ${file.name}` });
   const tableWrap = createElement("div", "data-table-wrap multi-data-table-wrap");
   const footer = createElement("div", "table-footnote", `Sumber: ${file.name} · halaman 1`);
   extractionSection.append(extractionHeader, extractionActions, tableWrap, footer);

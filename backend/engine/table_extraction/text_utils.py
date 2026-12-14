@@ -77,3 +77,31 @@ def _is_item_identifier(value: str) -> bool:
         r"[A-Z0-9][A-Z0-9._/-]*\d[A-Z0-9._/-]*",    # compact codes with digits
     )
     return any(re.fullmatch(pattern, value) for pattern in patterns)
+
+
+_PLAIN_ROW_NUMBER = re.compile(r"\(?(\d{1,4})[.)]?")
+
+
+def row_number_value(text: Any) -> int | None:
+    """The plain row number of a first-column cell ("21", "21.", "(21)"), else None."""
+    match = _PLAIN_ROW_NUMBER.fullmatch(" ".join(str(text or "").split()))
+    return int(match.group(1)) if match else None
+
+
+def next_in_sequence(previous: int, value: int) -> bool:
+    """value follows previous in a numbered run (20 -> 21); day numbers wrap 28-31 -> 1."""
+    return value == previous + 1 or (value == 1 and 28 <= previous <= 31)
+
+
+def numbering_continues(previous: int | None, value: int | None, following: int | None) -> bool:
+    """A sparse row numbered ``value`` belongs between ``previous`` and ``following``.
+
+    It must be the next number after the row above, and the next numbered row
+    below (when there is one) must come after it: 20, [21], 23 and 31, [1], 2
+    fit; 20, [21], 21 or 20, [21], 5 do not.
+    """
+    if previous is None or value is None or not next_in_sequence(previous, value):
+        return False
+    if following is None:
+        return True
+    return following > value or next_in_sequence(value, following) or (value >= 28 and following <= 4)

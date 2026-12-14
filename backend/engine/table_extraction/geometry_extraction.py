@@ -466,6 +466,7 @@ def extract_geometry_table(
         first_anchor_line = bisect_right(line_y_positions, header_y + anchor_clearance)
         body_stop_y: float | None = None
         unread_identifier_rows: list[dict[str, Any]] = []
+        number_only_rows: list[dict[str, Any]] = []
 
         def is_row_without_read_identifier(cells: list[list[dict[str, Any]]]) -> bool:
             """A full item row whose small row number OCR did not read.
@@ -501,7 +502,13 @@ def extract_geometry_table(
             # Later candidate anchors beyond this same gap are discarded below
             # when the table's contiguous row sequence is formed. Stop here so
             # unrelated footer/notes text is not scanned as table geometry.
-            if anchors and y - float(anchors[-1]["y"]) > 112.0:
+            # v2.33: empty numbered rows count as rows for this gap too.
+            last_row_y = None
+            if anchors:
+                last_row_y = float(anchors[-1]["y"])
+                if number_only_rows:
+                    last_row_y = max(last_row_y, float(number_only_rows[-1]["y"]))
+            if last_row_y is not None and y - last_row_y > 112.0:
                 break
             # Stay within the page; later non-table sections are cut off by a
             # large vertical gap between row starts.
@@ -573,15 +580,21 @@ def extract_geometry_table(
                     unread_identifier_rows.append({"y": y, "line": line, "cells": cells, "missing_identifier": True})
                 continue
             populated_columns = sum(bool(cell) for cell in cells)
-            if populated_columns < 2:
-                continue
             # Avoid row-looking metadata that has an identifier but no spread
             # across the detected columns. At least one non-index cell is needed.
             other_text = [run for cell in cells[1:] for run in cell]
-            if not other_text:
+            if populated_columns < 2 or not other_text:
+                # v2.33: an empty row that only carries its own number (a
+                # weekend line on a timesheet, an unused numbered line) is
+                # kept aside; it becomes a row below only when it continues
+                # the numbering of the rows around it.
+                if _row_number_value(cells[0]) is not None and not other_text:
+                    number_only_rows.append({"y": y, "line": line, "cells": cells, "number_only": True})
                 continue
             anchors.append({"y": y, "line": line, "cells": cells})
         anchors.sort(key=lambda item: item["y"])
+        if len(anchors) >= 2 and number_only_rows:
+            anchors = _with_number_only_rows(anchors, number_only_rows, lines, len(headers))
         if len(anchors) >= 2 and unread_identifier_rows:
             # Rows whose number OCR missed would otherwise be glued onto the
             # neighbouring item. Keep them as rows inside the numbered run,
@@ -1016,6 +1029,21 @@ def extract_geometry_table(
     gaps = [anchors[index + 1]["y"] - anchors[index]["y"] for index in range(len(anchors) - 1)]
     typical_gap = float(median(gaps)) if gaps else 26.0
     last_row_end = anchors[-1]["y"] + min(48.0, max(4.0, typical_gap * 1.15))
+    if anchors[-1].get("number_only"):
+        # An empty numbered last row owns only its own line; a footer such as
+        # "Jumlah Lembur :" below it is not its content (v2.33).
+        last_row_end = anchors[-1]["y"] + max(4.0, typical_gap * 0.5)
+    for line in lines:
+        # A field label waiting for its value ("Jumlah Lembur :", "Total :")
+        # a row pitch below the last row starts the table's footer; it is not
+        # a wrapped line of the last row (v2.33).
+        line_y = float(line.get("y", 0.0))
+        if not anchors[-1]["y"] + typical_gap * 0.8 <= line_y < last_row_end:
+            continue
+        text = " ".join(str(run.get("text", "")) for run in line.get("runs", [])).strip()
+        if re.search(r"[A-Za-zÀ-ž]{3,}.*:\s*$", text):
+            last_row_end = line_y - 1.0
+            break
     if header.get("body_stop_y") is not None:
         # The next page block begins here (see line_starts_left_of_table).
         last_row_end = min(last_row_end, float(header["body_stop_y"]) - 2.5)
@@ -1683,7 +1711,7 @@ def extract_geometry_table(
         # one other column. Empty columns remain present to preserve structure.
         if (
             (not clean_cells[0] and not anchor.get("missing_identifier"))
-            or sum(bool(value) for value in clean_cells[1:]) < 1
+            or (sum(bool(value) for value in clean_cells[1:]) < 1 and not anchor.get("number_only"))
         ):
             continue
         bbox = [
@@ -3050,6 +3078,11 @@ def extract_geometry_tables(
                 # A two-run row can look header-like after OCR groups a long
                 # description and a neighbouring value. Require a distributed
                 # three-run band before it can terminate the current table region.
+                if _starts_with_row_number_in_first_lane(regional_header, later, regional_lines):
+                    # v2.33: "3 | x | x | Izin Sakit" is a numbered data row
+                    # with words in it, not the header of a new table; it
+                    # used to cut the table and start a second one at row 3.
+                    continue
                 if (
                     len(later.get("runs", [])) >= 3
                     and horizontal_overlap(regional_header, later) >= 0.35
@@ -3131,3 +3164,148 @@ def extract_geometry_tables(
         )
     )
     return recovered, recovered_bottom
+
+
+_ROW_NUMBER = re.compile(r"\(?(\d{1,4})[.)]?")
+
+
+def _row_number_value(cell: list[dict[str, Any]]) -> int | None:
+    """The plain row number in a first-column cell ("21", "21.", "(21)"), else None."""
+    if len(cell) != 1:
+        return None
+    match = _ROW_NUMBER.fullmatch(" ".join(str(cell[0].get("text", "")).split()))
+    return int(match.group(1)) if match else None
+
+
+def _next_in_sequence(previous: int, value: int) -> bool:
+    """value follows previous in a numbered run; day numbers wrap after 28-31."""
+    return value == previous + 1 or (value == 1 and 28 <= previous <= 31)
+
+
+def _with_number_only_rows(
+    anchors: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    lines: list[dict[str, Any]],
+    column_count: int,
+) -> list[dict[str, Any]]:
+    """Add empty numbered rows that continue the numbering of the table.
+
+    A line holding only a row number used to be glued onto the row above as a
+    wrapped continuation ("20 / 21 / 22" in one cell, v2.33). It is its own
+    row when (1) its number is the next one after the row above (20 -> 21,
+    or a day number wrapping 31 -> 1), (2) it sits at least half a row pitch
+    below that row and no more than about two pitches, and (3) no other text
+    of the table lies beside it. The last rule keeps a row number that is
+    vertically centred between two description lines inside its tall row:
+    that number has text right above and below it. (4) It sits a whole row
+    pitch (0.75-1.35) below the row above and at least 0.75 pitch above the
+    next row: an offset-printed item number half a row from its own item
+    text is not an empty row.
+    """
+    gaps = [float(b["y"]) - float(a["y"]) for a, b in zip(anchors, anchors[1:]) if float(b["y"]) > float(a["y"])]
+    if not gaps:
+        return anchors
+    # Gaps that skip empty rows are multiples of the pitch: use the lower
+    # half of the gaps, which are the plain row-to-row steps.
+    ordered_gaps = sorted(gaps)
+    pitch = float(median(ordered_gaps[: max(1, (len(ordered_gaps) + 1) // 2)]))
+    if pitch <= 0:
+        return anchors
+    numbered = sorted(
+        [dict(item, _value=_row_number_value(item["cells"][0]) if item.get("cells") else None, _candidate=False) for item in anchors]
+        + [dict(item, _value=_row_number_value(item["cells"][0]), _candidate=True) for item in candidates],
+        key=lambda item: float(item["y"]),
+    )
+    candidate_lines = {id(item["line"]) for item in candidates}
+
+    def beside_is_clear(y: float) -> bool:
+        for other in lines:
+            if id(other) in candidate_lines:
+                continue
+            if abs(float(other.get("y", 0.0)) - y) < pitch * 0.45:
+                return False
+        return True
+
+    accepted: list[dict[str, Any]] = []
+    last_value: int | None = None
+    last_y: float | None = None
+    for item in numbered:
+        value = item["_value"]
+        y = float(item["y"])
+        if not item["_candidate"]:
+            accepted.append(item)
+            if value is not None:
+                last_value, last_y = value, y
+            elif last_y is not None:
+                last_y = y
+            continue
+        next_y = next((float(other["y"]) for other in numbered if float(other["y"]) > y + 0.5), None)
+        if (
+            last_value is None or last_y is None or value is None
+            or not _next_in_sequence(last_value, value)
+            # An empty printed row sits a whole row pitch from its neighbours.
+            # A number half a row away from item text is that item's own
+            # number printed off its line (offset print), not an empty row.
+            or not pitch * 0.75 <= y - last_y <= pitch * 1.35
+            or (next_y is not None and next_y - y < pitch * 0.75)
+            or not beside_is_clear(y)
+        ):
+            continue
+        # The next numbered row must not contradict it (20, 21, 23 is fine;
+        # 20, 21, 21 or 20, 21, 5 means "21" was not a row number).
+        following = next(
+            (other["_value"] for other in numbered if float(other["y"]) > y and not other["_candidate"] and other["_value"] is not None),
+            None,
+        )
+        if following is not None and not (following > value or _next_in_sequence(value, following) or value >= 28 and following <= 4):
+            continue
+        accepted.append(item)
+        last_value, last_y = value, y
+    result = []
+    for item in accepted:
+        clean = {key: val for key, val in item.items() if key not in ("_value", "_candidate")}
+        result.append(clean)
+    return result
+
+
+def _starts_with_row_number_in_first_lane(
+    header: dict[str, Any], line: dict[str, Any], lines: list[dict[str, Any]] | None = None,
+) -> bool:
+    """The line is the next numbered data row of the table under ``header``.
+
+    It begins with a plain row number under the header's first column, and
+    that number follows a row number already printed between the header and
+    this line (2 above 3; 31 above 1). The number can sit on its own text
+    line a point or two higher or lower than the rest of the row ("3" beside
+    "x  x  Izin Sakit"); a number line at the same height counts too.
+    """
+    header_runs = sorted(header.get("runs") or [], key=lambda run: float(run["x0"]))
+    if len(header_runs) < 2:
+        return False
+    first_lane_right = float(header_runs[1]["x0"])
+    header_y = float(header.get("y", 0.0))
+    y = float(line.get("y", 0.0))
+
+    def leading_number(candidate: dict[str, Any]) -> int | None:
+        runs = sorted(candidate.get("runs") or [], key=lambda run: float(run.get("x0", 0.0)))
+        if not runs or float(runs[0].get("x1", 0.0)) > first_lane_right:
+            return None
+        return _row_number_value(runs[:1])
+
+    runs = line.get("runs") or []
+    height = max((float(run["y1"]) - float(run["y0"]) for run in runs), default=8.0)
+    value = leading_number(line)
+    if value is None:
+        for other in lines or []:
+            if other is not line and abs(float(other.get("y", 0.0)) - y) <= height * 0.6:
+                value = leading_number(other)
+                if value is not None:
+                    break
+    if value is None:
+        return False
+    earlier = {
+        number for other in lines or []
+        if header_y < float(other.get("y", 0.0)) < y - height * 0.6
+        for number in [leading_number(other)] if number is not None
+    }
+    return any(_next_in_sequence(previous, value) for previous in earlier)
