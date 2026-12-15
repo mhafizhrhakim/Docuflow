@@ -20,7 +20,7 @@ from typing import Any
 from backend.config.config import settings
 from backend.runtime.system_resources import adaptive_cache_budget_bytes
 
-_CACHE_VERSION = 41  # v2.33: numbered rows never merged or dropped (timesheets); 40 v2.32: blank/rotated page statuses, damaged-PDF flag, phantom parent fix (v2.31.2); 39: v2.31 OCR stress fixes
+_CACHE_VERSION = 42  # v2.34: signature columns show ✓ / empty; 41 v2.33: numbered rows never merged or dropped (timesheets); 40 v2.32: blank/rotated page statuses, damaged-PDF flag, phantom parent fix (v2.31.2); 39: v2.31 OCR stress fixes
 _CACHE_PREFIX = "docuflow-result-"
 _MAX_COMPRESSED_ENTRY_BYTES = 64 * 1024 * 1024
 _MAX_UNCOMPRESSED_ENTRY_BYTES = 256 * 1024 * 1024

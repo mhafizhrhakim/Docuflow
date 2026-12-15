@@ -1,4 +1,3 @@
-import { recordCorrectionDecision } from "./correction-library.js";
 
 /**
  * Dynamic, page-scoped extraction rendering for DocuFlow.
@@ -192,6 +191,32 @@ function isNumericValue(value) {
   return /^(?:[-–—]|\(?-?[$€£₹]?\s*\d[\d,.]*(?:\s*%)?\)?)$/.test(text);
 }
 
+// Times ("18:59", "19.28") and dates ("15/12/2026") line up like numbers.
+const TIME_OR_DATE = /^(?:\d{1,2}[:.]\d{2}(?:[:.]\d{2})?|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})$/;
+
+function isNumberLike(value) {
+  const text = String(value ?? "").trim();
+  return isNumericValue(text) || TIME_OR_DATE.test(text);
+}
+
+/**
+ * v2.35: alignment is decided per column, not per cell, so a column reads as
+ * one straight edge. A column is right-aligned when most of its filled cells
+ * are numbers, times or dates; everything else is left-aligned.
+ */
+export function numericColumnIndexes(rows, columnCount) {
+  const numeric = new Set();
+  for (let column = 0; column < columnCount; column += 1) {
+    const values = (Array.isArray(rows) ? rows : [])
+      .map((row) => String((Array.isArray(row) ? row[column] : "") ?? "").trim())
+      .filter((value) => value && value !== "-" && value !== "–" && value !== "—");
+    if (!values.length) continue;
+    const share = values.filter(isNumberLike).length / values.length;
+    if (share >= 0.6) numeric.add(column);
+  }
+  return numeric;
+}
+
 function makeCell(value, tagName = "td") {
   const cell = document.createElement(tagName);
   const text = String(value ?? "");
@@ -201,6 +226,58 @@ function makeCell(value, tagName = "td") {
   }
   if (text.length >= 28 && /\s/.test(text)) cell.classList.add("cell-long-text");
   return cell;
+}
+
+/**
+ * v2.36: underline the words a suggestion would replace. `text` is the cell as
+ * displayed; a suggestion's position counts from the start of the source cell,
+ * which the displayed text always begins with.
+ */
+function markSuggestions(cell, text, marks) {
+  if (!Array.isArray(marks) || !marks.length) return;
+  const parts = [];
+  let cursor = 0;
+  marks.forEach((mark) => {
+    if (mark.start < cursor || text.slice(mark.start, mark.end) !== mark.original) return;
+    if (mark.start > cursor) parts.push(textSpan(text.slice(cursor, mark.start)));
+    const span = document.createElement("span");
+    // A lone "." is too small to see underlined; it gets a tint as well.
+    span.className = /^[\p{L}\p{M}]+$/u.test(mark.original) ? "suggestion-mark" : "suggestion-mark is-punctuation";
+    span.textContent = mark.original;
+    span.tabIndex = 0;
+    span.setAttribute("role", "button");
+    span.setAttribute("aria-label", `Saran: ganti ${mark.original} dengan ${mark.suggestion}`);
+    span.title = `Saran: ${mark.original} → ${mark.suggestion}. Klik untuk memilih.`;
+    span.__suggestion = mark;
+    parts.push(span);
+    cursor = mark.end;
+  });
+  if (!parts.length) return;
+  if (cursor < text.length) parts.push(textSpan(text.slice(cursor)));
+  cell.replaceChildren(...parts);
+}
+
+function textSpan(text) {
+  const span = document.createElement("span");
+  span.textContent = text;
+  return span;
+}
+
+function attachSuggestionMarks(tbody, suggestions) {
+  if (typeof tbody.addEventListener !== "function") return;
+  const markOf = (event) => (typeof event.target?.closest === "function" ? event.target.closest(".suggestion-mark") : null);
+  tbody.addEventListener("click", (event) => {
+    const mark = markOf(event);
+    if (mark && !mark.closest("[contenteditable='true']")) suggestions.open(mark);
+  });
+  tbody.addEventListener("keydown", (event) => {
+    const mark = markOf(event);
+    if (!mark || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    suggestions.open(mark);
+  });
+  // Double-click edits the cell; the suggestion box gets out of the way.
+  tbody.addEventListener("dblclick", () => suggestions.close?.());
 }
 
 /** Update a normal extracted table cell in the data model used by copy/export. */
@@ -280,6 +357,7 @@ export function applyOcrCorrectionSuggestion(tableData, cellResult, suggestion) 
       source_value: rawValue,
       effective_value: correctedValue,
       approved: true,
+      ...(suggestion?.basis ? { basis: String(suggestion.basis) } : {}),
     },
   ];
   return { applied: true, value: correctedValue };
@@ -476,6 +554,92 @@ export function filterTableRows(rows, query = "") {
     .map((row, index) => ({ row, index }))
     .filter(({ row }) => (Array.isArray(row) ? row : Object.values(row ?? {}))
       .some((value) => String(value ?? "").toLocaleLowerCase().includes(normalizedQuery)));
+}
+
+/** [x0, y0, x1, y1] (PDF points, top-left origin) or null. */
+function sourceBoxArray(value) {
+  let parts = null;
+  if (Array.isArray(value) && value.length >= 4) parts = value.slice(0, 4).map(Number);
+  else if (typeof value === "string") {
+    const matches = value.match(/-?\d+(?:\.\d+)?/g) || [];
+    if (matches.length >= 4) parts = matches.slice(0, 4).map(Number);
+  }
+  if (!parts || !parts.every(Number.isFinite) || parts[2] <= parts[0] || parts[3] <= parts[1]) return null;
+  return parts;
+}
+
+/** Where a table cell came from: the cell's own box, else its row's box. */
+export function sourceBoxForCell(tableData, rowIndex, columnIndex) {
+  const cellRows = Array.isArray(tableData?.cell_source_bboxes) ? tableData.cell_source_bboxes : [];
+  const cellBox = Number.isInteger(columnIndex) && Array.isArray(cellRows[rowIndex])
+    ? sourceBoxArray(cellRows[rowIndex][columnIndex])
+    : null;
+  if (cellBox) return cellBox;
+  const rowBoxes = Array.isArray(tableData?.row_source_bboxes) ? tableData.row_source_bboxes : [];
+  return sourceBoxArray(rowBoxes[rowIndex]);
+}
+
+/**
+ * v2.34: a single click on a data row shows where it came from in the PDF
+ * preview (the zoom stays as it is). Double-click still edits the cell.
+ * "Tanda berikutnya" asks the same through a docuflow:locate event.
+ */
+function attachSourceLocator(tbody, tableData, pageNumber, onLocateSource) {
+  if (typeof onLocateSource !== "function" || typeof tbody.addEventListener !== "function") return;
+  const locate = (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== "function") return;
+    if (event.type === "click" && target.closest("input, button, a, [contenteditable='true']")) return;
+    const row = target.closest("tr[data-row-index]");
+    if (!row) return;
+    const rowIndex = Number(row.dataset.rowIndex);
+    const cell = target.closest("td[data-column-index]");
+    const columnIndex = cell ? Number(cell.dataset.columnIndex) : null;
+    const bbox = sourceBoxForCell(tableData, rowIndex, columnIndex);
+    if (!bbox) return;
+    tbody.querySelectorAll?.(".is-source-row").forEach((item) => item.classList.remove("is-source-row"));
+    row.classList.add("is-source-row");
+    void onLocateSource({ pageNumber: Number(pageNumber) || Number(tableData.source_page), bbox });
+  };
+  tbody.addEventListener("click", locate);
+  tbody.addEventListener("docuflow:locate", locate);
+}
+
+function notifySelectionChange(element) {
+  if (typeof element?.dispatchEvent !== "function" || typeof CustomEvent !== "function") return;
+  element.dispatchEvent(new CustomEvent("docuflow:selection", { bubbles: true }));
+}
+
+function tableColumnCount(tableData) {
+  const headers = Array.isArray(tableData?.headers) ? tableData.headers : [];
+  const sourceRows = Array.isArray(tableData?.rows) ? tableData.rows : [];
+  return Math.max(
+    Number(tableData?.column_count) || 0,
+    headers.length,
+    ...sourceRows.map((row) => (Array.isArray(row) ? row.length : 0)),
+    1,
+  );
+}
+
+/**
+ * The rows ticked on one page, table by table, in the order the panel shows
+ * them (v2.34 "Salin > Baris terpilih" and "Ekspor > Excel baris terpilih").
+ */
+export function collectSelectedTables({ tables = [], pageNumber, selectionState }) {
+  if (!(selectionState instanceof Map)) return [];
+  const sourceTables = (Array.isArray(tables) ? tables : []).filter(isSourceDataTable).sort(compareSourcePosition);
+  const picked = [];
+  sourceTables.forEach((table, index) => {
+    const selected = selectionState.get(`${Number(pageNumber) || 0}:${table.table_index ?? index + 1}`);
+    if (!(selected instanceof Set) || selected.size === 0) return;
+    const rows = selectedTableRows(getTableDisplayRows(table, tableColumnCount(table)), selected);
+    if (rows.length) picked.push({ ...table, rows, row_count: rows.length });
+  });
+  return picked;
+}
+
+export function countSelectedRows(args) {
+  return collectSelectedTables(args).reduce((sum, table) => sum + table.rows.length, 0);
 }
 
 export function selectedTableRows(rows, selectedIndices) {
@@ -933,6 +1097,7 @@ function renderDetectedTable(tableData, index, options = {}) {
     const current = getTableTitle(tableData);
     const [sourceLabel, sourceHint] = describeTableTitleSource(current);
     titleText.textContent = `${formatTableLabel(tableData, index)}${roleLabel} · ${tableData.row_count ?? tableData.rows?.length ?? 0} baris${sourcePageText}${continuationText(tableData)}`;
+    titleText.title = titleText.textContent;
     titleSource.textContent = sourceLabel;
     titleSource.title = sourceHint;
     titleSource.hidden = !sourceLabel;
@@ -988,6 +1153,13 @@ function renderDetectedTable(tableData, index, options = {}) {
     1,
   );
   const rows = getTableDisplayRows(tableData, columnCount);
+  const numericColumns = numericColumnIndexes(rows, columnCount);
+  const signatureColumns = new Set((Array.isArray(tableData.signature_columns) ? tableData.signature_columns : []).map(Number));
+  const alignColumn = (cell, columnIndex, colspan = 1) => {
+    if (colspan > 1) return;
+    cell.classList.toggle("is-numeric", numericColumns.has(columnIndex) && !signatureColumns.has(columnIndex));
+    if (signatureColumns.has(columnIndex)) cell.classList.add("cell-signature");
+  };
   const adaptiveWidths = getAdaptiveColumnWidths(tableData, columnCount);
   const minimumPixels = getMinimumColumnPixels(tableData, columnCount);
   // Source proportions on a 760px reference width, never below the column's
@@ -1015,7 +1187,7 @@ function renderDetectedTable(tableData, index, options = {}) {
     pageNumber = tableData.source_page,
     searchText = "",
     selectionState = new Map(),
-    onSuggestCorrections = null,
+    suggestions = null,
     onLocateSource = null,
   } = options;
   const matches = filterTableRows(rows, searchText);
@@ -1029,76 +1201,9 @@ function renderDetectedTable(tableData, index, options = {}) {
     if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= rows.length) selected.delete(rowIndex);
   });
 
-  const selectionActions = document.createElement("div");
-  selectionActions.className = "table-row-actions";
-  const selectionCount = document.createElement("span");
-  selectionCount.className = "table-selection-count";
-  const copySelectedButton = document.createElement("button");
-  copySelectedButton.type = "button";
-  copySelectedButton.className = "table-row-action";
-  copySelectedButton.textContent = "Copy Baris Terpilih";
-  copySelectedButton.title = "Menyalin pilihan yang masih tersimpan, termasuk baris yang sedang tersembunyi oleh pencarian.";
-  const exportSelectedButton = document.createElement("button");
-  exportSelectedButton.type = "button";
-  exportSelectedButton.className = "table-row-action";
-  exportSelectedButton.textContent = "Excel Baris Terpilih";
-  exportSelectedButton.title = "Unduh baris terpilih sebagai file Excel dengan lebar kolom dan format tabel.";
-  const copyAllButton = document.createElement("button");
-  copyAllButton.type = "button";
-  copyAllButton.className = "table-row-action";
-  copyAllButton.textContent = "Copy Semua";
-  copyAllButton.title = "Menyalin seluruh baris tabel, termasuk baris yang tidak tampil karena pencarian atau scrolling.";
-  selectionActions.append(
-    selectionCount,
-    copySelectedButton,
-    exportSelectedButton,
-    copyAllButton,
-  );
-  wrapper.append(selectionActions);
-
-  const updateSelectionControls = () => {
-    const hiddenSelectionCount = [...selected].filter((rowIndex) => !matches.some((item) => item.index === rowIndex)).length;
-    selectionCount.textContent = String(searchText ?? "").trim()
-      ? `${selected.size} dipilih · pencarian hanya menyaring tampilan${hiddenSelectionCount ? ` · ${hiddenSelectionCount} tersembunyi` : ""}`
-      : `${selected.size} baris dipilih`;
-    copySelectedButton.disabled = selected.size === 0;
-    exportSelectedButton.disabled = selected.size === 0;
-    copyAllButton.disabled = rows.length === 0;
-  };
-
-  const copyRows = async (rowsToCopy, actionLabel) => {
-    try {
-      await copyTablesToClipboard({
-        tables: [{ ...tableData, rows: rowsToCopy }],
-        sourceName,
-        pageNumber,
-      });
-      selectionCount.textContent = `${actionLabel} · ${rowsToCopy.length} baris disalin`;
-    } catch (error) {
-      selectionCount.textContent = error?.message || "Baris gagal disalin.";
-    }
-  };
-  copySelectedButton.addEventListener("click", () => {
-    void copyRows(selectedTableRows(rows, selected), "Pilihan");
-  });
-  exportSelectedButton.addEventListener("click", () => {
-    const selectedRows = selectedTableRows(rows, selected);
-    if (selectedRows.length === 0) return;
-    try {
-      downloadTablesAsXlsx({
-        tables: [{ ...tableData, rows: selectedRows }],
-        sourceName,
-        pageNumber,
-        includeSourceColumns: false,
-        filename: `${(sourceName || "docuflow").replace(/\.(pdf|docx|png|jpe?g)$/i, "")}-halaman-${pageNumber || ""}-baris-terpilih.xlsx`,
-      });
-      selectionCount.textContent = `Excel · ${selectedRows.length} baris terpilih diunduh`;
-    } catch (error) {
-      selectionCount.textContent = error?.message || "Excel baris terpilih gagal dibuat.";
-    }
-  });
-  copyAllButton.addEventListener("click", () => void copyRows(rows, "Semua baris"));
-  updateSelectionControls();
+  // v2.34: copying and exporting selected rows lives in the card's "Salin" and
+  // "Ekspor" menus; the table only reports that its selection changed.
+  const updateSelectionControls = () => notifySelectionChange(wrapper);
 
   const hasReadableHeader = structuredHeaderCells.length > 0
     || headerRows.some((row) => Array.isArray(row) && row.some((value) => String(value ?? "").trim()))
@@ -1149,6 +1254,7 @@ function renderDetectedTable(tableData, index, options = {}) {
         cell.colSpan = Math.max(1, Number(item.colspan) || 1);
         cell.dataset.sourceColumn = String(Number(item.column) || 0);
         cell.dataset.headerRow = String(rowIndex);
+        alignColumn(cell, Number(item.column) || 0, cell.colSpan);
         registerEditableCell(cell, (value) => {
           if (updateExtractedTableHeaderCell(tableData, {
             rowIndex,
@@ -1175,6 +1281,7 @@ function renderDetectedTable(tableData, index, options = {}) {
           const cell = makeCell(values?.[columnIndex] ?? "", "th");
           cell.dataset.sourceColumn = String(columnIndex);
           cell.dataset.headerRow = String(headerIndex);
+          alignColumn(cell, columnIndex);
           registerEditableCell(cell, (value) => {
             updateExtractedTableHeaderCell(tableData, { rowIndex: headerIndex, columnIndex }, value);
           });
@@ -1191,6 +1298,7 @@ function renderDetectedTable(tableData, index, options = {}) {
         const cell = makeCell(header, "th");
         cell.dataset.sourceColumn = String(columnIndex);
         cell.dataset.headerRow = "0";
+        alignColumn(cell, columnIndex);
         if (isCompactIdentifierHeader(header)) cell.classList.add("table-identifier-column");
         registerEditableCell(cell, (value) => {
           updateExtractedTableHeaderCell(tableData, { rowIndex: 0, columnIndex }, value);
@@ -1208,6 +1316,7 @@ function renderDetectedTable(tableData, index, options = {}) {
       const cell = makeCell("", "th");
       cell.dataset.sourceColumn = String(columnIndex);
       cell.dataset.headerRow = "0";
+      alignColumn(cell, columnIndex);
       registerEditableCell(cell, (value) => {
         updateExtractedTableHeaderCell(tableData, { rowIndex: 0, columnIndex }, value);
       });
@@ -1247,6 +1356,9 @@ function renderDetectedTable(tableData, index, options = {}) {
     });
   });
   const cellReviewReasons = reviewReasonsByCell(tableData);
+  const signatureText = tableData.signature_cell_text && typeof tableData.signature_cell_text === "object"
+    ? tableData.signature_cell_text
+    : {};
   const rowSourceBboxes = Array.isArray(tableData.row_source_bboxes) ? tableData.row_source_bboxes : [];
   const appendContextRow = (values) => {
     const row = document.createElement("tr");
@@ -1287,6 +1399,7 @@ function renderDetectedTable(tableData, index, options = {}) {
           .join(" ");
       }
       if (Array.isArray(rowSourceBboxes[rowIndex])) row.dataset.sourceBbox = rowSourceBboxes[rowIndex].join(",");
+      row.dataset.rowIndex = String(rowIndex);
       const selectCell = document.createElement("td");
       selectCell.className = "table-selection-column";
       const rowCheckbox = document.createElement("input");
@@ -1311,6 +1424,18 @@ function renderDetectedTable(tableData, index, options = {}) {
           }
         });
         renderedDataCells.set(`${rowIndex}:${columnIndex}`, cell);
+        cell.dataset.columnIndex = String(columnIndex);
+        if (suggestions && !signatureColumns.has(columnIndex)) {
+          markSuggestions(cell, String(values[columnIndex] ?? ""), suggestions.marksFor(tableData, rowIndex, columnIndex));
+        }
+        alignColumn(cell, columnIndex);
+        if (signatureColumns.has(columnIndex)) {
+          // v2.34: ✓ = ink found in a Paraf / TTD / Signature cell.
+          const ocrText = signatureText[`${rowIndex}:${columnIndex}`];
+          cell.title = String(values[columnIndex] ?? "") === "✓"
+            ? `Ada paraf / tanda tangan di sel ini.${ocrText ? ` Bacaan OCR asli: "${ocrText}".` : ""}`
+            : "Tidak ada paraf / tanda tangan di sel ini.";
+        }
         if (codeColumns.has(columnIndex)) cell.classList.add("table-code-column");
         if (isCompactIdentifierHeader(headers[columnIndex] ?? headerRows[0]?.[columnIndex])) {
           cell.classList.add("table-identifier-column");
@@ -1331,6 +1456,8 @@ function renderDetectedTable(tableData, index, options = {}) {
     renderLegacyEmptyRow(tbody, "Tidak ada baris hasil ekstraksi.", columnCount);
   }
   table.append(tbody);
+  attachSourceLocator(tbody, tableData, pageNumber, onLocateSource);
+  if (suggestions) attachSuggestionMarks(tbody, suggestions);
   const financialSummaries = Array.isArray(tableData.financial_summary_items)
     ? tableData.financial_summary_items : [];
   if (financialSummaries.length) {
@@ -1380,166 +1507,6 @@ function renderDetectedTable(tableData, index, options = {}) {
     wrapper.append(note);
   }
 
-  const evidenceRows = Array.isArray(tableData.cell_word_evidence)
-    ? tableData.cell_word_evidence
-    : Array.isArray(tableData.cell_ocr_data) ? tableData.cell_ocr_data : [];
-  const hasWordEvidence = evidenceRows.some((evidenceRow) => Array.isArray(evidenceRow)
-    && evidenceRow.some((evidence) => typeof evidence?.raw_text === "string" && evidence.raw_text.trim()));
-  const correctionSection = document.createElement("section");
-  correctionSection.className = "ocr-correction-section";
-  correctionSection.setAttribute("aria-label", "Saran penggantian OCR");
-  const correctionHeading = document.createElement("strong");
-  correctionHeading.className = "ocr-correction-heading";
-  correctionHeading.textContent = "Saran penggantian";
-  const correctionStatus = document.createElement("p");
-  correctionStatus.className = "ocr-correction-status";
-  correctionStatus.setAttribute("role", "status");
-  const correctionResults = document.createElement("div");
-  correctionResults.className = "ocr-correction-results";
-  correctionSection.append(correctionHeading, correctionStatus, correctionResults);
-  wrapper.append(correctionSection);
-
-  if (!hasWordEvidence) {
-    correctionStatus.textContent = "Evidence kata sumber belum tersedia. Tidak ditemukan kolom yang dapat diperiksa untuk saran penggantian.";
-  } else if (typeof onSuggestCorrections !== "function") {
-    correctionStatus.textContent = "Layanan saran penggantian belum tersedia pada sesi ini.";
-  } else {
-    correctionStatus.textContent = "Memeriksa kandidat penggantian berdasarkan evidence kata dan konteks tabel…";
-    const requestController = new AbortController();
-    void (async () => {
-      try {
-        const response = await onSuggestCorrections(tableData, {
-          signal: requestController.signal,
-          language: "auto",
-          domains: ["invoice", "procurement", "shipping"],
-        });
-        if (wrapper.isConnected === false) return;
-        const cellResults = Array.isArray(response?.suggestions) ? response.suggestions : [];
-        const alreadyHandled = (Array.isArray(tableData.manual_ocr_corrections) ? tableData.manual_ocr_corrections : [])
-          .concat(Array.isArray(tableData.manual_ignored_ocr_corrections) ? tableData.manual_ignored_ocr_corrections : [])
-          .map((item) => `${item.row_index}:${item.column_index}:${item.original}:${item.suggestion}`);
-        const visibleResults = cellResults.map((cellResult) => {
-          const remaining = (Array.isArray(cellResult?.suggestions) ? cellResult.suggestions : [])
-            .filter((item) => !alreadyHandled.includes(`${cellResult.row_index}:${cellResult.column_index}:${item.original}:${item.suggestion}`));
-          return { ...cellResult, suggestions: remaining };
-        }).filter((cellResult) => cellResult.suggestions.length > 0);
-        const suggestionCount = visibleResults.reduce((sum, cellResult) => sum + cellResult.suggestions.length, 0);
-        if (!suggestionCount) {
-          correctionStatus.textContent = alreadyHandled.length
-            ? "Tidak ada kandidat baru. Kandidat yang sebelumnya kamu tangani tetap tersimpan dan nilai sumber tidak diubah otomatis."
-            : "Tidak ditemukan saran penggantian pada kolom tabel ini. Teks sumber tetap dipertahankan.";
-          return;
-        }
-
-        correctionStatus.textContent = `${suggestionCount} kandidat penggantian ditemukan. Perubahan hanya dilakukan setelah kamu memilih Ganti.`;
-        visibleResults.forEach((cellResult) => {
-          const cellGroup = document.createElement("div");
-          cellGroup.className = "ocr-correction-cell-group";
-          const columnLabel = String(cellResult.column_context || headers[cellResult.column_index] || `Kolom ${Number(cellResult.column_index) + 1}`);
-          const groupHeading = document.createElement("strong");
-          groupHeading.textContent = `Baris ${Number(cellResult.row_index) + 1} · ${columnLabel}`;
-          const sourceText = document.createElement("p");
-          sourceText.className = "ocr-correction-source-text";
-          sourceText.textContent = `Teks sumber: ${String(cellResult.raw_value ?? "")}`;
-          cellGroup.append(groupHeading, sourceText);
-
-          (cellResult.suggestions ?? []).forEach((suggestion) => {
-            const card = document.createElement("article");
-            card.className = "ocr-correction-suggestion";
-            const tokenLine = document.createElement("p");
-            tokenLine.className = "ocr-correction-token-line";
-            tokenLine.textContent = `${String(suggestion.original ?? "")}  →  ${String(suggestion.suggestion ?? "")}`;
-            const details = document.createElement("p");
-            details.className = "ocr-correction-details";
-            const confidenceText = Number.isFinite(Number(suggestion.confidence))
-              ? `Confidence OCR ${Math.round(Number(suggestion.confidence) * 100)}%`
-              : `Sumber ${suggestion.source_method === "native_pdf" ? "teks PDF digital" : "OCR"} · confidence tidak tersedia`;
-            const similarityText = Number.isFinite(Number(suggestion.similarity))
-              ? `Kemiripan ${Math.round(Number(suggestion.similarity) * 100)}%`
-              : "Kemiripan tidak tersedia";
-            const repetition = Number(suggestion.supporting_evidence?.document_repeat_count || 0);
-            details.textContent = `${confidenceText} · ${similarityText}${repetition > 1 ? ` · istilah muncul ${repetition} kali` : ""}`;
-            const actions = document.createElement("div");
-            actions.className = "ocr-correction-actions";
-            const sourceBbox = Array.isArray(suggestion.source_bbox) && suggestion.source_bbox.length === 4
-              ? suggestion.source_bbox
-              : cellResult.source_bbox;
-            if (typeof onLocateSource === "function" && Array.isArray(sourceBbox) && sourceBbox.length === 4) {
-              const locateButton = document.createElement("button");
-              locateButton.type = "button";
-              locateButton.className = "ocr-correction-source-button";
-              locateButton.textContent = "Lihat sumber";
-              locateButton.addEventListener("click", () => {
-                onLocateSource({
-                  pageNumber: Number(suggestion.page_number || cellResult.page_number || pageNumber),
-                  bbox: sourceBbox,
-                });
-              });
-              actions.append(locateButton);
-            }
-            const acceptButton = document.createElement("button");
-            acceptButton.type = "button";
-            acceptButton.className = "ocr-correction-accept";
-            acceptButton.textContent = "Ganti";
-            const ignoreButton = document.createElement("button");
-            ignoreButton.type = "button";
-            ignoreButton.className = "ocr-correction-ignore";
-            ignoreButton.textContent = "Abaikan";
-
-            acceptButton.addEventListener("click", async () => {
-              const applied = applyOcrCorrectionSuggestion(tableData, cellResult, suggestion);
-              if (!applied.applied) {
-                details.textContent = "Tidak diterapkan: nilai sel sudah berubah atau tidak lagi cocok dengan evidence sumber. Edit manual tetap dipertahankan.";
-                acceptButton.disabled = true;
-                return;
-              }
-              notifyTableEdited();
-              const renderedCell = renderedDataCells.get(`${cellResult.row_index}:${cellResult.column_index}`);
-              if (renderedCell) {
-                const effectiveRows = getTableDisplayRows(tableData, columnCount);
-                renderedCell.textContent = effectiveRows[cellResult.row_index]?.[cellResult.column_index] ?? applied.value;
-              }
-              acceptButton.disabled = true;
-              ignoreButton.disabled = true;
-              card.classList.add("is-approved");
-              details.textContent = "Koreksi disetujui. Nilai sumber asli dan provenance tetap dipertahankan.";
-              try {
-                await recordCorrectionDecision({
-                  original: suggestion.original,
-                  suggestion: suggestion.suggestion,
-                  decision: "accepted",
-                  column_context: /^Kolom\s+\d+$/i.test(columnLabel) ? "" : columnLabel,
-                  language: "auto",
-                  domains: ["invoice", "procurement", "shipping"],
-                });
-                details.textContent = "Koreksi disetujui dan disimpan sebagai riwayat lokal internal.";
-              } catch (error) {
-                details.textContent = `Koreksi diterapkan, tetapi riwayat lokal tidak tersimpan: ${error?.message || "penyimpanan tidak tersedia"}`;
-              }
-            });
-            ignoreButton.addEventListener("click", () => {
-              ignoreButton.disabled = true;
-              acceptButton.disabled = true;
-              card.classList.add("is-ignored");
-              tableData.manual_ignored_ocr_corrections = [
-                ...(Array.isArray(tableData.manual_ignored_ocr_corrections) ? tableData.manual_ignored_ocr_corrections : []),
-                { row_index: cellResult.row_index, column_index: cellResult.column_index, original: suggestion.original, suggestion: suggestion.suggestion },
-              ];
-              details.textContent = "Kandidat diabaikan. Nilai tabel dan teks sumber tidak berubah.";
-            });
-            actions.append(acceptButton, ignoreButton);
-            card.append(tokenLine, details, actions);
-            cellGroup.append(card);
-          });
-          correctionResults.append(cellGroup);
-        });
-      } catch (error) {
-        if (error?.name === "AbortError" || wrapper.isConnected === false) return;
-        correctionStatus.textContent = `Saran penggantian gagal dimuat: ${error?.message || "terjadi kesalahan saat memeriksa evidence"}. Nilai sumber tetap dipertahankan.`;
-      }
-    })();
-  }
-
   return wrapper;
 }
 
@@ -1571,7 +1538,7 @@ function tableReviewNote(tableData) {
   const markedCount = countMarkedCells(tableData);
   return compactReviewNote(
     markedCount
-      ? `${markedCount} sel/baris bertanda kuning perlu dicocokkan dengan PDF sumber. Arahkan kursor ke tanda kuning untuk melihat alasannya.`
+      ? `${markedCount} sel perlu dicek`
       : "Hasil tabel ini perlu dicocokkan dengan PDF sumber.",
     visibleReviewIssues.map((issue) => {
       const rowLabel = issue.review_row_number
@@ -1579,6 +1546,7 @@ function tableReviewNote(tableData) {
         : "";
       return `${rowLabel}${issue.message ?? "Struktur atau nilai perlu dibandingkan dengan sumber."}`;
     }),
+    { hint: markedCount > 0 },
   );
 }
 
@@ -1621,13 +1589,15 @@ function reviewReasonsByCell(tableData) {
 }
 
 /** A one-line note with the details folded away. */
-export function compactReviewNote(text, details = []) {
+export function compactReviewNote(text, details = [], { hint = false } = {}) {
   const note = document.createElement("div");
   note.className = "table-review-note";
   note.setAttribute("role", "note");
   const line = document.createElement("span");
+  line.className = "table-review-note-text";
   line.textContent = text;
   note.append(line);
+  if (hint) note.title = "Cocokkan sel bertanda kuning dengan PDF. Arahkan kursor ke sel untuk melihat alasannya.";
   const items = [...new Set(details.filter(Boolean))];
   if (items.length) {
     const more = document.createElement("details");
@@ -1675,87 +1645,7 @@ function renderDocumentFormTable(tableData, index, options = {}) {
   title.textContent = `Tabel ${index + 1} · ${tableData.row_count ?? formRows.length} baris`;
   wrapper.append(title);
 
-  const selectionActions = document.createElement("div");
-  selectionActions.className = "table-row-actions";
-  const selectionCount = document.createElement("span");
-  selectionCount.className = "table-selection-count";
-  const copySelectedButton = document.createElement("button");
-  copySelectedButton.type = "button";
-  copySelectedButton.className = "table-row-action";
-  copySelectedButton.textContent = "Copy Baris Terpilih";
-  const exportSelectedButton = document.createElement("button");
-  exportSelectedButton.type = "button";
-  exportSelectedButton.className = "table-row-action";
-  exportSelectedButton.textContent = "Excel Baris Terpilih";
-  exportSelectedButton.title = "Unduh baris terpilih sebagai file Excel dengan lebar kolom dan format tabel.";
-  const copyAllButton = document.createElement("button");
-  copyAllButton.type = "button";
-  copyAllButton.className = "table-row-action";
-  copyAllButton.textContent = "Copy Semua";
-  selectionActions.append(
-    selectionCount,
-    copySelectedButton,
-    exportSelectedButton,
-    copyAllButton,
-  );
-  wrapper.append(selectionActions);
-
-  const updateSelectionControls = () => {
-    const hiddenCount = [...selected].filter((rowIndex) => !matches.some((item) => item.index === rowIndex)).length;
-    selectionCount.textContent = String(searchText ?? "").trim()
-      ? `${selected.size} dipilih · pencarian hanya menyaring tampilan${hiddenCount ? ` · ${hiddenCount} tersembunyi` : ""}`
-      : `${selected.size} baris dipilih`;
-    copySelectedButton.disabled = selected.size === 0;
-    exportSelectedButton.disabled = selected.size === 0;
-    copyAllButton.disabled = formRows.length === 0;
-  };
-  const copyFormRows = async (rowsToCopy, label) => {
-    try {
-      await copyTablesToClipboard({
-        tables: [{
-          ...tableData,
-          layout_type: undefined,
-          form_rows: undefined,
-          headers: Array(columnCount).fill(""),
-          rows: rowsToCopy,
-          column_count: columnCount,
-        }],
-        sourceName,
-        pageNumber,
-      });
-      selectionCount.textContent = `${label} · ${rowsToCopy.length} baris disalin`;
-    } catch (error) {
-      selectionCount.textContent = error?.message || "Baris gagal disalin.";
-    }
-  };
-  copySelectedButton.addEventListener("click", () => {
-    void copyFormRows(selectedTableRows(flatRows, selected), "Pilihan");
-  });
-  exportSelectedButton.addEventListener("click", () => {
-    const selectedRows = selectedTableRows(flatRows, selected);
-    if (selectedRows.length === 0) return;
-    try {
-      downloadTablesAsXlsx({
-        tables: [{
-          ...tableData,
-          layout_type: undefined,
-          form_rows: undefined,
-          headers: Array(columnCount).fill(""),
-          rows: selectedRows,
-          column_count: columnCount,
-        }],
-        sourceName,
-        pageNumber,
-        includeSourceColumns: false,
-        filename: `${(sourceName || "docuflow").replace(/\.(pdf|docx|png|jpe?g)$/i, "")}-halaman-${pageNumber || ""}-informasi-terpilih.xlsx`,
-      });
-      selectionCount.textContent = `Excel · ${selectedRows.length} baris terpilih diunduh`;
-    } catch (error) {
-      selectionCount.textContent = error?.message || "Excel baris terpilih gagal dibuat.";
-    }
-  });
-  copyAllButton.addEventListener("click", () => void copyFormRows(flatRows, "Semua baris"));
-  updateSelectionControls();
+  const updateSelectionControls = () => notifySelectionChange(wrapper);
 
   const table = document.createElement("table");
   table.className = "data-table extracted-data-table extracted-document-form-table";
@@ -1959,7 +1849,7 @@ export function renderDetectedTables({
   footer,
   searchText = "",
   selectionState = new Map(),
-  onSuggestCorrections = null,
+  suggestions = null,
   onLocateSource = null,
   pageReviewIssues = [],
   infoBoxes = [],
@@ -1990,7 +1880,7 @@ export function renderDetectedTables({
       pageNumber,
       searchText,
       selectionState,
-      onSuggestCorrections,
+      suggestions,
       onLocateSource,
     }));
   });
@@ -1999,22 +1889,6 @@ export function renderDetectedTables({
     : status;
   if (sourceTables.length === 0) {
     renderState(container, effectiveStatus);
-    const pageCorrection = document.createElement("section");
-    pageCorrection.className = "ocr-correction-section ocr-correction-page-status";
-    pageCorrection.setAttribute("aria-label", "Status saran penggantian halaman");
-    const heading = document.createElement("strong");
-    heading.className = "ocr-correction-heading";
-    heading.textContent = "Saran penggantian";
-    const status = document.createElement("p");
-    status.className = "ocr-correction-status";
-    status.setAttribute("role", "status");
-    status.textContent = effectiveStatus === "ocr_pending" || effectiveStatus === "awaiting_ocr"
-      ? "Belum ada evidence kata sumber. Saran penggantian akan diperiksa setelah pemrosesan halaman selesai."
-      : effectiveStatus === "ocr_failed" || effectiveStatus === "detection_error" || effectiveStatus === "extraction_error" || effectiveStatus === "rotated_page"
-        ? "Saran penggantian tidak dapat dibuat karena analisis halaman belum berhasil."
-        : "Tidak ada tabel atau kolom data pada halaman ini, sehingga tidak ada isi yang perlu disarankan untuk diganti.";
-    pageCorrection.append(heading, status);
-    container.append(pageCorrection);
   }
   const pageReviewPanel = renderPageReviewIssues(pageReviewIssues, pageNumber);
   if (pageReviewPanel) container.append(pageReviewPanel);

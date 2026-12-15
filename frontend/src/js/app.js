@@ -3,6 +3,7 @@ import { checkApiHealth } from "./api.js";
 import { createSinglePdfWorkflow } from "./single-pdf.js";
 import { createMultiDocumentWorkflow } from "./multi-document.js";
 import { createHistoryWorkflow } from "./history-view.js";
+import "./workspace-keys.js";
 
 const $ = (selector) => document.querySelector(selector);
 const modeButtons = [...document.querySelectorAll("[data-mode]")];
@@ -51,11 +52,16 @@ const historyWorkflow = createHistoryWorkflow({
   onDocumentInfo: (name, meta) => {
     if (currentMode === "history") updateDocumentIdentity(name, meta);
   },
+  onOpenSingle: async (entry) => {
+    await setMode("single");
+    await singleWorkflow.openStored(entry);
+  },
 });
 
 async function setMode(mode) {
   const previousMode = currentMode;
   currentMode = mode;
+  document.body.dataset.mode = mode;
 
   modeButtons.forEach((button) => {
     const active = button.dataset.mode === mode;
@@ -74,7 +80,7 @@ async function setMode(mode) {
   fileInput.value = "";
 
   chooseButton.textContent = mode === "multi" ? "＋ Pilih beberapa dokumen" : "＋ Pilih dokumen";
-  replaceButton.textContent = "▤ Ganti dokumen";
+  replaceButton.textContent = "Ganti dokumen";
   if (previousMode === "history" && mode !== "history") await historyWorkflow.hide();
   if (mode === "history") {
     await historyWorkflow.show();
@@ -121,6 +127,21 @@ fileInput.addEventListener("change", async () => {
     void singleWorkflow.handleFiles(files);
   }
 });
+
+// v2.34: an open "Salin" / "Ekspor" menu closes on a click elsewhere or Esc.
+document.addEventListener("pointerdown", (event) => {
+  document.querySelectorAll("details.table-export-menu[open]").forEach((menu) => {
+    if (!menu.contains(event.target)) menu.removeAttribute("open");
+  });
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  const open = [...document.querySelectorAll("details.table-export-menu[open]")];
+  if (!open.length) return;
+  open.forEach((menu) => menu.removeAttribute("open"));
+  open[0].querySelector("summary")?.focus({ preventScroll: true });
+  event.preventDefault();
+}, true);
 
 const guideDialog = $("#guide-dialog");
 $("#guide-button")?.addEventListener("click", () => {

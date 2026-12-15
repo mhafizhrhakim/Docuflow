@@ -55,7 +55,7 @@ function statusBadge(summary) {
   return ["Berhasil", "history-status history-status-ok"];
 }
 
-export function createHistoryWorkflow({ root, countBadge, onDocumentInfo = () => {} } = {}) {
+export function createHistoryWorkflow({ root, countBadge, onDocumentInfo = () => {}, onOpenSingle = null } = {}) {
   const store = getHistoryStore();
   const listView = root.querySelector("#history-list-view");
   const detailView = root.querySelector("#history-detail-view");
@@ -224,6 +224,12 @@ export function createHistoryWorkflow({ root, countBadge, onDocumentInfo = () =>
     // PDF) under the name the user chose, e.g. "invoice.docx".
     const name = meta.name || "dokumen.pdf";
     const file = new File([pdf ?? new Blob([], { type: "application/pdf" })], name, { type: "application/pdf" });
+    // v2.35: a document extracted in Single PDF (or Digital / Scan) opens in
+    // the Single PDF screen it came from; a Multi-document one in its card.
+    if (meta.source !== "multi" && typeof onOpenSingle === "function") {
+      await onOpenSingle({ file, result, id, extractedLabel: formatTime(meta.extractedAt) });
+      return;
+    }
     const card = createDocumentCard(file, 0, { saveToHistory: false });
     openCard = card;
     openId = id;

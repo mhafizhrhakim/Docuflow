@@ -21,37 +21,20 @@
           <img class="brand-mark" src="/assets/docuflow-logo-icon.png" alt="" aria-hidden="true" />
           <div class="brand-copy">
             <div class="brand-name">DocuFlow</div>
-            <div class="brand-caption">DOCUMENT EXTRACTION</div>
+            <div class="brand-caption">Document extraction</div>
           </div>
         </div>
 
-        <div class="document-identity">
-          <div class="document-icon" aria-hidden="true">▤</div>
-          <div class="document-copy">
-            <strong id="document-name">Belum ada dokumen</strong>
-            <span id="document-meta">
-              Pilih PDF, Word, atau gambar untuk memulai · file diproses lokal
-            </span>
-          </div>
-        </div>
+        <nav class="workflow-tabs" role="group" aria-label="Mode kerja">
+          <button class="workflow-tab active" data-mode="single" type="button" aria-pressed="true">Single PDF</button>
+          <button class="workflow-tab" data-mode="multi" type="button" aria-pressed="false">Multi-document</button>
+          <button class="workflow-tab" data-mode="pages" type="button" aria-pressed="false" title="Proses hanya halaman digital (tanpa OCR, paling cepat) atau hanya halaman scan">Digital / Scan</button>
+          <button class="workflow-tab" data-mode="history" type="button" aria-pressed="false" title="Dokumen yang diekstrak di browser ini dalam 24 jam terakhir">Riwayat <span id="history-count" class="workflow-tab-count" hidden></span></button>
+        </nav>
 
         <div class="header-actions">
-          <button
-            id="choose-pdf-button"
-            class="button button-primary"
-            type="button"
-          >
-            ＋ Pilih dokumen
-          </button>
-
-          <button
-            id="replace-document-button"
-            class="button button-secondary"
-            type="button"
-          >
-            ▤ Ganti dokumen
-          </button>
-
+          <button id="guide-button" class="button button-quiet guide-button" type="button" title="Panduan singkat dan daftar tombol keyboard">? Panduan</button>
+          <button id="choose-pdf-button" class="button button-primary" type="button">＋ Pilih dokumen</button>
           <input
             id="pdf-input"
             type="file"
@@ -63,56 +46,6 @@
       </header>
 
       <main class="main-content">
-        <!-- Workflow navigation -->
-        <div class="workflow-bar">
-          <div class="workflow-tabs" role="group" aria-label="Mode analisis">
-            <button
-              class="workflow-tab active"
-              data-mode="single"
-              type="button"
-              aria-pressed="true"
-            >
-              Single PDF
-            </button>
-
-            <button
-              class="workflow-tab"
-              data-mode="multi"
-              type="button"
-              aria-pressed="false"
-            >
-              Multi-document
-            </button>
-
-            <button
-              class="workflow-tab"
-              data-mode="pages"
-              type="button"
-              aria-pressed="false"
-              title="Proses hanya halaman digital (tanpa OCR, paling cepat) atau hanya halaman scan"
-            >
-              Digital / Scan
-            </button>
-
-            <button
-              class="workflow-tab"
-              data-mode="history"
-              type="button"
-              aria-pressed="false"
-              title="Dokumen yang diekstrak di browser ini dalam 24 jam terakhir"
-            >
-              Riwayat <span id="history-count" class="workflow-tab-count" hidden></span>
-            </button>
-          </div>
-
-          <button id="guide-button" class="button button-small guide-button" type="button" title="Panduan singkat pemakaian DocuFlow">? Panduan</button>
-
-          <span class="workspace-note">
-            Pemrosesan lokal · hasil ekstraksi ditampilkan per halaman
-            dan per dokumen
-          </span>
-        </div>
-
         <!-- Single PDF workflow -->
         <section id="single-workflow" aria-label="Workflow Single PDF" data-page-filter="all">
           <div id="page-filter-bar" class="panel page-filter-bar" role="radiogroup" aria-label="Jenis halaman yang diproses" hidden>
@@ -126,27 +59,27 @@
               Hanya halaman scan <small>dibaca dengan OCR</small>
             </label>
           </div>
-          <!-- Page classification -->
-          <section
-            class="page-classification panel"
-            aria-label="Navigasi dan klasifikasi halaman"
-          >
-            <div class="classification-heading">
-              <strong>Jenis konten per halaman</strong>
-              <span
-                id="classification-status"
-                class="status-pill status-pending"
-              >
-                Klasifikasi belum dijalankan
-              </span>
+          <!-- Document bar (v2.34): the open document, its status and document-wide actions -->
+          <section class="panel document-bar" aria-label="Dokumen aktif" data-state="empty">
+            <div class="document-identity">
+              <div class="document-icon" aria-hidden="true">▤</div>
+              <div class="document-copy">
+                <strong id="document-name">Belum ada dokumen</strong>
+                <span id="document-meta">Pilih PDF, Word, atau gambar untuk memulai · file diproses lokal</span>
+              </div>
+              <span id="classification-status" class="status-pill status-pending">Belum ada dokumen</span>
+            </div>
+
+            <div class="document-bar-actions">
+              <span id="document-export-status" class="document-export-status" role="status" aria-live="polite"></span>
               <details class="table-export-menu document-export-menu">
-                <summary class="button button-small" title="Unduh semua tabel dari semua halaman">⇩ Ekspor semua halaman</summary>
+                <summary class="button button-small" title="Unduh semua tabel dari semua halaman">⇩ Ekspor dokumen</summary>
                 <div class="table-export-menu-options">
                   <button id="document-xlsx-export-button" class="button button-small" type="button" disabled title="Satu file Excel: sheet Daftar Isi + satu sheet per halaman yang memiliki tabel.">Excel (.xlsx) · sheet per halaman</button>
                   <button id="document-csv-export-button" class="button button-small" type="button" disabled title="Satu CSV per halaman (beberapa halaman diunduh sebagai ZIP).">CSV · file per halaman</button>
                 </div>
               </details>
-              <span id="document-export-status" class="document-export-status" role="status" aria-live="polite"></span>
+              <button id="replace-document-button" class="button button-small" type="button">Ganti dokumen</button>
             </div>
 
             <div id="single-progress" class="multi-overall-progress single-progress" hidden role="status" aria-live="polite">
@@ -158,67 +91,30 @@
               </div>
               <progress id="single-progress-bar" class="multi-progress-bar" max="100" value="0" aria-label="Progres analisis PDF"></progress>
             </div>
-
-            <div class="page-navigation-controls">
-              <div class="page-navigation-shortcuts" role="group" aria-label="Navigasi halaman dokumen">
-                <button id="page-home-button" class="page-shortcut-button" type="button" disabled aria-label="Ke halaman pertama">Home</button>
-                <button id="page-previous-button" class="page-shortcut-button page-shortcut-arrow" type="button" disabled aria-label="Halaman sebelumnya" title="Halaman sebelumnya">←</button>
-                <button id="page-next-button" class="page-shortcut-button page-shortcut-arrow" type="button" disabled aria-label="Halaman berikutnya" title="Halaman berikutnya">→</button>
-                <button id="page-end-button" class="page-shortcut-button" type="button" disabled aria-label="Ke halaman terakhir">End</button>
-              </div>
-              <div id="page-chips" class="page-chips" aria-label="Pilih halaman PDF">
-                <span class="page-chip-placeholder">
-                  Nomor halaman akan muncul setelah PDF dipilih
-                </span>
-              </div>
-            </div>
-
-            <div class="classification-legend" aria-label="Legenda klasifikasi">
-              <span>
-                <i class="legend-dot dot-digital"></i>
-                Invoice digital <b id="digital-count">—</b>
-              </span>
-
-              <span>
-                <i class="legend-dot dot-scan"></i>
-                Invoice scan <b id="scan-count">—</b>
-              </span>
-
-              <span>
-                <i class="legend-dot dot-other"></i>
-                Email / dokumen lain <b id="other-count">—</b>
-              </span>
-            </div>
           </section>
 
           <!-- Independent PDF preview panels -->
           <section class="preview-grid" aria-label="Pratinjau halaman">
             <!-- Digital/text PDF panel -->
             <article class="panel preview-card digital-card" data-page-kind="digital">
-              <div class="card-heading">
-                <div class="heading-icon digital-icon" aria-hidden="true">
-                  ▤
-                </div>
-
-                <div class="heading-copy">
-                  <h2>Pratinjau PDF digital</h2>
-                  <p id="digital-subtitle">Menunggu dokumen</p>
-                </div>
-
-                <div class="card-metrics">
-                  <span
-                    class="category-badge digital-badge"
-                    id="digital-page-badge"
-                  >
-                    Belum diklasifikasi
-                  </span>
-                  <small id="digital-item-count">
-                    Ekstraksi belum dijalankan
-                  </small>
-                </div>
+              <div class="pane-heading">
+                <span class="pane-tag pane-tag-digital">Digital</span>
+                <p id="digital-subtitle" class="pane-subtitle">Menunggu dokumen</p>
+                <span class="category-badge digital-badge" id="digital-page-badge">Belum diklasifikasi</span>
               </div>
 
               <div class="viewer-toolbar">
+                <button
+                  id="pdf-first"
+                  class="toolbar-button toolbar-text-button"
+                  type="button"
+                  disabled
+                  aria-label="Halaman digital pertama"
+                  title="Ke halaman digital pertama (Home)"
+                >
+                  Home
+                </button>
+
                 <button
                   id="pdf-prev"
                   class="toolbar-button"
@@ -251,6 +147,17 @@
                   →
                 </button>
 
+                <button
+                  id="pdf-last"
+                  class="toolbar-button toolbar-text-button"
+                  type="button"
+                  disabled
+                  aria-label="Halaman digital terakhir"
+                  title="Ke halaman digital terakhir (End)"
+                >
+                  End
+                </button>
+
                 <span class="toolbar-spacer"></span>
 
                 <button
@@ -258,7 +165,7 @@
                   class="toolbar-button zoom-button"
                   type="button"
                   disabled
-                  aria-label="Perkecil preview digital"
+                  aria-label="Perkecil preview digital" title="Perkecil (Ctrl + −)"
                 >
                   −
                 </button>
@@ -270,31 +177,23 @@
                   class="toolbar-button zoom-button"
                   type="button"
                   disabled
-                  aria-label="Perbesar preview digital"
+                  aria-label="Perbesar preview digital" title="Perbesar (Ctrl + =)"
                 >
                   +
                 </button>
 
                 <button
                   id="pdf-fit-button"
-                  class="toolbar-button icon-button"
+                  class="toolbar-button toolbar-text-button"
                   type="button"
                   disabled
                   aria-label="Pas dengan panel digital"
-                  title="Pas dengan panel"
+                  title="Pas lebar panel (Ctrl+0)"
                 >
-                  ⛶
+                  Pas
                 </button>
               </div>
 
-              <div
-                id="pdf-viewer-status"
-                class="viewer-status"
-                role="status"
-                aria-live="polite"
-              >
-                Pilih dokumen untuk melihat pratinjau.
-              </div>
 
               <div id="pdf-viewer-container" class="pdf-viewer-container">
                 <div class="empty-preview" id="digital-empty">
@@ -312,34 +211,37 @@
                   aria-label="Pratinjau halaman PDF digital"
                 ></canvas>
               </div>
+
+              <div
+                id="pdf-viewer-status"
+                class="viewer-status"
+                role="status"
+                aria-live="polite"
+              >
+                Pilih dokumen untuk melihat pratinjau.
+              </div>
             </article>
 
             <!-- Scanned PDF panel -->
             <article class="panel preview-card scan-card" data-page-kind="scan">
-              <div class="card-heading">
-                <div class="heading-icon scan-icon" aria-hidden="true">
-                  ▧
-                </div>
-
-                <div class="heading-copy">
-                  <h2>Kelompok halaman scan</h2>
-                  <p id="scan-subtitle">Menunggu klasifikasi per halaman</p>
-                </div>
-
-                <div class="card-metrics">
-                  <span
-                    class="category-badge scan-badge"
-                    id="scan-page-badge"
-                  >
-                    Belum diketahui
-                  </span>
-                  <small id="scan-item-count">
-                    Ekstraksi belum dijalankan
-                  </small>
-                </div>
+              <div class="pane-heading">
+                <span class="pane-tag pane-tag-scan">Scan</span>
+                <p id="scan-subtitle" class="pane-subtitle">Menunggu klasifikasi per halaman</p>
+                <span class="category-badge scan-badge" id="scan-page-badge">Belum diketahui</span>
               </div>
 
               <div class="viewer-toolbar scan-toolbar">
+                <button
+                  id="scan-pdf-first"
+                  class="toolbar-button toolbar-text-button"
+                  type="button"
+                  disabled
+                  aria-label="Halaman scan pertama"
+                  title="Ke halaman scan pertama (Home)"
+                >
+                  Home
+                </button>
+
                 <button
                   id="scan-pdf-prev"
                   class="toolbar-button"
@@ -372,6 +274,17 @@
                   →
                 </button>
 
+                <button
+                  id="scan-pdf-last"
+                  class="toolbar-button toolbar-text-button"
+                  type="button"
+                  disabled
+                  aria-label="Halaman scan terakhir"
+                  title="Ke halaman scan terakhir (End)"
+                >
+                  End
+                </button>
+
                 <span class="toolbar-spacer"></span>
 
                 <button
@@ -379,7 +292,7 @@
                   class="toolbar-button zoom-button"
                   type="button"
                   disabled
-                  aria-label="Perkecil preview scan"
+                  aria-label="Perkecil preview scan" title="Perkecil (Ctrl + −)"
                 >
                   −
                 </button>
@@ -391,31 +304,23 @@
                   class="toolbar-button zoom-button"
                   type="button"
                   disabled
-                  aria-label="Perbesar preview scan"
+                  aria-label="Perbesar preview scan" title="Perbesar (Ctrl + =)"
                 >
                   +
                 </button>
 
                 <button
                   id="scan-pdf-fit-button"
-                  class="toolbar-button icon-button"
+                  class="toolbar-button toolbar-text-button"
                   type="button"
                   disabled
                   aria-label="Pas dengan panel scan"
-                  title="Pas dengan panel"
+                  title="Pas lebar panel (Ctrl+0)"
                 >
-                  ⛶
+                  Pas
                 </button>
               </div>
 
-              <div
-                id="scan-pdf-viewer-status"
-                class="viewer-status scan-status"
-                role="status"
-                aria-live="polite"
-              >
-                Halaman scan akan tersedia setelah klasifikasi.
-              </div>
 
               <div
                 id="scan-pdf-viewer-container"
@@ -436,6 +341,15 @@
                   aria-label="Pratinjau halaman PDF scan"
                 ></canvas>
               </div>
+
+              <div
+                id="scan-pdf-viewer-status"
+                class="viewer-status scan-status"
+                role="status"
+                aria-live="polite"
+              >
+                Halaman scan akan tersedia setelah klasifikasi.
+              </div>
             </article>
           </section>
 
@@ -448,35 +362,36 @@
             <article class="panel extraction-card" data-page-kind="digital">
               <div class="table-card-heading">
                 <div>
-                  <h2>Tabel ekstraksi — halaman digital aktif</h2>
+                  <h2>Tabel halaman digital</h2>
                   <p id="digital-table-subtitle">Belum dianalisis</p>
                 </div>
 
                 <div class="table-actions">
                   <label class="search-box">
-                    <span>⌕</span>
+                    <span aria-hidden="true">⌕</span>
                     <input
                       id="digital-search"
                       type="search"
-                      placeholder="Cari dalam tabel..."
+                      placeholder="Cari dalam tabel…"
+                      aria-label="Cari dalam tabel halaman digital"
                       disabled
                     />
                   </label>
 
-                  <button
-                    id="digital-copy-button"
-                    class="button button-small"
-                    type="button"
-                    disabled
-                  >
-                    ▢ Salin
-                  </button>
+                  <details class="table-export-menu table-copy-menu">
+                    <summary class="button button-small" title="Salin ke clipboard, lalu tempel di Excel">Salin ▾</summary>
+                    <div class="table-export-menu-options">
+                      <button id="digital-copy-button" class="button button-small" type="button" disabled>Semua tabel di halaman ini</button>
+                      <button id="digital-copy-selected-button" class="button button-small" type="button" disabled title="Centang baris di tabel dulu">Baris terpilih</button>
+                    </div>
+                  </details>
 
                   <details class="table-export-menu">
-                    <summary class="button button-small" title="Pilih format unduhan">⇩ Ekspor</summary>
+                    <summary class="button button-small" title="Pilih format unduhan">Ekspor ▾</summary>
                     <div class="table-export-menu-options">
                       <button id="digital-export-button" class="button button-small" type="button" disabled title="CSV berisi data tabel tanpa format garis.">CSV</button>
                       <button id="digital-xlsx-button" class="button button-small" type="button" disabled title="Excel: sheet tampilan seperti dokumen + sheet data siap filter dan SUM.">Excel (.xlsx)</button>
+                      <button id="digital-xlsx-selected-button" class="button button-small" type="button" disabled title="Centang baris di tabel dulu">Excel baris terpilih</button>
                     </div>
                   </details>
                 </div>
@@ -500,35 +415,36 @@
             <article class="panel extraction-card" data-page-kind="scan">
               <div class="table-card-heading">
                 <div>
-                  <h2>Tabel ekstraksi — halaman scan aktif</h2>
+                  <h2>Tabel halaman scan</h2>
                   <p id="scan-table-subtitle">Belum dianalisis</p>
                 </div>
 
                 <div class="table-actions">
                   <label class="search-box">
-                    <span>⌕</span>
+                    <span aria-hidden="true">⌕</span>
                     <input
                       id="scan-search"
                       type="search"
-                      placeholder="Cari dalam tabel..."
+                      placeholder="Cari dalam tabel…"
+                      aria-label="Cari dalam tabel halaman scan"
                       disabled
                     />
                   </label>
 
-                  <button
-                    id="scan-copy-button"
-                    class="button button-small"
-                    type="button"
-                    disabled
-                  >
-                    ▢ Salin
-                  </button>
+                  <details class="table-export-menu table-copy-menu">
+                    <summary class="button button-small" title="Salin ke clipboard, lalu tempel di Excel">Salin ▾</summary>
+                    <div class="table-export-menu-options">
+                      <button id="scan-copy-button" class="button button-small" type="button" disabled>Semua tabel di halaman ini</button>
+                      <button id="scan-copy-selected-button" class="button button-small" type="button" disabled title="Centang baris di tabel dulu">Baris terpilih</button>
+                    </div>
+                  </details>
 
                   <details class="table-export-menu">
-                    <summary class="button button-small" title="Pilih format unduhan">⇩ Ekspor</summary>
+                    <summary class="button button-small" title="Pilih format unduhan">Ekspor ▾</summary>
                     <div class="table-export-menu-options">
                       <button id="scan-export-button" class="button button-small" type="button" disabled title="CSV berisi data tabel tanpa format garis.">CSV</button>
                       <button id="scan-xlsx-button" class="button button-small" type="button" disabled title="Excel: sheet tampilan seperti dokumen + sheet data siap filter dan SUM.">Excel (.xlsx)</button>
+                      <button id="scan-xlsx-selected-button" class="button button-small" type="button" disabled title="Centang baris di tabel dulu">Excel baris terpilih</button>
                     </div>
                   </details>
                 </div>
@@ -643,7 +559,7 @@
               </div>
               <div class="history-detail-actions">
                 <details class="table-export-menu">
-                  <summary class="button button-small" title="Unduh semua tabel dari semua halaman">⇩ Ekspor semua halaman</summary>
+                  <summary class="button button-small" title="Unduh semua tabel dari semua halaman">⇩ Ekspor dokumen</summary>
                   <div class="table-export-menu-options">
                     <button id="history-detail-xlsx" class="button button-small" type="button">Excel (.xlsx) · sheet per halaman</button>
                     <button id="history-detail-csv" class="button button-small" type="button">CSV · file per halaman</button>
@@ -696,7 +612,8 @@
             <ul>
               <li><span class="guide-swatch guide-swatch-row"></span><b>Baris kuning</b>: baris ini wajib dicocokkan dengan PDF.</li>
               <li><span class="guide-swatch guide-swatch-cell"></span><b>Sel bergaris oranye</b>: sel ini yang diragukan, misalnya angka yang dibaca ulang, sel kosong di kolom angka, atau hasil OCR yang kurang yakin.</li>
-              <li><b>Saran penggantian</b>: usulan koreksi OCR. <i>Lihat sumber</i> menyorot lokasinya di pratinjau, <i>Ganti</i> menerapkan, <i>Abaikan</i> membiarkan.</li>
+              <li><b>Klik baris tabel</b>: lokasi baris itu disorot di pratinjau PDF, tanpa mengubah zoom.</li>
+              <li><b>Kolom Paraf / TTD / Signature</b>: <b>✓</b> kalau ada coretan paraf atau tanda tangan, kosong kalau tidak ada. Arahkan kursor ke sel untuk melihat bacaan OCR aslinya. Kolom <i>Diketahui oleh</i> / <i>Disetujui oleh</i> tidak diubah.</li>
               <li>Kuning bukan berarti salah, tetapi harus dicek sebelum dipakai.</li>
             </ul>
             <h3>3. Koreksi dan nama tabel</h3>
@@ -704,27 +621,44 @@
               <li><b>Ubah sel atau header</b>: klik dua kali, ketik, lalu Enter (Esc membatalkan).</li>
               <li><b>Ganti nama tabel</b>: tombol ✎ di judul tabel, lalu Enter. Kosongkan untuk kembali ke nama otomatis.</li>
               <li><b>Nama otomatis</b>: judul yang tercetak di atas tabel (<i>dari dokumen</i>). Kalau tidak ada, dibentuk dari nama kolom (<i>dari nama kolom</i>). Sistem tidak pernah mengarang nama.</li>
+              <li><b>Saran (n)</b> di atas tabel scan: kata yang kemungkinan salah baca OCR, diambil dari teks yang berulang di dokumen yang sama. Contoh: 40 baris menulis <i>Ordered from catalog</i>, satu baris terbaca <i>Ordered trom catalog</i>, maka disarankan <i>trom → from</i>.</li>
+              <li>Kata yang disarankan bergaris bawah ungu titik-titik di sel. Klik kata itu untuk <i>Ganti</i>, <i>Ganti semua</i>, atau <i>Abaikan</i>. Di daftar Saran, <i>Lihat</i> membuka sel berikutnya dan menyorot sumbernya di PDF.</li>
+              <li>Angka tidak pernah disarankan: selisih angka bisa jadi temuan audit, jadi tetap dicek manual. Tidak ada yang berubah sebelum kamu pilih Ganti. Penggantian yang kamu setujui diingat untuk dokumen berikutnya di kolom yang sama.</li>
               <li>Koreksi dan nama ikut ke ekspor dan ke Riwayat.</li>
             </ul>
           </section>
           <section>
             <h3>4. Ekspor</h3>
             <ul>
-              <li><b>Salin</b>: tempel langsung ke Excel.</li>
+              <li><b>Salin ▾</b>: <i>Semua tabel di halaman ini</i> atau <i>Baris terpilih</i> (centang barisnya dulu), lalu tempel langsung ke Excel.</li>
+              <li><b>Ekspor ▾</b> di atas tabel: halaman yang sedang dibuka (CSV, atau Excel yang mirip dokumen plus sheet data), atau <i>Excel baris terpilih</i>.</li>
               <li><b>⤢ Perbesar</b>: buka tabel hasil ekstraksi sebagai popup di separuh layar, tabel digital di kiri dan tabel scan di kanan (di Multi-document: di sisi kartunya). Pratinjau PDF halaman itu ikut terbuka di separuh lainnya (tabel scan di kanan, PDF-nya di kiri, dan sebaliknya) supaya mudah dicocokkan. Tutup dengan ✕, ⤡ Kecilkan, atau Esc.</li>
-              <li><b>Ekspor di atas tabel</b>: halaman yang sedang dibuka (CSV, atau Excel yang mirip dokumen plus sheet data).</li>
-              <li><b>Ekspor semua halaman</b> (Single PDF / Riwayat): Excel dengan Daftar Isi dan satu sheet per halaman; CSV satu file per halaman (ZIP).</li>
+              <li><b>Ekspor dokumen</b> (Single PDF / Riwayat): Excel dengan Daftar Isi dan satu sheet per halaman; CSV satu file per halaman (ZIP).</li>
               <li><b>Ekspor hasil gabungan</b> (Multi-document): satu sheet per dokumen, dinamai sesuai nama file.</li>
             </ul>
-            <h3>5. Riwayat</h3>
+            <h3>5. Pratinjau dan keyboard</h3>
+            <p>Klik pratinjau atau tabel untuk memilih panel (bergaris biru). Tombol keyboard bekerja di panel itu, sama seperti Adobe Acrobat. Saat mengetik di kotak Cari atau mengubah sel, tombol ini tidak aktif.</p>
+            <dl class="guide-keys">
+              <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>halaman sebelumnya / berikutnya (juga Page Up / Page Down)</dd>
+              <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>halaman pertama / terakhir kelompok itu</dd>
+              <dt><kbd>Ctrl</kbd> + <kbd>=</kbd> / <kbd>−</kbd></dt><dd>perbesar / perkecil (25%–800%)</dd>
+              <dt><kbd>Ctrl</kbd> + <kbd>0</kbd></dt><dd>pas lebar panel (100%)</dd>
+              <dt><kbd>Esc</kbd></dt><dd>tutup menu atau popup ⤢ Perbesar</dd>
+            </dl>
+            <ul>
+              <li><b>Mouse</b>: tarik pratinjau untuk menggeser; <kbd>Ctrl</kbd> + scroll untuk zoom di titik kursor.</li>
+              <li><b>Touchpad</b>: cubit (pinch) untuk zoom, geser dua jari untuk menggeser.</li>
+            </ul>
+            <h3>6. Riwayat</h3>
             <ul>
               <li>Setiap ekstraksi yang berhasil otomatis tersimpan, lalu terhapus 24 jam setelah diekstrak.</li>
+              <li><b>Buka</b> menampilkan hasil di layar asalnya: dokumen dari Single PDF atau Digital / Scan terbuka di Single PDF (digital kiri, scan kanan), dokumen dari Multi-document terbuka sebagai kartu. Tidak ada ekstraksi ulang; perubahan sel ikut tersimpan ke riwayatnya.</li>
               <li>Hanya ada di browser dan PC ini. Kalau satu akun Windows dipakai bersama, hapus dokumen rahasia setelah selesai.</li>
               <li><b>Hapus</b> membuang dokumen dari browser sekaligus dari cache server.</li>
             </ul>
-            <h3>6. Batasan, selalu cek manual</h3>
+            <h3>7. Batasan, selalu cek manual</h3>
             <ul>
-              <li><b>Tulisan tangan</b> tidak dibaca.</li>
+              <li><b>Tulisan tangan</b> tidak dibaca. Paraf/tanda tangan di kolom Paraf/TTD hanya ditandai ✓ atau kosong.</li>
               <li><b>Angka tertutup stempel</b> atau coretan bisa tidak terbaca (biasanya ditandai kuning).</li>
               <li><b>Tabel tanpa garis yang barisnya diawali teks biasa</b> (bukan nomor/kode) hanya terdeteksi kalau header-nya bergaris bawah atau berlatar warna. Kalau header-nya polos juga, tidak bisa dibedakan dari teks biasa.</li>
               <li><b>Scan buram atau miring parah</b> bisa menghasilkan typo (O dan 0, 1 dan l).</li>
@@ -732,9 +666,9 @@
               <li><b>Foto HP yang miring perspektif</b> (difoto dari samping), gelap, atau kertasnya melengkung bisa berantakan.</li>
               <li><b>Word dengan font khusus</b> bisa sedikit bergeser tata letaknya setelah diubah ke PDF; isi tabel tetap terbaca.</li>
             </ul>
-            <h3>7. Tips scan dan foto</h3>
+            <h3>8. Tips scan dan foto</h3>
             <p>Scan berwarna (color) 200–300 DPI dengan kertas lurus; stempel biru/merah pada scan berwarna bisa dihapus otomatis. Usahakan stempel tidak menutupi angka. Foto HP: kertas di permukaan rata, difoto tegak lurus dari atas, terang, tanpa bayangan, seluruh tabel masuk.</p>
-            <h3>8. Arti pesan halaman</h3>
+            <h3>9. Arti pesan halaman</h3>
             <ul>
               <li><b>Halaman kosong</b>: halaman scan tanpa tulisan, misalnya sisi belakang kertas. Bukan kegagalan.</li>
               <li><b>Halaman terputar</b>: halaman scan terbaca dalam posisi tidur. Putar halaman itu di PDF (Rotate di Adobe Reader atau Microsoft Edge), simpan, lalu upload lagi.</li>

@@ -52,6 +52,12 @@ function lift(element, side, className) {
   return placeholder;
 }
 
+/** Tell the keyboard navigation which pane is enlarged (v2.34). */
+function announce(panel, open) {
+  if (typeof CustomEvent !== "function") return;
+  panel.dispatchEvent(new CustomEvent("docuflow:table-popup", { bubbles: true, detail: { open } }));
+}
+
 export function addTableMaximizeButton(panel, actions, { label = "tabel", companion = null } = {}) {
   const button = document.createElement("button");
   button.type = "button";
@@ -85,6 +91,7 @@ export function addTableMaximizeButton(panel, actions, { label = "tabel", compan
     closeButton.hidden = true;
     setLabels(button, false);
     if (activePanel?.panel === panel) activePanel = null;
+    announce(panel, false);
     button.focus({ preventScroll: true });
   };
 
@@ -105,6 +112,7 @@ export function addTableMaximizeButton(panel, actions, { label = "tabel", compan
     closeButton.hidden = false;
     setLabels(button, true);
     activePanel = { panel, close };
+    announce(panel, true);
     closeButton.focus({ preventScroll: true });
   };
 
@@ -120,7 +128,7 @@ export function addTableMaximizeButton(panel, actions, { label = "tabel", compan
 
 if (typeof document !== "undefined") {
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !activePanel) return;
+    if (event.key !== "Escape" || !activePanel || event.defaultPrevented) return;
     // Esc first closes an open export menu or a cell being edited.
     const target = event.target;
     if (target instanceof Element && target.closest("input, textarea, [contenteditable='true'], details[open]")) return;

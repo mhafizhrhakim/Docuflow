@@ -1,5 +1,5 @@
 import { createPdfViewer } from "./pdf-viewer.js";
-import { convertDocumentToPdf, inspectPdfDocument, suggestTableCorrections } from "./api.js";
+import { convertDocumentToPdf, inspectPdfDocument } from "./api.js";
 import { addTableMaximizeButton } from "./table-maximize.js";
 import {
   SUPPORTED_FORMATS_TEXT,
@@ -15,12 +15,16 @@ import { runBounded } from "./concurrency.js";
 import { aggregatePageProgress, calculatePageProgress, getProgressPercentage } from "./progress.js";
 import { createElapsedTimer } from "./elapsed-timer.js";
 import { getHistoryStore } from "./history-store.js";
+import { registerPane } from "./workspace-keys.js";
+import { createSuggestionPanel } from "./suggestion-panel.js";
 import {
   buildExportBook,
+  collectSelectedTables,
   copyTablesToClipboard,
   downloadExportBook,
   downloadLayoutXlsx,
   downloadTablesAsCsv,
+  downloadTablesAsXlsx,
   renderDetectedTables,
   isSourceDataTable,
   pageHasReviewWarnings,
@@ -78,7 +82,20 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   const zoomLabel = createElement("span", "zoom-label", "100%");
   const zoomInButton = makeButton("+", "toolbar-button zoom-button", "Perbesar");
   zoomInButton.disabled = true;
-  toolbar.append(previousButton, pageLabel, nextButton, spacer, zoomOutButton, zoomLabel, zoomInButton);
+  const fitButton = makeButton("Pas", "toolbar-button toolbar-text-button", "Pas lebar panel");
+  fitButton.disabled = true;
+  const firstButton = makeButton("Home", "toolbar-button toolbar-text-button", "Ke halaman pertama");
+  const lastButton = makeButton("End", "toolbar-button toolbar-text-button", "Ke halaman terakhir");
+  firstButton.disabled = true;
+  lastButton.disabled = true;
+  previousButton.title = "Halaman sebelumnya (←)";
+  nextButton.title = "Halaman berikutnya (→)";
+  firstButton.title = "Ke halaman pertama (Home)";
+  lastButton.title = "Ke halaman terakhir (End)";
+  zoomOutButton.title = "Perkecil (Ctrl + −)";
+  zoomInButton.title = "Perbesar (Ctrl + =)";
+  fitButton.title = "Pas lebar panel (Ctrl+0)";
+  toolbar.append(firstButton, previousButton, pageLabel, nextButton, lastButton, spacer, zoomOutButton, zoomLabel, zoomInButton, fitButton);
 
   const status = createElement("div", "viewer-status multi-card-status", "Menyiapkan pratinjau PDF…");
   status.setAttribute("role", "status");
@@ -111,6 +128,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   canvas.hidden = true;
   canvas.setAttribute("aria-label", `Pratinjau ${file.name}`);
   viewerContainer.append(empty, canvas);
+  status.classList.add("multi-card-status-line");
 
   const extractionSection = createElement("section", "multi-card-extraction");
   const extractionHeader = createElement("div", "multi-card-extraction-heading");
@@ -123,23 +141,34 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   const searchIcon = createElement("span", "", "⌕");
   const searchInput = document.createElement("input");
   searchInput.type = "search";
-  searchInput.placeholder = "Cari dalam tabel...";
+  searchInput.placeholder = "Cari dalam tabel…";
   searchInput.setAttribute("aria-label", `Cari tabel ${file.name}`);
   searchInput.disabled = true;
   searchLabel.append(searchIcon, searchInput);
-  const copyButton = makeButton("Salin halaman", "", `Salin tabel halaman aktif dari ${file.name}`);
+  // v2.34: the same "Salin ▾" and "Ekspor ▾" menus as Single PDF.
+  const copyMenu = createElement("details", "table-export-menu table-copy-menu");
+  const copyMenuSummary = createElement("summary", "button button-small", "Salin ▾");
+  copyMenuSummary.title = "Salin ke clipboard, lalu tempel di Excel";
+  const copyMenuOptions = createElement("div", "table-export-menu-options");
+  const copyButton = makeButton("Semua tabel di halaman ini", "button button-small", `Salin tabel halaman aktif dari ${file.name}`);
+  const copySelectedButton = makeButton("Baris terpilih", "button button-small", `Salin baris terpilih dari ${file.name}`);
+  copyMenuOptions.append(copyButton, copySelectedButton);
+  copyMenu.append(copyMenuSummary, copyMenuOptions);
   const exportMenu = createElement("details", "table-export-menu");
-  const exportMenuSummary = createElement("summary", "button button-small", "⇩ Ekspor");
+  const exportMenuSummary = createElement("summary", "button button-small", "Ekspor ▾");
   exportMenuSummary.title = "Pilih format unduhan";
   const exportMenuOptions = createElement("div", "table-export-menu-options");
   const csvButton = makeButton("CSV", "button button-small", `Unduh tabel halaman aktif dari ${file.name} sebagai CSV`);
   const xlsxButton = makeButton("Excel (.xlsx)", "button button-small", `Unduh tabel halaman aktif dari ${file.name} sebagai Excel: tampilan seperti dokumen + sheet data`);
-  exportMenuOptions.append(csvButton, xlsxButton);
+  const xlsxSelectedButton = makeButton("Excel baris terpilih", "button button-small", `Unduh baris terpilih dari ${file.name} sebagai Excel`);
+  exportMenuOptions.append(csvButton, xlsxButton, xlsxSelectedButton);
   exportMenu.append(exportMenuSummary, exportMenuOptions);
   copyButton.disabled = true;
+  copySelectedButton.disabled = true;
   csvButton.disabled = true;
   xlsxButton.disabled = true;
-  extractionActions.append(searchLabel, copyButton, exportMenu);
+  xlsxSelectedButton.disabled = true;
+  extractionActions.append(searchLabel, copyMenu, exportMenu);
   // The preview pieces share one wrapper (display: contents, so the card
   // layout is unchanged) that opens beside the enlarged table.
   const previewGroup = createElement("div", "multi-card-preview");
@@ -147,8 +176,26 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   const tableWrap = createElement("div", "data-table-wrap multi-data-table-wrap");
   const footer = createElement("div", "table-footnote", `Sumber: ${file.name} · halaman 1`);
   extractionSection.append(extractionHeader, extractionActions, tableWrap, footer);
+  // v2.36: "Saran (n)" for this document; filled once its result is in.
+  const suggestions = createSuggestionPanel({
+    actions: extractionActions,
+    before: copyMenu,
+    panelBefore: tableWrap,
+    getPages: () => pageResults(),
+    showPage: async (pageNumber) => {
+      if (!pageNumber || pageNumber === currentPage) return;
+      if (viewer.getPageCount() > 0) await viewer.goToPage(pageNumber);
+      if (currentPage !== pageNumber) {
+        currentPage = pageNumber;
+        renderCurrentPage();
+      }
+    },
+    rerender: () => renderCurrentPage(),
+    tableRoot: () => tableWrap,
+    label: file.name,
+  });
 
-  previewGroup.append(toolbar, status, progressPanel, viewerContainer);
+  previewGroup.append(toolbar, progressPanel, viewerContainer, status);
   article.append(header, previewGroup, extractionSection);
 
   showExtractionPending({
@@ -270,7 +317,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       sourceName: file.name,
       searchText: searchInput.value,
       selectionState: rowSelectionState,
-      onSuggestCorrections: (table, options) => suggestTableCorrections(table, { ...options, documentPages: resultPages }),
+      suggestions,
       onLocateSource: (location) => viewer.highlightSource(location),
       subtitle: extractionSubtitle,
       footer,
@@ -279,6 +326,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     csvButton.disabled = !hasTables(page);
     xlsxButton.disabled = !hasTables(page);
     searchInput.disabled = !hasTables(page);
+    refreshSelectionButtons();
     const ocrLabel = {
       ready_no_scan_pages: "tanpa halaman scan",
       completed: "OCR selesai",
@@ -287,8 +335,51 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     }[inspectionResult.ocr_status] ?? "selesai";
     fileMeta.textContent = `${formatBytes(file.size)} · ${resultPages.length} halaman · ${ocrLabel}`;
   };
+  const selectedTables = () => {
+    const page = inspectionResult ? getPageResult() : null;
+    return page ? collectSelectedTables({ tables: page.tables ?? [], pageNumber: page.page_number, selectionState: rowSelectionState }) : [];
+  };
+  function refreshSelectionButtons() {
+    const count = selectedTables().reduce((sum, table) => sum + table.rows.length, 0);
+    copySelectedButton.disabled = count === 0;
+    xlsxSelectedButton.disabled = count === 0;
+    copySelectedButton.textContent = count ? `Baris terpilih (${count})` : "Baris terpilih";
+    xlsxSelectedButton.textContent = count ? `Excel baris terpilih (${count})` : "Excel baris terpilih";
+  }
+  tableWrap.addEventListener("docuflow:selection", refreshSelectionButtons);
+  copySelectedButton.addEventListener("click", async () => {
+    copyMenu.open = false;
+    const tables = selectedTables();
+    if (!tables.length) return;
+    const count = tables.reduce((sum, table) => sum + table.rows.length, 0);
+    try {
+      await copyTablesToClipboard({ tables, sourceName: file.name, pageNumber: currentPage });
+      status.textContent = `${count} baris terpilih dari halaman ${currentPage} disalin.`;
+    } catch (error) {
+      status.textContent = error?.message || "Baris gagal disalin.";
+    }
+  });
+  xlsxSelectedButton.addEventListener("click", () => {
+    exportMenu.open = false;
+    const tables = selectedTables();
+    if (!tables.length) return;
+    const count = tables.reduce((sum, table) => sum + table.rows.length, 0);
+    try {
+      downloadTablesAsXlsx({
+        tables,
+        sourceName: file.name,
+        pageNumber: currentPage,
+        includeSourceColumns: false,
+        filename: `${file.name.replace(/\.(pdf|docx|png|jpe?g)$/i, "")}-halaman-${currentPage}-baris-terpilih.xlsx`,
+      });
+      status.textContent = `Excel ${count} baris terpilih dari halaman ${currentPage} diunduh.`;
+    } catch (error) {
+      status.textContent = error?.message || "Excel baris terpilih gagal dibuat.";
+    }
+  });
   searchInput.addEventListener("input", renderCurrentPage);
   copyButton.addEventListener("click", async () => {
+    copyMenu.open = false;
     const page = getPageResult();
     if (!hasTables(page)) return;
     try {
@@ -352,8 +443,11 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     pageLabel: pageLabelProxy,
     prevButton: previousButton,
     nextButton,
+    firstButton,
+    lastButton,
     zoomInButton,
     zoomOutButton,
+    fitButton,
     onStatus: (message) => {
       status.textContent = message;
     },
@@ -365,10 +459,9 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     },
     onZoomChange: (zoom) => {
       zoomLabel.textContent = `${zoom}%`;
-      zoomInButton.disabled = viewer.getPageCount() === 0 || zoom >= 250;
-      zoomOutButton.disabled = viewer.getPageCount() === 0 || zoom <= 50;
     },
   });
+  const pane = registerPane({ elements: [article], viewer });
 
   async function preparePreview({ isCurrent = () => true } = {}) {
     empty.hidden = true;
@@ -472,6 +565,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
               ? `Selesai · ${scanned} halaman scan dibaca · perlu ditinjau di ${reviewPages.length} halaman`
               : `Selesai · ${pages.length} halaman diperiksa · ${scanned} halaman scan dibaca OCR`,
       );
+      suggestions.refresh();
       renderCurrentPage();
       if (saveToHistory) {
         try {
@@ -516,6 +610,9 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     });
     setCardState(reviewPages.length ? "needs_review" : "completed",
       stateMessage ?? `Dari riwayat · ${pages.length} halaman`);
+    // Nothing is being processed when a result comes from Riwayat.
+    progressPanel.hidden = true;
+    suggestions.refresh();
     renderCurrentPage();
   }
 
@@ -529,6 +626,8 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     clear: async () => {
       abortController?.abort();
       extractionTimer.stop();
+      pane.unregister();
+      suggestions.destroy();
       if (historyId) getHistoryStore().untrack(historyId);
       await viewer.clear();
     },

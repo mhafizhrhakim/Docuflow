@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const correctionLibraryUrl = new URL("../frontend/src/js/correction-library.js", import.meta.url).href;
-const documentWordFrequencyUrl = new URL("../frontend/src/js/document-word-frequency.js", import.meta.url).href;
 const documentInputUrl = new URL("../frontend/src/js/document-input.js", import.meta.url).href;
 const toDataModuleUrl = (moduleSource) => `data:text/javascript;base64,${Buffer.from(moduleSource).toString("base64")}`;
 const source = await readFile(new URL("../frontend/src/js/extraction-table.js", import.meta.url), "utf8");
@@ -35,7 +34,6 @@ const progressModule = await import(`data:text/javascript;base64,${Buffer.from(p
 const apiSource = await readFile(new URL("../frontend/src/js/api.js", import.meta.url), "utf8");
 const apiSourceResolved = apiSource
   .replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl))
-  .replaceAll('"./document-word-frequency.js"', JSON.stringify(documentWordFrequencyUrl))
   .replaceAll('"./document-input.js"', JSON.stringify(documentInputUrl));
 const apiModule = await import(toDataModuleUrl(apiSourceResolved));
 const concurrencySource = await readFile(new URL("../frontend/src/js/concurrency.js", import.meta.url), "utf8");
@@ -180,10 +178,11 @@ test("v2.23: one small note above the table; reasons sit on the marked cells", (
     visit(container);
     const notes = all.filter((node) => node.classList?.contains("table-review-note"));
     assert.equal(notes.length, 1);
-    assert.match(notes[0].textContent, /^1 sel\/baris bertanda kuning perlu dicocokkan dengan PDF sumber/);
+    assert.match(notes[0].textContent, /^1 sel perlu dicek/);
+    assert.equal(all.filter((node) => node.tagName === "BUTTON" && /Tanda berikutnya/.test(node.textContent)).length, 0);
     assert.ok(!all.some((node) => node.classList?.contains("table-review-summary")));
     const text = container.textContent;
-    assert.ok(text.indexOf("bertanda kuning") < text.indexOf("PAOK"), "note comes before the table");
+    assert.ok(text.indexOf("perlu dicek") >= 0 && text.indexOf("perlu dicek") < text.indexOf("PAOK"), "note comes before the table");
     const marked = all.filter((node) => node.classList?.contains("cell-needs-review"));
     assert.equal(marked.length, 1);
     assert.equal(marked[0].title, "PAOK dibaca sebagai PACK.");
@@ -1224,58 +1223,6 @@ test("frontend HTML opens on the workspace without an application login gate", a
 });
 
 
-test("correction API client sends bounded OCR evidence to the same-origin backend", async () => {
-  const originalFetch = globalThis.fetch;
-  let requestedUrl = "";
-  let requestedBody = null;
-  globalThis.fetch = async (url, options) => {
-    requestedUrl = String(url);
-    requestedBody = JSON.parse(options.body);
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ suggestions: [], suggestion_count: 0, stored: false }),
-    };
-  };
-  try {
-    const table = {
-      headers: ["DESCRIPTION"],
-      rows: [["INVOlCE"]],
-      cell_word_evidence: [[{ raw_text: "INVOlCE", confidence: 0.62 }]],
-    };
-    const documentPages = [{ tables: [{ cell_word_evidence: [[{
-      raw_text: "invoice invoice",
-      words: [{ text: "invoice" }, { text: "invoice" }],
-    }]] }] }];
-    const response = await apiModule.suggestTableCorrections(table, { language: "en", documentPages });
-    assert.match(requestedUrl, /\/documents\/corrections\/suggest$/);
-    assert.equal(requestedBody.dictionary_language, "en");
-    assert.deepEqual(requestedBody.dictionary_domains, ["invoice", "procurement", "shipping"]);
-    assert.deepEqual(requestedBody.accepted_corrections, []);
-    assert.deepEqual(requestedBody.document_term_frequency, { invoice: 2 });
-    assert.deepEqual(requestedBody.cell_word_evidence, table.cell_word_evidence);
-    assert.deepEqual(requestedBody.headers, ["DESCRIPTION"]);
-    assert.equal("rows" in requestedBody, false);
-    assert.equal(response.stored, false);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("correction API client skips requests when OCR evidence is absent", async () => {
-  const originalFetch = globalThis.fetch;
-  let called = false;
-  globalThis.fetch = async () => { called = true; throw new Error("unexpected request"); };
-  try {
-    const response = await apiModule.suggestTableCorrections({ headers: ["DESCRIPTION"], rows: [] });
-    assert.equal(called, false);
-    assert.deepEqual(response.suggestions, []);
-    assert.equal(response.stored, false);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
 test("approved OCR correction updates the canonical table but preserves raw OCR evidence", () => {
   const table = {
     headers: ["DESCRIPTION"],
@@ -1360,121 +1307,73 @@ test("source-positioned C/F financial summary is rendered below item rows withou
   }
 });
 
-test("OCR correction workflow runs automatically, applies only after Ganti, and hides Library controls", async () => {
+test("v2.36: words a suggestion would replace are marked inside the cell", () => {
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
   const fakeDocument = { createElement: (tagName) => new FakeElement(tagName) };
   Object.defineProperty(globalThis, "document", { configurable: true, value: fakeDocument });
   try {
     const tableData = {
-      table_index: 1,
-      source_page: 1,
-      headers: ["DESCRIPTION"],
-      header_rows: [["DESCRIPTION"]],
-      rows: [["INVOlCE received"]],
-      row_count: 1,
-      column_count: 1,
-      cell_ocr_data: [[{
-        raw_text: "INVOlCE received",
-        final_value: "INVOlCE received",
-        confidence: 0.62,
-        source_bbox: [10, 20, 120, 35],
-      }]],
+      table_index: 1, source_page: 2, headers: ["No", "Description"],
+      rows: [["1", "Ordered trom catalog"], ["2", "Ordered from catalog"]],
+      row_count: 2, column_count: 2,
+    };
+    const opened = [];
+    const suggestions = {
+      marksFor: (table, rowIndex, columnIndex) => (table === tableData && rowIndex === 0 && columnIndex === 1
+        ? [{ start: 8, end: 12, original: "trom", suggestion: "from" }]
+        : []),
+      open: (mark) => opened.push(mark),
     };
     const container = new FakeElement("div");
-    let requestOptions = null;
-    renderDetectedTables({
-      container,
-      tables: [tableData],
-      pageNumber: 1,
-      onSuggestCorrections: async (table, options) => {
-        assert.equal(table, tableData);
-        requestOptions = options;
-        return {
-          suggestions: [{
-            row_index: 0,
-            column_index: 0,
-            column_context: "DESCRIPTION",
-            raw_value: "INVOlCE received",
-            suggestions: [{
-              original: "INVOlCE",
-              suggestion: "INVOICE",
-              confidence: 0.62,
-              similarity: 0.98,
-              start: 0,
-              end: 7,
-            }],
-          }],
-        };
-      },
-    });
-
-    assert.equal(tableData.rows[0][0], "INVOlCE received");
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(requestOptions.language, "auto");
-    assert.deepEqual(requestOptions.domains, ["invoice", "procurement", "shipping"]);
-
+    renderDetectedTables({ container, tables: [tableData], pageNumber: 2, suggestions });
     const all = [];
-    const visit = (node) => { for (const child of node.children ?? []) { all.push(child); visit(child); } };
+    const visit = (node) => { all.push(node); (node.children ?? []).forEach(visit); };
     visit(container);
-    assert.equal(all.some((node) => node.tagName === "BUTTON" && node.textContent === "Periksa OCR"), false);
-    assert.equal(all.some((node) => node.tagName === "BUTTON" && node.textContent === "Ekspor Library"), false);
-    assert.equal(all.some((node) => node.tagName === "BUTTON" && node.textContent === "Impor Library"), false);
-    const accept = all.find((node) => node.tagName === "BUTTON" && node.textContent === "Ganti");
-    assert.ok(accept);
-    assert.equal(tableData.rows[0][0], "INVOlCE received");
-    await Promise.all(accept.dispatch("click"));
-    assert.equal(tableData.rows[0][0], "INVOICE received");
-    assert.equal(tableData.cell_ocr_data[0][0].raw_text, "INVOlCE received");
-    assert.equal(tableData.cell_ocr_data[0][0].final_value, "INVOlCE received");
-    assert.equal(tableData.manual_ocr_corrections.length, 1);
-    assert.equal(tableData.manual_ocr_corrections[0].effective_value, "INVOICE received");
+    const marks = all.filter((node) => node.classList?.contains("suggestion-mark"));
+    assert.equal(marks.length, 1);
+    assert.equal(marks[0].textContent, "trom");
+    assert.equal(marks[0].getAttribute("role"), "button");
+    const cell = all.find((node) => node.tagName === "TD" && node.children.includes(marks[0]));
+    assert.equal(cell.textContent, "Ordered trom catalog", "the cell still reads as its text");
+    assert.equal(tableData.rows[0][1], "Ordered trom catalog", "nothing changes before Ganti");
+    assert.equal(all.some((node) => node.className === "ocr-correction-section"), false, "the old per-table panel is gone");
   } finally {
     if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
     else delete globalThis.document;
   }
 });
 
-test("OCR suggestion panel remains visible with an explanatory empty state when word evidence is absent", () => {
+test("v2.36: a stale mark (cell text changed) is not drawn", () => {
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
   const fakeDocument = { createElement: (tagName) => new FakeElement(tagName) };
   Object.defineProperty(globalThis, "document", { configurable: true, value: fakeDocument });
   try {
+    const tableData = { table_index: 1, headers: ["Description"], rows: [["Ordered from catalog"]], row_count: 1, column_count: 1 };
     const container = new FakeElement("div");
     renderDetectedTables({
-      container,
-      tables: [{ headers: ["DESCRIPTION"], rows: [["INVOICE"]], cell_ocr_data: [] }],
+      container, tables: [tableData], pageNumber: 1,
+      suggestions: { marksFor: () => [{ start: 8, end: 12, original: "trom", suggestion: "from" }], open() {} },
     });
     const all = [];
-    const visit = (node) => { for (const child of node.children ?? []) { all.push(child); visit(child); } };
+    const visit = (node) => { all.push(node); (node.children ?? []).forEach(visit); };
     visit(container);
-    const panel = all.find((node) => node.className === "ocr-correction-section");
-    assert.ok(panel, "the suggestion panel is present even without evidence");
-    const status = all.find((node) => node.className === "ocr-correction-status");
-    assert.match(status.textContent, /Evidence kata sumber belum tersedia/);
-    assert.equal(all.some((node) => node.tagName === "BUTTON" && node.textContent === "Ganti"), false);
+    assert.equal(all.filter((node) => node.classList?.contains("suggestion-mark")).length, 0);
   } finally {
     if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
     else delete globalThis.document;
   }
 });
 
-test("page without source tables still displays correction suggestion status", () => {
-  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
-  const fakeDocument = { createElement: (tagName) => new FakeElement(tagName) };
-  Object.defineProperty(globalThis, "document", { configurable: true, value: fakeDocument });
-  try {
-    const container = new FakeElement("div");
-    renderDetectedTables({ container, tables: [], status: "no_table_detected", pageNumber: 2 });
-    const all = [];
-    const visit = (node) => { for (const child of node.children ?? []) { all.push(child); visit(child); } };
-    visit(container);
-    const panel = all.find((node) => node.className === "ocr-correction-section ocr-correction-page-status");
-    assert.ok(panel);
-    assert.match(all.find((node) => node.className === "ocr-correction-status").textContent, /Tidak ada tabel atau kolom data/);
-  } finally {
-    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
-    else delete globalThis.document;
-  }
+test("v2.36: an approved suggestion keeps where it came from", () => {
+  const table = { headers: ["Description"], rows: [["Ordered trom catalog"]] };
+  const outcome = applyOcrCorrectionSuggestion(
+    table,
+    { row_index: 0, column_index: 0, raw_value: "Ordered trom catalog" },
+    { original: "trom", suggestion: "from", start: 8, end: 12, basis: "document" },
+  );
+  assert.deepEqual(outcome, { applied: true, value: "Ordered from catalog" });
+  assert.equal(table.manual_ocr_corrections[0].basis, "document");
+  assert.equal(table.manual_ocr_corrections[0].source_value, "Ordered trom catalog");
 });
 
 test("local Excel export types numbers per column without guessing ambiguous values", () => {
@@ -1604,4 +1503,81 @@ test("export everything (multi-document): one sheet per document named after the
   assert.equal(book.sheets[1].blocks.length, 0);
   assert.match(book.sheets[1].info, /tidak ada tabel terdeteksi/);
   assert.equal(book.contents[0].label, "PO-2026-1188.pdf");
+});
+
+test("v2.34: selected rows are collected per table for the card's Salin and Ekspor menus", () => {
+  const tables = [
+    { table_role: "line_items", is_source_table: true, table_index: 1, headers: ["No", "Item"], rows: [["1", "A"], ["2", "B"], ["3", "C"]], row_count: 3, column_count: 2, source_bbox: [10, 10, 200, 60] },
+    { table_role: "line_items", is_source_table: true, table_index: 2, headers: ["No", "Item"], rows: [["9", "Z"]], row_count: 1, column_count: 2, source_bbox: [10, 300, 200, 360] },
+    { table_role: "document_metadata", is_source_table: false, table_index: 3, rows: [["x", "y"]] },
+  ];
+  const selectionState = new Map([["4:1", new Set([0, 2])], ["4:2", new Set()], ["5:1", new Set([1])]]);
+  const picked = extractionTable.collectSelectedTables({ tables, pageNumber: 4, selectionState });
+  assert.equal(picked.length, 1);
+  assert.deepEqual(picked[0].rows, [["1", "A"], ["3", "C"]]);
+  assert.equal(picked[0].row_count, 2);
+  assert.equal(extractionTable.countSelectedRows({ tables, pageNumber: 4, selectionState }), 2);
+  assert.equal(extractionTable.countSelectedRows({ tables, pageNumber: 5, selectionState }), 1);
+  assert.equal(extractionTable.countSelectedRows({ tables, pageNumber: 4, selectionState: null }), 0);
+});
+
+test("v2.34: a cell's source box comes from its own geometry, else from its row", () => {
+  const table = {
+    cell_source_bboxes: [[[10, 20, 40, 30], "50 20 90 30"], [null, null]],
+    row_source_bboxes: [[10, 20, 90, 30], [10, 32, 90, 42]],
+  };
+  assert.deepEqual(extractionTable.sourceBoxForCell(table, 0, 0), [10, 20, 40, 30]);
+  assert.deepEqual(extractionTable.sourceBoxForCell(table, 0, 1), [50, 20, 90, 30]);
+  assert.deepEqual(extractionTable.sourceBoxForCell(table, 1, 0), [10, 32, 90, 42]);
+  assert.deepEqual(extractionTable.sourceBoxForCell(table, 1, null), [10, 32, 90, 42]);
+  assert.equal(extractionTable.sourceBoxForCell(table, 5, 0), null);
+  assert.equal(extractionTable.sourceBoxForCell({ row_source_bboxes: [[5, 5, 5, 9]] }, 0, 0), null);
+});
+
+test("v2.35: alignment is decided per column, so a column has one straight edge", () => {
+  const rows = [
+    ["16", "08.26", "19.28", "", "x"],
+    ["17", "08.29", "18:59", "Izin Sakit", ""],
+    ["18", "08.21", "20:28", "", "Mn"],
+    ["19", "", "18:33", "Lembur", ""],
+    ["20", "08.11", "-", "", ""],
+  ];
+  const numeric = extractionTable.numericColumnIndexes(rows, 5);
+  assert.deepEqual([...numeric].sort(), [0, 1, 2]);
+  // Mostly text: left-aligned even if one value is a number.
+  assert.equal(extractionTable.numericColumnIndexes([["Rp 1.000"], ["Lihat lampiran"], ["Belum"]], 1).size, 0);
+  // Dates line up like numbers.
+  assert.equal(extractionTable.numericColumnIndexes([["15/12/2026"], ["16-12-26"]], 1).size, 1);
+});
+
+test("v2.35: a times column and its header are aligned together", () => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: (tagName) => new FakeElement(tagName) } });
+  try {
+    const container = new FakeElement("div");
+    renderDetectedTables({
+      container,
+      tables: [{
+        table_role: "line_items", is_source_table: true, headers: ["Tgl", "Pulang", "Keterangan", "Paraf"],
+        rows: [["16", "19.28", "", "✓"], ["17", "18:59", "Izin", ""], ["18", "20:28", "", "✓"]],
+        row_count: 3, column_count: 4, signature_columns: [3],
+      }],
+      pageNumber: 1,
+    });
+    const all = [];
+    const visit = (node) => { all.push(node); (node.children ?? []).forEach(visit); };
+    visit(container);
+    const column = (index) => all.filter((node) => ["TD", "TH"].includes(node.tagName)
+      && (node.dataset?.columnIndex === String(index) || node.dataset?.sourceColumn === String(index)));
+    for (const index of [0, 1]) {
+      const cells = column(index);
+      assert.equal(cells.length, 4);
+      assert.ok(cells.every((cell) => cell.classList.contains("is-numeric")), `column ${index} is one right edge`);
+    }
+    assert.ok(column(2).every((cell) => !cell.classList.contains("is-numeric")));
+    assert.ok(column(3).every((cell) => cell.classList.contains("cell-signature") && !cell.classList.contains("is-numeric")));
+  } finally {
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else delete globalThis.document;
+  }
 });

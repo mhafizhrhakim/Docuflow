@@ -3,12 +3,10 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const correctionLibraryUrl = new URL("../frontend/src/js/correction-library.js", import.meta.url).href;
-const documentWordFrequencyUrl = new URL("../frontend/src/js/document-word-frequency.js", import.meta.url).href;
 const documentInputUrl = new URL("../frontend/src/js/document-input.js", import.meta.url).href;
 const source = await readFile(new URL("../frontend/src/js/api.js", import.meta.url), "utf8");
 const moduleSource = source
   .replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl))
-  .replaceAll('"./document-word-frequency.js"', JSON.stringify(documentWordFrequencyUrl))
   .replaceAll('"./document-input.js"', JSON.stringify(documentInputUrl));
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(moduleSource).toString("base64")}`;
 

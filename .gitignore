@@ -130,3 +130,5 @@ tests_local/
 
 # v2.23: local OCR model files (tools/fetch_ocr_models.py); never committed
 /models/
+
+*.bat

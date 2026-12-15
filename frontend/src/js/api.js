@@ -1,5 +1,3 @@
-import { getAcceptedCorrectionRules } from "./correction-library.js";
-import { buildDocumentWordFrequency } from "./document-word-frequency.js";
 import { pdfUploadName } from "./document-input.js";
 
 /** DocuFlow API client with automatic anonymous browser-session isolation. */
@@ -11,8 +9,6 @@ const API_BASE_URL = configuredApiBaseUrl
 const browserRuntime = typeof window !== "undefined" && typeof document !== "undefined";
 let csrfTokenMemory = "";
 let sessionBootstrapPromise = null;
-const correctionRequestCache = new WeakMap();
-const documentFrequencyCache = new WeakMap();
 
 async function readResponse(response) {
   try { return await response.json(); } catch { return {}; }
@@ -95,73 +91,6 @@ export async function endAnonymousSession() {
   if (!response.ok) throw new Error(getErrorMessage(payload, response.status));
   csrfTokenMemory = "";
   return true;
-}
-
-/** Ask the backend for non-destructive OCR correction suggestions. */
-export async function suggestTableCorrections(
-  table,
-  { signal, language = "auto", domains = ["invoice", "procurement", "shipping"], documentPages = [] } = {},
-) {
-  const cellWordEvidence = Array.isArray(table?.cell_word_evidence)
-    ? table.cell_word_evidence
-    : Array.isArray(table?.cell_ocr_data) ? table.cell_ocr_data : [];
-  if (!cellWordEvidence.length) {
-    return { suggestions: [], suggestion_count: 0, cells_reviewed: 0, requires_approval: true, stored: false };
-  }
-
-  let documentTermFrequency = {};
-  if (Array.isArray(documentPages)) {
-    documentTermFrequency = documentFrequencyCache.get(documentPages);
-    if (!documentTermFrequency) {
-      documentTermFrequency = buildDocumentWordFrequency(documentPages);
-      documentFrequencyCache.set(documentPages, documentTermFrequency);
-    }
-  }
-
-  let acceptedCorrections = [];
-  try { acceptedCorrections = await getAcceptedCorrectionRules({ limit: 500 }); }
-  catch { acceptedCorrections = []; }
-
-  const cacheKey = JSON.stringify({
-    evidence: cellWordEvidence,
-    acceptedCorrections,
-    language,
-    domains,
-    documentTermFrequency,
-    sourcePage: table?.source_page,
-    tableIndex: table?.table_index,
-  });
-  const cacheable = Array.isArray(cellWordEvidence) && !signal?.aborted;
-  const cached = cacheable ? correctionRequestCache.get(cellWordEvidence) : null;
-  if (cached?.key === cacheKey) return cached.promise;
-
-  const request = (async () => {
-    const response = await apiFetch(`${API_BASE_URL}/documents/corrections/suggest`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        headers: Array.isArray(table?.headers) ? table.headers : [],
-        cell_word_evidence: cellWordEvidence,
-        dictionary_language: language,
-        dictionary_domains: domains,
-        accepted_corrections: acceptedCorrections,
-        document_term_frequency: documentTermFrequency,
-        max_suggestions_per_cell: 3,
-      }),
-      signal,
-    });
-    const payload = await readResponse(response);
-    if (!response.ok) throw new Error(getErrorMessage(payload, response.status));
-    if (!Array.isArray(payload.suggestions)) throw new Error("Response koreksi OCR tidak memiliki daftar saran yang valid.");
-    return payload;
-  })();
-  if (cacheable) {
-    correctionRequestCache.set(cellWordEvidence, { key: cacheKey, promise: request });
-    request.catch(() => {
-      if (correctionRequestCache.get(cellWordEvidence)?.promise === request) correctionRequestCache.delete(cellWordEvidence);
-    });
-  }
-  return request;
 }
 
 /** RFC 4122 v4 id; crypto.randomUUID is unavailable on plain-HTTP origins. */

@@ -1,6 +1,6 @@
 
 import { createPdfViewer } from "./pdf-viewer.js";
-import { convertDocumentToPdf, inspectPdfDocument, suggestTableCorrections } from "./api.js";
+import { convertDocumentToPdf, inspectPdfDocument } from "./api.js";
 import {
   SUPPORTED_FORMATS_TEXT,
   describeSourceKind,
@@ -9,10 +9,12 @@ import {
   needsConversion,
 } from "./document-input.js";
 import { isScanPage, pageHasNativeText, pageType } from "./page-classification.mjs";
-import { buildExportBook, copyTablesToClipboard, downloadExportBook, downloadLayoutXlsx, downloadTablesAsCsv, renderDetectedTables, isSourceDataTable } from "./extraction-table.js";
+import { buildExportBook, collectSelectedTables, copyTablesToClipboard, downloadExportBook, downloadLayoutXlsx, downloadTablesAsCsv, downloadTablesAsXlsx, renderDetectedTables, isSourceDataTable } from "./extraction-table.js";
+import { registerPane } from "./workspace-keys.js";
 import { createElapsedTimer } from "./elapsed-timer.js";
 import { addTableMaximizeButton } from "./table-maximize.js";
 import { getHistoryStore } from "./history-store.js";
+import { createSuggestionPanel } from "./suggestion-panel.js";
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -20,12 +22,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   const fileInput = $("#pdf-input");
   const documentName = $("#document-name");
   const documentMeta = $("#document-meta");
-  const pageChips = $("#page-chips");
-  const pageHomeButton = $("#page-home-button");
-  const pagePreviousButton = $("#page-previous-button");
-  const pageNextButton = $("#page-next-button");
-  const pageEndButton = $("#page-end-button");
   const classificationStatus = $("#classification-status");
+  const documentBar = $(".document-bar");
   const singleProgress = $("#single-progress");
   const singleProgressPhase = $("#single-progress-phase");
   const singleProgressPercent = $("#single-progress-percent");
@@ -33,13 +31,9 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   const singleProgressBar = $("#single-progress-bar");
   const extractionTimer = createElapsedTimer(singleProgressElapsed);
 
-  const digitalCount = $("#digital-count");
-  const scanCount = $("#scan-count");
-  const otherCount = $("#other-count");
 
   const digitalSubtitle = $("#digital-subtitle");
   const digitalPageBadge = $("#digital-page-badge");
-  const digitalItemCount = $("#digital-item-count");
   const digitalEmpty = $("#digital-empty");
   const digitalCanvas = $("#pdf-canvas");
   const digitalTableContainer = $("#digital-table-container");
@@ -48,7 +42,6 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
   const scanSubtitle = $("#scan-subtitle");
   const scanPageBadge = $("#scan-page-badge");
-  const scanItemCount = $("#scan-item-count");
   const scanEmpty = $("#scan-empty");
   const scanCanvas = $("#scan-pdf-canvas");
   const scanTableContainer = $("#scan-table-container");
@@ -73,6 +66,10 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   const scanCopyButton = $("#scan-copy-button");
   const scanExportButton = $("#scan-export-button");
   const scanXlsxButton = $("#scan-xlsx-button");
+  const digitalCopySelectedButton = $("#digital-copy-selected-button");
+  const digitalXlsxSelectedButton = $("#digital-xlsx-selected-button");
+  const scanCopySelectedButton = $("#scan-copy-selected-button");
+  const scanXlsxSelectedButton = $("#scan-xlsx-selected-button");
   const digitalSearch = $("#digital-search");
   const scanSearch = $("#scan-search");
 
@@ -191,6 +188,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       singleProgressBar.value = 100;
       singleProgressPercent.textContent = "100%";
       singleProgressPhase.textContent = "Selesai";
+      // v2.34: the status pill reports the result; the bar steps aside.
+      singleProgress.hidden = true;
     } else if (phase === "partial_failure") {
       singleProgressBar.value = 100;
       singleProgressPercent.textContent = "100%";
@@ -249,10 +248,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
   function setClassificationMessage(message, state = "pending") {
     classificationStatus.textContent = message;
-    classificationStatus.className =
-      state === "error"
-        ? "status-pill status-error"
-        : "status-pill status-pending";
+    classificationStatus.className = `status-pill status-${["error", "success", "warning"].includes(state) ? state : "pending"}`;
   }
 
   function showPanelMessage(container, message) {
@@ -286,7 +282,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
           0,
         );
 
-        return `${sourceTableCount} tabel sumber · ${rowCount} baris item`;
+        return `${sourceTableCount} tabel · ${rowCount} baris`;
       }
 
       case "no_table_detected":
@@ -349,7 +345,6 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     digitalEmpty.hidden = true;
     digitalCanvas.hidden = false;
     renderDigitalPanel();
-    renderPageChips();
     digitalStatus.textContent = `${digitalPages.length} halaman digital siap diperiksa.`;
     scanStatus.textContent = pendingScan.length
       ? `${pendingScan.length} halaman scan sedang dibaca (OCR); hasilnya muncul otomatis.`
@@ -407,7 +402,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       sourceName,
       searchText: searchInput?.value ?? "",
       selectionState: rowSelectionState,
-      onSuggestCorrections: (table, options) => suggestTableCorrections(table, { ...options, documentPages: allPages }),
+      suggestions: container === scanTableContainer ? scanSuggestions : null,
       onLocateSource: (location) => viewer?.highlightSource(location),
       subtitle: null,
       footer,
@@ -424,13 +419,19 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   }
 
   function renderDigitalPanel() {
+    if (selectedFile && activeDigitalPage < 1 && analysisState === "complete" && digitalPages.length > 0) {
+      // v2.33: same guard as the scan panel.
+      const shown = digitalViewer.getCurrentPage();
+      activeDigitalPage = digitalPages.includes(shown) ? shown : digitalPages[0];
+      if (digitalViewer.getPageCount() > 0 && shown !== activeDigitalPage) void digitalViewer.goToPage(activeDigitalPage);
+    }
     if (!selectedFile || activeDigitalPage < 1) {
       digitalPageBadge.textContent = "Belum tersedia";
-      digitalItemCount.textContent = "Tidak ada halaman digital";
       digitalCopyButton.disabled = true;
       digitalExportButton.disabled = true;
       digitalXlsxButton.disabled = true;
       digitalSearch.disabled = true;
+      refreshSelectionButtons("digital");
       digitalSubtitle.textContent = "Belum ada halaman untuk ditampilkan";
 
       if (analysisState === "complete") {
@@ -456,11 +457,15 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     if (!page) return;
 
+    if (digitalViewer.getPageCount() > 0) {
+      digitalEmpty.hidden = true;
+      digitalCanvas.hidden = false;
+    }
+
     digitalPageBadge.textContent = pageTypeLabel(page);
     digitalSubtitle.textContent =
       `Halaman PDF ${activeDigitalPage} dari ${allPages.length}`;
 
-    digitalItemCount.textContent = getTableSummary(page);
     const digitalTables = (page.tables ?? []).filter(isSourceDataTable);
     digitalCopyButton.disabled = digitalTables.length === 0;
     digitalExportButton.disabled = digitalTables.length === 0;
@@ -477,16 +482,25 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       searchInput: digitalSearch,
       viewer: digitalViewer,
     });
+    refreshSelectionButtons("digital");
   }
 
   function renderScanPanel() {
+    if (selectedFile && activeScanPage < 1 && analysisState === "complete" && scanPages.length > 0) {
+      // v2.33: the scan group has pages, so "no scan pages" must never show.
+      // A preview event can arrive with no page (the viewer still held the
+      // previous file); take the group's first page instead.
+      const shown = scanViewer.getCurrentPage();
+      activeScanPage = scanPages.includes(shown) ? shown : scanPages[0];
+      if (scanViewer.getPageCount() > 0 && shown !== activeScanPage) void scanViewer.goToPage(activeScanPage);
+    }
     if (!selectedFile || activeScanPage < 1) {
       scanPageBadge.textContent = "Belum tersedia";
-      scanItemCount.textContent = "Tidak ada halaman scan";
       scanCopyButton.disabled = true;
       scanExportButton.disabled = true;
       scanXlsxButton.disabled = true;
       scanSearch.disabled = true;
+      refreshSelectionButtons("scan");
       scanSubtitle.textContent = "Belum ada halaman scan untuk ditampilkan";
 
       if (analysisState === "complete") {
@@ -515,13 +529,18 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     if (!page) return;
 
+    if (scanViewer.getPageCount() > 0) {
+      // The preview shows this page: its empty notice cannot stay on top.
+      scanEmpty.hidden = true;
+      scanCanvas.hidden = false;
+    }
+
     scanPageBadge.textContent = pageTypeLabel(page);
     scanSubtitle.textContent =
       `Halaman PDF ${activeScanPage} · urutan scan ${
         scanViewer.getNavigationPages().indexOf(activeScanPage) + 1
       } dari ${scanPages.length}`;
 
-    scanItemCount.textContent = getTableSummary(page);
     const scanTables = (page.tables ?? []).filter(isSourceDataTable);
     scanCopyButton.disabled = scanTables.length === 0;
     scanExportButton.disabled = scanTables.length === 0;
@@ -538,6 +557,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       searchInput: scanSearch,
       viewer: scanViewer,
     });
+    refreshSelectionButtons("scan");
 
     if (
       page.table_extraction_status === "awaiting_ocr"
@@ -559,142 +579,17 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   }
 
   function updateActivePageChip() {
-    pageChips.querySelectorAll("[data-page]").forEach((button) => {
-      const active = Number(button.dataset.page) === focusedPage;
-
-      button.classList.toggle("active", active);
-
-      if (active) {
-        button.setAttribute("aria-current", "page");
-      } else {
-        button.removeAttribute("aria-current");
-      }
-    });
-    updatePageShortcutButtons();
+    // v2.34: page chips were removed; each preview navigates its own group.
   }
-
-  function updatePageShortcutButtons() {
-    const currentIndex = allPages.findIndex((page) => page.page_number === focusedPage);
-    const hasPages = allPages.length > 0;
-    pageHomeButton.disabled = !hasPages || currentIndex === 0;
-    pagePreviousButton.disabled = !hasPages || currentIndex <= 0;
-    pageNextButton.disabled = !hasPages || currentIndex < 0 || currentIndex >= allPages.length - 1;
-    pageEndButton.disabled = !hasPages || currentIndex === allPages.length - 1;
-  }
-
-  function navigateByPageIndex(index, { focusChip = false } = {}) {
-    if (!allPages.length) return;
-    const targetIndex = Math.max(0, Math.min(allPages.length - 1, index));
-    const targetPage = allPages[targetIndex];
-    if (!targetPage) return;
-    navigateToSourcePage(targetPage.page_number);
-    if (focusChip) {
-      const chip = pageChips.querySelector(`[data-page="${targetPage.page_number}"]`);
-      chip?.focus({ preventScroll: true });
-      chip?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
-  }
-
-  function navigateByOffset(offset) {
-    if (!allPages.length) return;
-    const currentIndex = allPages.findIndex((page) => page.page_number === focusedPage);
-    const baseIndex = currentIndex < 0 ? (offset >= 0 ? -1 : allPages.length) : currentIndex;
-    navigateByPageIndex(baseIndex + offset);
-  }
-
-  function navigateToSourcePage(pageNumber) {
-    focusedPage = pageNumber;
-    updateActivePageChip();
-
-    // v2.32: without a PDF preview (the browser could not open a damaged
-    // file the server repaired), switch the table directly.
-    if (digitalPages.includes(pageNumber)) {
-      if (digitalViewer.getPageCount() === 0) {
-        activeDigitalPage = pageNumber;
-        renderDigitalPanel();
-        return;
-      }
-      void digitalViewer.goToPage(pageNumber);
-      return;
-    }
-
-    if (scanPages.includes(pageNumber)) {
-      if (scanViewer.getPageCount() === 0) {
-        activeScanPage = pageNumber;
-        renderScanPanel();
-        return;
-      }
-      void scanViewer.goToPage(pageNumber);
-      return;
-    }
-
-    digitalStatus.textContent =
-      `Halaman PDF ${pageNumber} belum dapat dimasukkan ke kelompok digital atau scan.`;
-  }
-
-  function renderPageChips() {
-    pageChips.replaceChildren();
-
-    if (!allPages.length) {
-      const placeholder = document.createElement("span");
-      placeholder.className = "page-chip-placeholder";
-      placeholder.textContent =
-        "Nomor halaman akan muncul setelah PDF dianalisis";
-
-      pageChips.append(placeholder);
-      updatePageShortcutButtons();
-      return;
-    }
-
-    allPages.forEach((page) => {
-      const button = document.createElement("button");
-      const label = pageTypeLabel(page);
-
-      button.type = "button";
-      button.className = "page-chip";
-      button.textContent = String(page.page_number);
-      button.dataset.page = String(page.page_number);
-      button.title = `Halaman ${page.page_number} · ${label}`;
-      button.setAttribute("aria-label", button.title);
-
-      button.addEventListener("click", () => {
-        navigateToSourcePage(page.page_number);
-      });
-
-      pageChips.append(button);
-    });
-
-    updateActivePageChip();
-  }
-
-  pageHomeButton.addEventListener("click", () => navigateByPageIndex(0));
-  pagePreviousButton.addEventListener("click", () => navigateByOffset(-1));
-  pageNextButton.addEventListener("click", () => navigateByOffset(1));
-  pageEndButton.addEventListener("click", () => navigateByPageIndex(allPages.length - 1));
-
-  pageChips.addEventListener("keydown", (event) => {
-    if (!allPages.length) return;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      const index = allPages.findIndex((page) => page.page_number === focusedPage);
-      navigateByPageIndex(Math.max(0, index - 1), { focusChip: true });
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      const index = allPages.findIndex((page) => page.page_number === focusedPage);
-      navigateByPageIndex(Math.min(allPages.length - 1, index + 1), { focusChip: true });
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      navigateByPageIndex(0, { focusChip: true });
-    } else if (event.key === "End") {
-      event.preventDefault();
-      navigateByPageIndex(allPages.length - 1, { focusChip: true });
-    }
-  });
 
   function updateClassificationCounts() {
-    digitalCount.textContent = String(digitalPages.length);
-    scanCount.textContent = String(scanPages.length);
-    otherCount.textContent = String(otherPages.length);
+    // Shown in the status pill once the analysis is done.
+  }
+
+  function pageCountSummary() {
+    const parts = [`${digitalPages.length} digital`, `${scanPages.length} scan`];
+    if (otherPages.length) parts.push(`${otherPages.length} lainnya`);
+    return `${allPages.length} hal (${parts.join(", ")})`;
   }
 
   function updateSequenceInput({
@@ -729,8 +624,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     prevButton: $("#pdf-prev"),
     nextButton: $("#pdf-next"),
+    firstButton: $("#pdf-first"),
+    lastButton: $("#pdf-last"),
     zoomInButton: $("#pdf-zoom-in"),
     zoomOutButton: $("#pdf-zoom-out"),
+    fitButton: digitalFitButton,
 
     onStatus: (message) => {
       digitalStatus.textContent = message;
@@ -767,11 +665,6 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     onZoomChange: (zoom) => {
       digitalZoomLabel.textContent = `${zoom}%`;
-
-      const hasPages = digitalViewer.getPageCount() > 0;
-      $("#pdf-zoom-in").disabled = !hasPages || zoom >= 250;
-      $("#pdf-zoom-out").disabled = !hasPages || zoom <= 50;
-      digitalFitButton.disabled = !hasPages;
     },
   });
 
@@ -785,8 +678,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     prevButton: $("#scan-pdf-prev"),
     nextButton: $("#scan-pdf-next"),
+    firstButton: $("#scan-pdf-first"),
+    lastButton: $("#scan-pdf-last"),
     zoomInButton: $("#scan-pdf-zoom-in"),
     zoomOutButton: $("#scan-pdf-zoom-out"),
+    fitButton: scanFitButton,
 
     onStatus: (message) => {
       scanStatus.textContent = message;
@@ -823,12 +719,28 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     onZoomChange: (zoom) => {
       scanZoomLabel.textContent = `${zoom}%`;
-
-      const hasPages = scanViewer.getPageCount() > 0;
-      $("#scan-pdf-zoom-in").disabled = !hasPages || zoom >= 250;
-      $("#scan-pdf-zoom-out").disabled = !hasPages || zoom <= 50;
-      scanFitButton.disabled = !hasPages;
     },
+  });
+
+  // v2.36: "Saran (n)" — only scan pages are read by OCR, so only the scan
+  // table gets suggestions; digital pages still count as evidence.
+  const scanCard = document.querySelector('.extraction-card[data-page-kind="scan"]');
+  const scanSuggestions = createSuggestionPanel({
+    actions: scanCard.querySelector(".table-actions"),
+    before: scanCard.querySelector(".table-actions .table-copy-menu"),
+    panelBefore: scanTableContainer,
+    getPages: () => (analysisState === "complete" ? allPages : []),
+    showPage: async (pageNumber) => {
+      if (!pageNumber || pageNumber === activeScanPage) return;
+      if (scanViewer.getPageCount() > 0) await scanViewer.goToPage(pageNumber);
+      if (activeScanPage !== pageNumber) {
+        activeScanPage = pageNumber;
+        renderScanPanel();
+      }
+    },
+    rerender: () => renderScanPanel(),
+    tableRoot: () => scanTableContainer,
+    label: "halaman scan",
   });
 
   function resetUi() {
@@ -849,6 +761,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     activeScanPage = 0;
     focusedPage = 0;
     rowSelectionState.clear();
+    scanSuggestions.reset();
     digitalSearch.value = "";
     digitalSearch.disabled = true;
     scanSearch.value = "";
@@ -856,24 +769,20 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
     documentName.textContent = "Belum ada dokumen";
     documentMeta.textContent =
-      "Pilih PDF untuk memulai · file diproses lokal";
+      "Pilih PDF, Word, atau gambar untuk memulai · file diproses lokal";
+    if (documentBar) documentBar.dataset.state = "empty";
 
-    setClassificationMessage("Klasifikasi belum dijalankan");
+    setClassificationMessage("Belum ada dokumen");
 
-    digitalCount.textContent = "—";
-    scanCount.textContent = "—";
-    otherCount.textContent = "—";
 
     digitalSubtitle.textContent = "Menunggu dokumen";
     digitalPageBadge.textContent = "Belum diklasifikasi";
-    digitalItemCount.textContent = "Ekstraksi belum dijalankan";
     digitalCopyButton.disabled = true;
     digitalExportButton.disabled = true;
     digitalXlsxButton.disabled = true;
 
     scanSubtitle.textContent = "Menunggu klasifikasi per halaman";
     scanPageBadge.textContent = "Belum diketahui";
-    scanItemCount.textContent = "Ekstraksi belum dijalankan";
     scanCopyButton.disabled = true;
     scanExportButton.disabled = true;
     scanXlsxButton.disabled = true;
@@ -881,8 +790,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     if (documentCsvExportButton) documentCsvExportButton.disabled = true;
     if (documentExportStatus) documentExportStatus.textContent = "";
     if (historyId) {
-      getHistoryStore().untrack(historyId);
+      // Save edits still waiting for their timer before letting go.
+      const store = getHistoryStore();
+      const id = historyId;
       historyId = null;
+      void store.flushEdits().finally(() => store.untrack(id));
     }
 
     digitalEmpty.hidden = false;
@@ -931,7 +843,6 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       "Pilih PDF untuk memulai ekstraksi.",
     );
 
-    renderPageChips();
 
     onDocumentInfo(
       "Belum ada dokumen",
@@ -973,12 +884,17 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     if (lastSource) await handleFiles([lastSource]);
   }
 
-  async function handleFiles(fileList) {
+  /**
+   * Open files for extraction. ``stored`` (v2.35) opens a result kept in
+   * Riwayat instead: the same screen, nothing is sent to the server, and edits
+   * go back to that Riwayat entry.
+   */
+  async function handleFiles(fileList, { stored = null } = {}) {
     const token = ++selectionToken;
     analysisAbortController?.abort();
     analysisAbortController = new AbortController();
     extractionTimer.reset();
-    updateProgress({ phase: "reading_pdf", status: "processing", total_pages: null }, { active: true });
+    if (!stored) updateProgress({ phase: "reading_pdf", status: "processing", total_pages: null }, { active: true });
 
     const incoming = [...(fileList ?? [])];
     const pdfs = incoming.filter(isSupportedDocument);
@@ -1027,13 +943,15 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     if (token !== selectionToken) return;
 
     documentName.textContent = selectedFile.name;
-    documentMeta.textContent =
-      `${formatBytes(selectedFile.size)} · sedang dianalisis`;
+    documentMeta.textContent = stored
+      ? `${formatBytes(selectedFile.size)} · membuka dari Riwayat`
+      : `${formatBytes(selectedFile.size)} · sedang dianalisis`;
+    if (documentBar) documentBar.dataset.state = "active";
 
-    digitalStatus.textContent = `Menganalisis ${selectedFile.name}...`;
+    digitalStatus.textContent = stored ? `Membuka ${selectedFile.name}...` : `Menganalisis ${selectedFile.name}...`;
     scanStatus.textContent = "Menunggu hasil klasifikasi halaman.";
 
-    setClassificationMessage("Analisis halaman sedang berjalan");
+    setClassificationMessage(stored ? "Membuka" : "Sedang dianalisis");
 
     clearTablePanel(
       digitalTableContainer,
@@ -1054,7 +972,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       `${formatBytes(selectedFile.size)} · diproses lokal`,
     );
 
-    if (needsConversion(selectedFile)) {
+    if (!stored && needsConversion(selectedFile)) {
       // Word files and images become PDF on the server first; from here on the
       // workflow (preview, extraction, Riwayat, export) is the PDF one.
       const source = selectedFile;
@@ -1096,17 +1014,19 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     try {
       // Start backend inspection immediately. PDF.js preview loading runs in
       // parallel and must not hold the extraction request behind a canvas render.
-      updateProgress({
-        phase: "uploading_pdf",
-        status: "processing",
-        completed_pages: 0,
-        total_pages: null,
-        progress_percent: 0,
-      }, { active: true });
+      if (!stored) {
+        updateProgress({
+          phase: "uploading_pdf",
+          status: "processing",
+          completed_pages: 0,
+          total_pages: null,
+          progress_percent: 0,
+        }, { active: true });
+      }
 
       let previewReady = null;
       const previewGate = new Promise((resolve) => { previewReady = resolve; });
-      const resultPromise = inspectPdfDocument(selectedFile, {
+      const resultPromise = stored ? Promise.resolve(stored.result) : inspectPdfDocument(selectedFile, {
         ocr: pageFilter !== "digital",
         signal: analysisAbortController.signal,
         onProgress: (progress) => {
@@ -1172,9 +1092,9 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
       updateClassificationCounts();
       refreshDocumentExport();
-      void rememberInHistory(selectedFile, pageFilter === "all" ? result : { ...result, pages: allPages });
-      renderPageChips();
-
+      if (stored) keepHistoryEntry(stored.id, result);
+      else void rememberInHistory(selectedFile, pageFilter === "all" ? result : { ...result, pages: allPages });
+  
       // Restrict the left viewer to pages with extractable native text.
       await digitalViewer.setNavigationPages(digitalPages);
 
@@ -1238,10 +1158,10 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
           "Tidak ada halaman tanpa teks dengan gambar yang terdeteksi.";
       }
 
+      scanSuggestions.refresh();
       renderDigitalPanel();
       renderScanPanel();
-      renderPageChips();
-
+  
       const totalTables = result.total_native_tables_detected ?? 0;
       const scanResults = allPages.filter((page) => scanPages.includes(page.page_number));
       const failedScanPages = scanResults.filter((page) => page.table_extraction_status === "ocr_failed");
@@ -1257,9 +1177,9 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       const ocrSeconds = ocrPages.reduce((sum, page) => sum + (page.ocr_elapsed_seconds ?? 0), 0);
 
       setClassificationMessage(failedScanPages.length
-        ? `Analisis selesai · OCR gagal di ${failedScanPages.length} halaman scan`
-        : `Analisis selesai · ${digitalPages.length} halaman digital · ${ocrPages.length} halaman scan dibaca OCR`,
-        failedScanPages.length ? "error" : "pending");
+        ? `Selesai · OCR gagal di ${failedScanPages.length} halaman scan`
+        : `Selesai · ${pageCountSummary()}`,
+        failedScanPages.length ? "error" : "success");
       // v2.32: a damaged/cut-off PDF was rebuilt by the reader; say so loudly.
       if (result.document_repaired) {
         setClassificationMessage(
@@ -1268,8 +1188,10 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
         );
       }
 
-      documentMeta.textContent =
-        `${formatBytes(selectedFile.size)} · ${totalPages} halaman · analisis selesai`;
+      const elapsed = String(singleProgressElapsed.textContent || "").replace(/^Durasi\s*/, "");
+      documentMeta.textContent = stored
+        ? `${formatBytes(selectedFile.size)} · ${totalPages} halaman · dari Riwayat, diekstrak ${stored.extractedLabel}`
+        : `${formatBytes(selectedFile.size)} · ${totalPages} halaman · analisis selesai${elapsed ? ` dalam ${elapsed}` : ""}`;
 
       digitalStatus.textContent =
         `Analisis selesai · ${digitalPages.length} halaman digital · ${totalTables} tabel terdeteksi`;
@@ -1278,15 +1200,15 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
         ? `OCR gagal pada ${failedScanPages.length} halaman scan.`
         : `OCR selesai · ${ocrPages.length} halaman · ${ocrSeconds.toFixed(1)} detik`;
 
-      onDocumentInfo(
-        selectedFile.name,
-        `${totalPages} halaman · ${formatBytes(selectedFile.size)} · analisis selesai`,
-      );
+      onDocumentInfo(selectedFile.name, documentMeta.textContent);
 
       if (pdfs.length > 1) {
         digitalStatus.textContent +=
           " · Mode Single PDF hanya menggunakan file pertama.";
       }
+
+      // v2.34: keyboard keys go to the digital pane first (scan if none).
+      (digitalPages.length ? digitalPane : scanPane).activate();
 
     } catch (error) {
       if (token !== selectionToken) return;
@@ -1350,8 +1272,67 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     void viewer.goToPage(pages[sequence - 1]);
   }
 
+  function selectedRowsFor(kind) {
+    const pageNumber = kind === "digital" ? activeDigitalPage : activeScanPage;
+    const page = resultVisible() ? getPageResult(pageNumber) : null;
+    return {
+      pageNumber,
+      tables: page ? collectSelectedTables({ tables: page.tables ?? [], pageNumber, selectionState: rowSelectionState }) : [],
+    };
+  }
+
+  /** "Salin > Baris terpilih" and "Ekspor > Excel baris terpilih" (v2.34). */
+  function refreshSelectionButtons(kind) {
+    const [copyButton, xlsxButton] = kind === "digital"
+      ? [digitalCopySelectedButton, digitalXlsxSelectedButton]
+      : [scanCopySelectedButton, scanXlsxSelectedButton];
+    const count = selectedRowsFor(kind).tables.reduce((sum, table) => sum + table.rows.length, 0);
+    copyButton.disabled = count === 0;
+    xlsxButton.disabled = count === 0;
+    copyButton.textContent = count ? `Baris terpilih (${count})` : "Baris terpilih";
+    xlsxButton.textContent = count ? `Excel baris terpilih (${count})` : "Excel baris terpilih";
+  }
+
+  function bindSelectedRowActions(kind) {
+    const [copyButton, xlsxButton, container, statusElement] = kind === "digital"
+      ? [digitalCopySelectedButton, digitalXlsxSelectedButton, digitalTableContainer, digitalStatus]
+      : [scanCopySelectedButton, scanXlsxSelectedButton, scanTableContainer, scanStatus];
+    container.addEventListener("docuflow:selection", () => refreshSelectionButtons(kind));
+    copyButton.addEventListener("click", async () => {
+      copyButton.closest("details")?.removeAttribute("open");
+      const { pageNumber, tables } = selectedRowsFor(kind);
+      if (!tables.length) return;
+      const count = tables.reduce((sum, table) => sum + table.rows.length, 0);
+      try {
+        await copyTablesToClipboard({ tables, sourceName: selectedFile?.name, pageNumber });
+        statusElement.textContent = `${count} baris terpilih dari halaman ${pageNumber} disalin.`;
+      } catch (error) {
+        statusElement.textContent = error?.message || "Baris gagal disalin.";
+      }
+    });
+    xlsxButton.addEventListener("click", () => {
+      xlsxButton.closest("details")?.removeAttribute("open");
+      const { pageNumber, tables } = selectedRowsFor(kind);
+      if (!tables.length) return;
+      const count = tables.reduce((sum, table) => sum + table.rows.length, 0);
+      try {
+        downloadTablesAsXlsx({
+          tables,
+          sourceName: selectedFile?.name,
+          pageNumber,
+          includeSourceColumns: false,
+          filename: `${(selectedFile?.name || "docuflow").replace(/\.(pdf|docx|png|jpe?g)$/i, "")}-halaman-${pageNumber}-baris-terpilih.xlsx`,
+        });
+        statusElement.textContent = `Excel ${count} baris terpilih dari halaman ${pageNumber} diunduh.`;
+      } catch (error) {
+        statusElement.textContent = error?.message || "Excel baris terpilih gagal dibuat.";
+      }
+    });
+  }
+
   function bindTableActions(copyButton, exportButton, xlsxButton, getPageNumber, label) {
     copyButton.addEventListener("click", async () => {
+      copyButton.closest("details")?.removeAttribute("open");
       const pageNumber = getPageNumber();
       const page = getPageResult(pageNumber);
       try {
@@ -1404,10 +1385,22 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     });
   }
 
+  /** A result opened from Riwayat keeps saving its edits to that entry. */
+  function keepHistoryEntry(id, result) {
+    const store = getHistoryStore();
+    const previous = historyId;
+    historyId = id;
+    store.track(id, result);
+    if (previous && previous !== id) void store.flushEdits().finally(() => store.untrack(previous));
+  }
+
   async function rememberInHistory(file, result) {
     try {
       const store = getHistoryStore();
-      if (historyId) store.untrack(historyId);
+      if (historyId) {
+        await store.flushEdits();
+        store.untrack(historyId);
+      }
       historyId = await store.saveExtraction({ file, result, source: "single" });
       if (historyId) store.track(historyId, result);
     } catch (error) {
@@ -1453,6 +1446,17 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
 
   bindTableActions(digitalCopyButton, digitalExportButton, digitalXlsxButton, () => activeDigitalPage, "digital");
   bindTableActions(scanCopyButton, scanExportButton, scanXlsxButton, () => activeScanPage, "scan");
+  bindSelectedRowActions("digital");
+  bindSelectedRowActions("scan");
+
+  const digitalPane = registerPane({
+    elements: () => [$('.preview-card[data-page-kind="digital"]'), $('.extraction-card[data-page-kind="digital"]')],
+    viewer: digitalViewer,
+  });
+  const scanPane = registerPane({
+    elements: () => [$('.preview-card[data-page-kind="scan"]'), $('.extraction-card[data-page-kind="scan"]')],
+    viewer: scanViewer,
+  });
 
   digitalPageInput.addEventListener("change", () => {
     handleSequenceInput({
@@ -1481,18 +1485,14 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     if (event.key === "Enter") scanPageInput.blur();
   });
 
-  digitalFitButton.addEventListener("click", () => {
-    void digitalViewer.setZoom(1);
-  });
-
-  scanFitButton.addEventListener("click", () => {
-    void scanViewer.setZoom(1);
-  });
 
   resetUi();
 
   return {
     handleFiles,
+    /** Show a Riwayat result exactly as Single PDF showed it (v2.35). */
+    openStored: ({ file, result, id, extractedLabel }) =>
+      handleFiles([file], { stored: { result, id, extractedLabel } }),
     clear,
     setPageFilter,
     getPageCount: () => allPages.length,

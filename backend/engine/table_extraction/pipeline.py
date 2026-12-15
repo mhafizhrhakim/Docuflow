@@ -31,6 +31,7 @@ from .consistency_checks import check_column_patterns, check_line_arithmetic, ch
 from .models import PageExtractionResult
 from .table_classifier import _looks_like_two_column_metadata_form
 from .structural_recognition import annotate_table_structure, build_document_header_regions
+from .signature_cells import mark_signature_cells
 from .smart_review import build_smart_review_summary
 from .table_titles import assign_table_titles
 from .native_cell_reconstruction import reconstruct_native_table_cells_from_spans
@@ -1504,6 +1505,8 @@ def run_page_extraction_pipeline(
             from .native_cell_reconstruction import attach_native_cell_geometry_from_words
             attach_native_cell_geometry_from_words(page, table)
             _attach_native_cell_evidence(page, table)
+        # v2.34: a signature column shows ✓ / empty instead of OCR letters.
+        mark_signature_cells(page, table, ocr_page=bool(getattr(page, "ocr_word_count", 0)))
         # Colored-ink review runs after each route has its best available cell
         # geometry. Native digital values are never rewritten by this pass.
         _annotate_colored_stamp_overlaps(page, table)
