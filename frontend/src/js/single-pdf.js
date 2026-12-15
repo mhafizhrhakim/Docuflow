@@ -58,7 +58,12 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   for (const kind of ["digital", "scan"]) {
     const panel = document.querySelector(`.extraction-card[data-page-kind="${kind}"]`);
     const actions = panel?.querySelector(".table-actions");
-    if (panel && actions) addTableMaximizeButton(panel, actions, { label: `tabel halaman ${kind === "scan" ? "scan" : "digital"}` });
+    if (panel && actions) {
+      addTableMaximizeButton(panel, actions, {
+        label: `tabel halaman ${kind === "scan" ? "scan" : "digital"}`,
+        companion: () => document.querySelector(`.preview-card[data-page-kind="${kind}"]`),
+      });
+    }
   }
   const digitalExportButton = $("#digital-export-button");
   const digitalXlsxButton = $("#digital-xlsx-button");

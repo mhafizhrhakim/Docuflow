@@ -983,20 +983,41 @@ button:disabled { opacity: .47; cursor: not-allowed !important; }
 #single-workflow[data-page-filter="digital"] .extraction-grid,
 #single-workflow[data-page-filter="scan"] .extraction-grid { grid-template-columns: minmax(0, 1fr); }
 
-/* v2.33: "Perbesar" — an extraction table panel lifted over the page. */
-body.has-maximized-table { overflow: hidden; }
-body.has-maximized-table::before { content: ""; position: fixed; inset: 0; z-index: 900; background: rgba(15, 23, 42, 0.55); }
+/* v2.33: "Perbesar" — the table panel opens as a popup over its own half of
+   the screen (digital/left card on the left, scan/right card on the right);
+   the other half stays uncovered so the PDF beside it can be read. */
 .extraction-card.is-maximized,
 .multi-card-extraction.is-maximized {
-  position: fixed; inset: 16px; z-index: 901;
+  position: fixed; top: 12px; bottom: 12px; z-index: 901;
+  width: calc(50vw - 18px); min-width: min(640px, calc(100vw - 24px));
   display: flex; flex-direction: column; min-height: 0;
-  background: #fff; border: 1px solid var(--line); border-radius: 12px;
-  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.35); overflow: hidden;
+  background: #fff; border: 1px solid #c9d5e6; border-radius: 12px;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28); overflow: hidden;
 }
+.is-maximized.is-popup-left { left: 12px; }
+.is-maximized.is-popup-right { right: 12px; }
+.multi-card-preview { display: contents; }
+body.has-table-popup-pair::before { content: ""; position: fixed; inset: 0; z-index: 900; background: rgba(15, 23, 42, 0.45); }
+.preview-card.is-companion-popup,
+.multi-card-preview.is-companion-popup {
+  position: fixed; top: 12px; bottom: 12px; z-index: 901;
+  width: calc(50vw - 18px);
+  display: flex; flex-direction: column; min-height: 0; gap: 0;
+  background: #fff; border: 1px solid #c9d5e6; border-radius: 12px;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.28); overflow: hidden;
+}
+.is-companion-popup.is-popup-left { left: 12px; }
+.is-companion-popup.is-popup-right { right: 12px; }
+.is-companion-popup .pdf-viewer-container,
+.is-companion-popup .multi-pdf-viewer-container { flex: 1 1 auto; height: auto; min-height: 0; }
 .is-maximized .data-table-wrap { flex: 1 1 auto; max-height: none; min-height: 0; }
 .is-maximized .data-table { font-size: 12px; }
 .is-maximized .data-table th { font-size: 11px; }
 .is-maximized .table-card-heading h2,
 .is-maximized .multi-card-extraction-heading h3 { font-size: 14px; }
-.table-maximize-button[aria-pressed="true"] { background: #172a4e; border-color: #172a4e; color: #fff; }
-@media (max-width: 620px) { .extraction-card.is-maximized, .multi-card-extraction.is-maximized { inset: 0; border-radius: 0; } }
+.table-maximize-button[aria-pressed="true"] { background: #eef3fb; }
+.table-popup-close { min-width: 34px; padding: 0 10px; font-size: 13px; }
+.table-popup-placeholder { border: 1px dashed #d6dfec; border-radius: 12px; background: #f8fafd; }
+@media (max-width: 1100px) {
+  .extraction-card.is-maximized, .multi-card-extraction.is-maximized { left: 8px; right: 8px; width: auto; min-width: 0; }
+}

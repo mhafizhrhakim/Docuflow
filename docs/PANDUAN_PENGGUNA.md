@@ -28,7 +28,7 @@ DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx)
 ## 4. Ekspor
 
 - **Salin**: tempel langsung ke Excel.
-- **⤢ Perbesar**: tampilkan tabel hasil ekstraksi memenuhi layar. Tekan lagi (⤡ Kecilkan) atau Esc untuk kembali.
+- **⤢ Perbesar**: buka tabel hasil ekstraksi sebagai popup di separuh layar, tabel digital di kiri dan tabel scan di kanan (di Multi-document: di sisi kartunya). Pratinjau PDF halaman itu ikut terbuka di separuh lainnya (tabel scan di kanan, PDF-nya di kiri, dan sebaliknya) supaya mudah dicocokkan. Di layar di bawah 1100 px hanya tabelnya yang terbuka. Tutup dengan ✕, ⤡ Kecilkan, atau Esc.
 - **Ekspor di atas tabel**: hanya halaman yang sedang dibuka. Pilihannya CSV, atau Excel yang mirip dokumen plus sheet data.
 - **Ekspor semua halaman** (Single PDF dan Riwayat): Excel dengan sheet *Daftar Isi* dan satu sheet per halaman. CSV berupa satu file per halaman, dikemas dalam ZIP.
 - **Ekspor hasil gabungan** (Multi-document): satu sheet per dokumen, dinamai sesuai nama file.

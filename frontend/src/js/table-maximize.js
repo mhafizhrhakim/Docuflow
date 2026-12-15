@@ -1,49 +1,121 @@
 /**
- * "Perbesar" toggle for an extraction-table panel (v2.33).
+ * "Perbesar" for an extraction-table panel (v2.33): a side popup.
  *
- * The panel is lifted over the page (position: fixed) so the table can use
- * the whole screen; Esc or the same button puts it back. Only one panel is
- * enlarged at a time. Pure DOM + CSS class, no Fullscreen API, so the export
- * menu and the cell editor keep working inside it.
+ * The panel opens as a popup over the half of the screen it belongs to: a
+ * panel on the left half (digital pages, left document card) fills the left
+ * half, one on the right half (scan pages, right card) the right half. A
+ * panel spanning the whole width opens on the right. The other half stays
+ * uncovered and usable, so the PDF beside it can be read and scrolled while
+ * checking the table. A placeholder keeps the page layout from jumping.
+ * Close with ✕, the same button, or Esc. One popup at a time.
+ *
+ * With a ``companion`` (the panel's PDF preview) the preview opens on the
+ * other half at the same time: scan table on the right, its scan preview on
+ * the left, and the other way round for digital pages. Below 1100 px there
+ * is no room for both halves; the table then opens alone, nearly full width.
  */
 
 let activePanel = null;
 
-function setState(panel, button, enlarged) {
-  panel.classList.toggle("is-maximized", enlarged);
-  button.setAttribute("aria-pressed", String(enlarged));
-  button.textContent = enlarged ? "⤡ Kecilkan" : "⤢ Perbesar";
-  button.title = enlarged ? "Kembalikan ukuran tabel (Esc)" : "Perbesar tabel memenuhi layar";
+function sideOf(panel) {
+  const rect = panel.getBoundingClientRect();
+  const viewport = window.innerWidth || document.documentElement.clientWidth || 0;
+  const centre = rect.left + rect.width / 2;
+  // A panel wider than ~70% of the screen sits in both halves: use the right.
+  if (rect.width > viewport * 0.7) return "right";
+  return centre < viewport / 2 ? "left" : "right";
 }
 
-export function addTableMaximizeButton(panel, actions, { label = "tabel" } = {}) {
+function setLabels(button, enlarged) {
+  button.setAttribute("aria-pressed", String(enlarged));
+  button.textContent = enlarged ? "⤡ Kecilkan" : "⤢ Perbesar";
+  button.title = enlarged ? "Tutup popup tabel (Esc)" : "Buka tabel sebagai popup di separuh layar";
+}
+
+const SIDE_BY_SIDE_MIN_WIDTH = 1100;
+
+function blockHeight(element) {
+  const rect = element.getBoundingClientRect();
+  if (rect.height > 0) return rect.height;
+  // display: contents wrappers have no box of their own: measure the children.
+  const boxes = Array.from(element.children).map((child) => child.getBoundingClientRect()).filter((box) => box.height > 0);
+  if (!boxes.length) return 0;
+  return Math.max(...boxes.map((box) => box.bottom)) - Math.min(...boxes.map((box) => box.top));
+}
+
+function lift(element, side, className) {
+  const placeholder = document.createElement("div");
+  placeholder.className = "table-popup-placeholder";
+  placeholder.style.height = `${Math.round(blockHeight(element))}px`;
+  element.after(placeholder);
+  element.classList.add(className, side === "left" ? "is-popup-left" : "is-popup-right");
+  return placeholder;
+}
+
+export function addTableMaximizeButton(panel, actions, { label = "tabel", companion = null } = {}) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "button button-small table-maximize-button";
   button.setAttribute("aria-label", `Perbesar ${label}`);
 
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.className = "button button-small table-popup-close";
+  closeButton.textContent = "✕";
+  closeButton.title = "Tutup popup (Esc)";
+  closeButton.setAttribute("aria-label", `Tutup popup ${label}`);
+  closeButton.hidden = true;
+
+  let placeholder = null;
+  let companionPlaceholder = null;
+  let liftedCompanion = null;
+
   const close = () => {
-    setState(panel, button, false);
-    if (activePanel?.panel === panel) {
-      activePanel = null;
-      document.body.classList.remove("has-maximized-table");
-    }
+    if (!panel.classList.contains("is-maximized")) return;
+    panel.classList.remove("is-maximized", "is-popup-left", "is-popup-right");
+    panel.removeAttribute("role");
+    panel.removeAttribute("aria-label");
+    placeholder?.remove();
+    placeholder = null;
+    liftedCompanion?.classList.remove("is-companion-popup", "is-popup-left", "is-popup-right");
+    liftedCompanion = null;
+    document.body.classList.remove("has-table-popup-pair");
+    companionPlaceholder?.remove();
+    companionPlaceholder = null;
+    closeButton.hidden = true;
+    setLabels(button, false);
+    if (activePanel?.panel === panel) activePanel = null;
+    button.focus({ preventScroll: true });
   };
+
   const open = () => {
     if (activePanel && activePanel.panel !== panel) activePanel.close();
-    setState(panel, button, true);
-    document.body.classList.add("has-maximized-table");
+    const side = sideOf(panel);
+    const preview = typeof companion === "function" ? companion() : companion;
+    const sideBySide = Boolean(preview) && !preview.closest("[hidden]")
+      && (window.innerWidth || 0) >= SIDE_BY_SIDE_MIN_WIDTH;
+    placeholder = lift(panel, side, "is-maximized");
+    if (sideBySide) {
+      companionPlaceholder = lift(preview, side === "left" ? "right" : "left", "is-companion-popup");
+      liftedCompanion = preview;
+      document.body.classList.add("has-table-popup-pair");
+    }
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", `Popup ${label}`);
+    closeButton.hidden = false;
+    setLabels(button, true);
     activePanel = { panel, close };
-    button.focus({ preventScroll: true });
+    closeButton.focus({ preventScroll: true });
   };
 
   button.addEventListener("click", () => {
     if (panel.classList.contains("is-maximized")) close();
     else open();
   });
-  setState(panel, button, false);
-  actions.append(button);
-  return { button, open, close };
+  closeButton.addEventListener("click", close);
+  setLabels(button, false);
+  actions.append(button, closeButton);
+  return { button, closeButton, open, close };
 }
 
 if (typeof document !== "undefined") {

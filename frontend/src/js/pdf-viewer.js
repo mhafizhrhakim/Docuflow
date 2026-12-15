@@ -459,6 +459,20 @@ export function createPdfViewer({
     return !highlightCanvas.hidden;
   }
 
+  // v2.33: re-fit the page when the preview panel changes size (opened as a
+  // popup beside an enlarged table, and back).
+  if (typeof ResizeObserver !== "undefined") {
+    let lastWidth = container.clientWidth;
+    let resizeTimer = null;
+    new ResizeObserver(() => {
+      const width = container.clientWidth;
+      if (!pdfDocument || Math.abs(width - lastWidth) < 8) return;
+      lastWidth = width;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => { void renderPage(); }, 120);
+    }).observe(container);
+  }
+
   return {
     loadFile,
     goToPage,

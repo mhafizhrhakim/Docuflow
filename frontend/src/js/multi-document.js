@@ -140,12 +140,16 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   csvButton.disabled = true;
   xlsxButton.disabled = true;
   extractionActions.append(searchLabel, copyButton, exportMenu);
-  addTableMaximizeButton(extractionSection, extractionActions, { label: `tabel ${file.name}` });
+  // The preview pieces share one wrapper (display: contents, so the card
+  // layout is unchanged) that opens beside the enlarged table.
+  const previewGroup = createElement("div", "multi-card-preview");
+  addTableMaximizeButton(extractionSection, extractionActions, { label: `tabel ${file.name}`, companion: previewGroup });
   const tableWrap = createElement("div", "data-table-wrap multi-data-table-wrap");
   const footer = createElement("div", "table-footnote", `Sumber: ${file.name} · halaman 1`);
   extractionSection.append(extractionHeader, extractionActions, tableWrap, footer);
 
-  article.append(header, toolbar, status, progressPanel, viewerContainer, extractionSection);
+  previewGroup.append(toolbar, status, progressPanel, viewerContainer);
+  article.append(header, previewGroup, extractionSection);
 
   showExtractionPending({
     container: tableWrap,
