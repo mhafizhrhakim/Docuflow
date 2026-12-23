@@ -6,7 +6,7 @@ const correctionLibraryUrl = new URL("../frontend/src/js/correction-library.js",
 const documentInputUrl = new URL("../frontend/src/js/document-input.js", import.meta.url).href;
 const toDataModuleUrl = (moduleSource) => `data:text/javascript;base64,${Buffer.from(moduleSource).toString("base64")}`;
 const source = await readFile(new URL("../frontend/src/js/extraction-table.js", import.meta.url), "utf8");
-const extractionSource = source.replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl));
+const extractionSource = source.replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl)).replaceAll('"./table-edit.js"', JSON.stringify(new URL("../frontend/src/js/table-edit.js", import.meta.url).href)).replaceAll('"./table-edit-menu.js"', JSON.stringify(new URL("../frontend/src/js/table-edit-menu.js", import.meta.url).href));
 const extractionTable = await import(toDataModuleUrl(extractionSource));
 const {
   filterTableRows,
@@ -33,7 +33,7 @@ const progressSource = await readFile(new URL("../frontend/src/js/progress.js", 
 const progressModule = await import(`data:text/javascript;base64,${Buffer.from(progressSource).toString("base64")}`);
 const apiSource = await readFile(new URL("../frontend/src/js/api.js", import.meta.url), "utf8");
 const apiSourceResolved = apiSource
-  .replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl))
+  .replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl)).replaceAll('"./table-edit.js"', JSON.stringify(new URL("../frontend/src/js/table-edit.js", import.meta.url).href)).replaceAll('"./table-edit-menu.js"', JSON.stringify(new URL("../frontend/src/js/table-edit-menu.js", import.meta.url).href))
   .replaceAll('"./document-input.js"', JSON.stringify(documentInputUrl));
 const apiModule = await import(toDataModuleUrl(apiSourceResolved));
 const concurrencySource = await readFile(new URL("../frontend/src/js/concurrency.js", import.meta.url), "utf8");

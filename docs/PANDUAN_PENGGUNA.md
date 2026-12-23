@@ -30,6 +30,44 @@ DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx)
 - Angka tidak pernah disarankan, karena selisih angka bisa menjadi temuan audit. Angka tetap dicek lewat tanda kuning. Tidak ada kata yang diganti sebelum *Ganti* dipilih. Penggantian yang sudah disetujui diingat browser ini untuk dokumen berikutnya di kolom yang sama.
 - Koreksi dan nama tabel ikut tersimpan di ekspor dan Riwayat.
 
+### Mengubah susunan tabel
+
+Kalau kolom atau baris tabel tidak pas dengan dokumen, perbaiki susunannya langsung di tabel. Klik kanan sel yang bermasalah (atau arahkan kursor ke sel lalu klik tombol ⋯ di pojoknya). Menu yang muncul berisi:
+
+- **Baris**: sisipkan baris di atas atau di bawah, gabungkan dengan baris di atas (untuk keterangan yang terpotong ke baris baru), pisahkan baris (kalau dua baris terbaca menjadi satu sel berisi dua baris teks), atau hapus baris.
+- **Kolom**: sisipkan kolom di kiri atau di kanan, atau hapus kolom.
+- **Header**: jadikan baris ini header, jadikan header kembali baris data, atau tambah baris header kosong.
+- **Rapikan isi**: *Pisahkan isi kolom…* memecah satu kolom menjadi dua, misalnya "2 sets" menjadi "2" dan "sets". Pilih titik pisahnya, lihat contohnya, beri nama kolom kalau perlu, lalu klik *Pisahkan kolom*. *Gabung dengan kolom kanan* menyatukan dua kolom. *Geser sel ke kanan/kiri* memindahkan isi sel yang masuk ke kolom sebelahnya.
+- **Tabel**: *Ambil ulang tabel ini dari PDF* (lihat di bawah), atau hapus tabel yang sebenarnya bukan tabel.
+
+Setelah tabel diubah, muncul label *Diubah manual* di judul tabel, dan sel yang diubah diberi segitiga biru kecil di pojok kanan atas. Klik *↶ Urungkan* atau tekan Ctrl+Z untuk membatalkan langkah terakhir, *↷ Ulangi* atau Ctrl+Y untuk mengulanginya, dan *Kembalikan ke hasil asli* untuk membuang semua perubahan di tabel itu. Susunan baru ikut ke Salin, ekspor, dan Riwayat.
+
+### Pilih area tabel
+
+Dipakai kalau tabel tidak terdeteksi sama sekali, atau terdeteksi tapi kolomnya berantakan.
+
+1. Klik **⬚ Pilih area tabel** di toolbar pratinjau (atau tombol *Pilih area tabel di PDF* di pesan "Tidak ada tabel terdeteksi").
+2. Tarik kotak di sekeliling tabel pada pratinjau. Garis biru putus-putus adalah batas kolom yang diusulkan.
+3. Geser garis biru kalau batas kolomnya kurang pas. Klik dua kali di dalam kotak untuk menambah garis, atau tarik garis keluar kotak untuk menghapusnya. Kotak juga bisa digeser dan diubah ukurannya lewat titik di sisinya.
+4. Hasilnya langsung terlihat di panel tabel. Centang *Baris pertama jadi header* kalau baris teratas berisi judul kolom.
+5. Klik **Ambil tabel**. Tabel ditambahkan ke halaman itu dan bisa dirapikan lagi lewat menu klik kanan. Klik *Batal* atau tekan Esc untuk keluar tanpa menyimpan.
+
+Kalau kotak yang ditarik dari toolbar menimpa tabel yang sudah terdeteksi, muncul label *⚠ Kotak ini menimpa Tabel N* dan garis kolomnya langsung mengikuti kolom tabel itu. Tombolnya jadi dua: **Ganti Tabel N** mengganti tabel lama dengan hasil baru, dan **Tambah sebagai tabel baru** menyimpan keduanya. Pilih *Ganti* supaya isi tabel tidak dobel di Excel.
+
+### Ambil ulang tabel yang salah
+
+Dipakai kalau tabel sudah terdeteksi tapi kolomnya tergabung, ada yang hilang, atau bergeser.
+
+1. Klik kanan sel mana saja di tabel itu, lalu pilih **↻ Ambil ulang tabel ini dari PDF**.
+2. Kotak langsung terpasang di posisi tabel itu pada pratinjau, dan garis kolomnya mengikuti kolom tabel lama. Simbol mata uang yang terpisah (misalnya "¥") tetap ikut angka di kanannya.
+3. Geser garis yang salah, klik dua kali di dalam kotak untuk menambah garis yang kurang, atau tarik garis keluar kotak untuk menghapusnya. Hasilnya langsung terlihat di panel tabel dengan judul *Pengganti Tabel N*.
+4. Klik **Ganti Tabel N**. Tabel lama diganti di tempat yang sama, jadi nomornya tidak berubah dan tidak ada data dobel. Judul kolom tabel lama ikut dipakai kalau jumlah kolomnya sama.
+5. Kalau hasilnya salah, klik *Urungkan* di notifikasi, tekan Ctrl+Z, atau klik *Kembalikan ke hasil asli* di judul tabel.
+
+Kalau tabel lama sudah pernah diubah manual, aplikasi bertanya dulu sebelum mengganti, karena perubahan itu ikut terganti. Pilihannya *Batal*, *Tambah sebagai tabel baru*, atau *Ganti Tabel N*.
+
+Tabel dari area pilihan disusun dari teks yang sudah dibaca, jadi tidak ada OCR ulang. Sel yang dibaca OCR dengan yakin rendah tetap diberi tanda kuning, sama seperti tabel hasil deteksi, jadi cocokkan sel itu dengan PDF-nya. Hasil yang dibuka dari Riwayat versi lama (sebelum v2.39) belum menyimpan teks OCR beserta tingkat keyakinannya, jadi PDF perlu diekstrak ulang dulu supaya fitur ini lengkap.
+
 ## 4. Salin dan ekspor
 
 - **Salin ▾**: pilih *Semua tabel di halaman ini* atau *Baris terpilih* (centang barisnya dulu), lalu tempel langsung di Excel.

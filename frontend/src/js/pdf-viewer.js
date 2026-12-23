@@ -45,6 +45,7 @@ export function createPdfViewer({
   let sourceHighlight = null;
   let lastViewport = null;
   let lastPageHeight = 0;
+  let lastPageWidth = 0;
   let lastOutputScale = 1;
   // Zoom and CSS size the canvas bitmap was last drawn at; a gesture stretches
   // that bitmap at once and the sharp re-render follows when it settles.
@@ -59,11 +60,25 @@ export function createPdfViewer({
   container.append(highlightCanvas);
   container.classList.add("pdf-pan-surface");
 
+  // v2.38 "Pilih area tabel": a layer over the page that holds the box and the
+  // column guides. Positions are kept in page coordinates (points, top-left
+  // origin, like the backend) and drawn as percentages of the page, so they
+  // follow zoom without being recomputed.
+  const areaLayer = document.createElement("div");
+  areaLayer.className = "pdf-area-layer";
+  areaLayer.hidden = true;
+  container.append(areaLayer);
+  let area = null;
+
   function placeHighlightOverlay() {
     highlightCanvas.style.width = canvas.style.width || "0px";
     highlightCanvas.style.height = canvas.style.height || "0px";
     highlightCanvas.style.left = `${canvas.offsetLeft}px`;
     highlightCanvas.style.top = `${canvas.offsetTop}px`;
+    areaLayer.style.width = canvas.style.width || "0px";
+    areaLayer.style.height = canvas.style.height || "0px";
+    areaLayer.style.left = `${canvas.offsetLeft}px`;
+    areaLayer.style.top = `${canvas.offsetTop}px`;
   }
 
   function drawSourceHighlight() {
@@ -229,10 +244,12 @@ export function createPdfViewer({
       canvas.style.height = `${renderedCssHeight}px`;
       lastViewport = viewport;
       lastPageHeight = baseViewport.height;
+      lastPageWidth = baseViewport.width;
       lastOutputScale = outputScale;
       if (resetScroll) container.scrollTop = 0;
 
       drawSourceHighlight();
+      drawArea();
 
       notifyPageChange();
       notifyZoomChange();
@@ -503,6 +520,7 @@ export function createPdfViewer({
     highlightCanvas.width = 0;
     highlightCanvas.height = 0;
     highlightCanvas.hidden = true;
+    stopAreaSelection();
 
     if (pageLabel) {
       pageLabel.textContent = "Page 1 of 1";
@@ -635,6 +653,327 @@ export function createPdfViewer({
   container.addEventListener("pointercancel", endPointer);
   container.addEventListener("lostpointercapture", endPointer);
 
+  // ---- v2.38 area selection -------------------------------------------------
+
+  const AREA_HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+  const MIN_AREA_PX = 8;
+
+  /** Page point (points, top-left origin) to a 0..1 position on the page. */
+  function pageToFraction(x, y) {
+    if (!lastViewport) return [0, 0];
+    const [vx, vy] = lastViewport.convertToViewportPoint(x, lastPageHeight - y);
+    return [vx / lastViewport.width, vy / lastViewport.height];
+  }
+
+  /** 0..1 position on the page to a page point (points, top-left origin). */
+  function fractionToPage(fx, fy) {
+    if (!lastViewport) return [0, 0];
+    const [px, py] = lastViewport.convertToPdfPoint(fx * lastViewport.width, fy * lastViewport.height);
+    return [px, lastPageHeight - py];
+  }
+
+  function eventToPage(event) {
+    const box = areaLayer.getBoundingClientRect();
+    const fx = Math.max(0, Math.min(1, (event.clientX - box.left) / Math.max(1, box.width)));
+    const fy = Math.max(0, Math.min(1, (event.clientY - box.top) / Math.max(1, box.height)));
+    return fractionToPage(fx, fy);
+  }
+
+  function pointsPerPixel() {
+    const box = areaLayer.getBoundingClientRect();
+    return box.width > 0 && lastPageWidth > 0 ? lastPageWidth / box.width : 1;
+  }
+
+  function normalizedBox(x0, y0, x1, y1) {
+    return [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)];
+  }
+
+  function areaSnapshot() {
+    if (!area) return null;
+    return {
+      pageNumber: area.pageNumber,
+      bbox: area.bbox ? [...area.bbox] : null,
+      columns: [...area.columns],
+    };
+  }
+
+  function notifyArea(reason) {
+    if (!area) return;
+    area.onChange?.({ ...areaSnapshot(), reason });
+  }
+
+  function makeAreaElement(className, data = {}) {
+    const element = document.createElement("div");
+    element.className = className;
+    Object.entries(data).forEach(([key, value]) => { element.dataset[key] = String(value); });
+    return element;
+  }
+
+  function drawArea() {
+    areaLayer.replaceChildren();
+    const visible = Boolean(area && lastViewport && area.pageNumber === currentPage && !canvas.hidden);
+    areaLayer.hidden = !visible;
+    container.classList.toggle("is-area-mode", Boolean(area));
+    if (!visible) return;
+    placeHighlightOverlay();
+    if (!area.bbox) {
+      const hint = makeAreaElement("pdf-area-hint");
+      hint.textContent = "Tarik kotak di sekeliling tabel";
+      areaLayer.append(hint);
+      return;
+    }
+    const [x0, y0, x1, y1] = area.bbox;
+    const [fa, fb] = pageToFraction(x0, y0);
+    const [fc, fd] = pageToFraction(x1, y1);
+    const left = Math.min(fa, fc);
+    const top = Math.min(fb, fd);
+    const width = Math.abs(fc - fa);
+    const height = Math.abs(fd - fb);
+    const box = makeAreaElement("pdf-area-box", { areaPart: "box" });
+    Object.assign(box.style, {
+      left: `${left * 100}%`,
+      top: `${top * 100}%`,
+      width: `${width * 100}%`,
+      height: `${height * 100}%`,
+    });
+    box.title = "Geser untuk memindahkan kotak. Klik dua kali untuk menambah garis kolom.";
+    AREA_HANDLES.forEach((handle) => {
+      const knob = makeAreaElement(`pdf-area-handle is-${handle}`, { areaPart: "handle", handle });
+      knob.title = "Tarik untuk mengubah ukuran kotak";
+      box.append(knob);
+    });
+    areaLayer.append(box);
+    const middle = (y0 + y1) / 2;
+    area.columns.forEach((x, index) => {
+      const [fx] = pageToFraction(x, middle);
+      const guide = makeAreaElement(`pdf-area-guide${area.columnsTouched ? "" : " is-suggested"}`, { areaPart: "guide", guide: index });
+      Object.assign(guide.style, { left: `${fx * 100}%`, top: `${top * 100}%`, height: `${height * 100}%` });
+      guide.title = "Geser untuk mengatur batas kolom. Tarik keluar kotak untuk menghapus garis.";
+      const knob = makeAreaElement("pdf-area-guide-knob", { areaPart: "guide", guide: index });
+      guide.append(knob);
+      areaLayer.append(guide);
+    });
+  }
+
+  function onAreaPointerDown(event) {
+    if (!area || event.button > 0 || !lastViewport) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const point = eventToPage(event);
+    const part = event.target?.dataset?.areaPart;
+    let drag;
+    if (part === "handle" && area.bbox) {
+      drag = { kind: "resize", handle: event.target.dataset.handle, start: point, bbox: [...area.bbox] };
+    } else if (part === "guide" && area.bbox) {
+      drag = { kind: "guide", index: Number(event.target.dataset.guide), start: point };
+    } else if (part === "box" && area.bbox) {
+      drag = { kind: "move", start: point, bbox: [...area.bbox], columns: [...area.columns] };
+    } else {
+      drag = { kind: "draw", start: point, previous: area.bbox ? [...area.bbox] : null, previousColumns: [...area.columns] };
+    }
+    drag.id = event.pointerId;
+    drag.clientX = event.clientX;
+    drag.clientY = event.clientY;
+    area.drag = drag;
+    areaLayer.setPointerCapture?.(event.pointerId);
+  }
+
+  function onAreaPointerMove(event) {
+    const drag = area?.drag;
+    if (!drag || event.pointerId !== drag.id) return;
+    event.preventDefault();
+    const [x, y] = eventToPage(event);
+    const [sx, sy] = drag.start;
+    if (drag.kind === "draw") {
+      area.bbox = normalizedBox(sx, sy, x, y);
+      area.columns = [];
+      area.columnsTouched = false;
+    } else if (drag.kind === "move") {
+      const [bx0, by0, bx1, by1] = drag.bbox;
+      const dx = Math.max(-bx0, Math.min(lastPageWidth - bx1, x - sx));
+      const dy = Math.max(-by0, Math.min(lastPageHeight - by1, y - sy));
+      area.bbox = [bx0 + dx, by0 + dy, bx1 + dx, by1 + dy];
+      area.columns = drag.columns.map((value) => value + dx);
+    } else if (drag.kind === "resize") {
+      let [bx0, by0, bx1, by1] = drag.bbox;
+      if (drag.handle.includes("w")) bx0 = x;
+      if (drag.handle.includes("e")) bx1 = x;
+      if (drag.handle.includes("n")) by0 = y;
+      if (drag.handle.includes("s")) by1 = y;
+      area.bbox = normalizedBox(bx0, by0, bx1, by1);
+    } else if (drag.kind === "guide") {
+      area.columns[drag.index] = x;
+      area.columnsTouched = true;
+      drag.outside = area.bbox && (x < area.bbox[0] - 2 || x > area.bbox[2] + 2
+        || y < area.bbox[1] - 18 * pointsPerPixel() || y > area.bbox[3] + 18 * pointsPerPixel());
+    }
+    drawArea();
+    if (drag.kind === "guide") {
+      areaLayer.querySelectorAll(".pdf-area-guide")[drag.index]?.classList.toggle("is-removing", Boolean(drag.outside));
+    }
+  }
+
+  function onAreaPointerUp(event) {
+    const drag = area?.drag;
+    if (!drag || event.pointerId !== drag.id) return;
+    area.drag = null;
+    const moved = Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY);
+    if (drag.kind === "draw") {
+      const box = areaLayer.getBoundingClientRect();
+      const [fa, fb] = area.bbox ? pageToFraction(area.bbox[0], area.bbox[1]) : [0, 0];
+      const [fc, fd] = area.bbox ? pageToFraction(area.bbox[2], area.bbox[3]) : [0, 0];
+      const tooSmall = !area.bbox || Math.abs(fc - fa) * box.width < MIN_AREA_PX || Math.abs(fd - fb) * box.height < MIN_AREA_PX;
+      if (tooSmall) {
+        area.bbox = drag.previous;
+        area.columns = drag.previousColumns;
+        drawArea();
+        return;
+      }
+    }
+    if (moved < 2 && drag.kind !== "draw") return;
+    if (area.bbox) {
+      const [bx0, , bx1] = area.bbox;
+      area.columns = area.columns
+        .map((value, index) => (drag.kind === "guide" && index === drag.index && drag.outside ? null : value))
+        .filter((value) => value !== null && value > bx0 + 1 && value < bx1 - 1)
+        .sort((a, b) => a - b);
+    }
+    drawArea();
+    notifyArea(drag.kind === "guide" ? "columns" : "box");
+  }
+
+  function onAreaDoubleClick(event) {
+    if (!area?.bbox || event.target?.dataset?.areaPart === "handle") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const [x, y] = eventToPage(event);
+    const [bx0, by0, bx1, by1] = area.bbox;
+    if (x <= bx0 + 1 || x >= bx1 - 1 || y < by0 || y > by1) return;
+    if (area.columns.some((value) => Math.abs(value - x) < 3)) return;
+    area.columns = [...area.columns, x].sort((a, b) => a - b);
+    area.columnsTouched = true;
+    drawArea();
+    notifyArea("columns");
+  }
+
+  areaLayer.addEventListener("pointerdown", onAreaPointerDown);
+  areaLayer.addEventListener("pointermove", onAreaPointerMove);
+  areaLayer.addEventListener("pointerup", onAreaPointerUp);
+  areaLayer.addEventListener("pointercancel", onAreaPointerUp);
+  areaLayer.addEventListener("dblclick", onAreaDoubleClick);
+
+  /** Start "Pilih area tabel" on the page shown now. */
+  function startAreaSelection({ onChange = null } = {}) {
+    if (!pdfDocument) return false;
+    area = { pageNumber: currentPage, bbox: null, columns: [], columnsTouched: false, onChange, drag: null };
+    drawArea();
+    return true;
+  }
+
+  /** Show column guides the server suggested; they stay "suggested" until moved. */
+  function setAreaColumns(columns = [], { touched = false } = {}) {
+    if (!area?.bbox) return;
+    const [bx0, , bx1] = area.bbox;
+    area.columns = (Array.isArray(columns) ? columns : [])
+      .map(Number)
+      .filter((value) => Number.isFinite(value) && value > bx0 && value < bx1)
+      .sort((a, b) => a - b);
+    area.columnsTouched = Boolean(touched);
+    drawArea();
+  }
+
+  /** Bring the box into view without changing the zoom. */
+  function revealArea() {
+    if (!area?.bbox || !lastViewport || area.pageNumber !== currentPage) return;
+    const [x0, y0, x1, y1] = area.bbox;
+    const rect = lastViewport.convertToViewportRectangle([x0, lastPageHeight - y1, x1, lastPageHeight - y0]);
+    const stretch = renderedZoom ? zoomLevel / renderedZoom : 1;
+    const left = canvas.offsetLeft + Math.min(rect[0], rect[2]) * stretch;
+    const right = canvas.offsetLeft + Math.max(rect[0], rect[2]) * stretch;
+    const top = canvas.offsetTop + Math.min(rect[1], rect[3]) * stretch;
+    const bottom = canvas.offsetTop + Math.max(rect[1], rect[3]) * stretch;
+    const margin = 40;
+    const wide = right - left > container.clientWidth - 2 * margin;
+    container.scrollLeft = wide ? left - margin : (left + right) / 2 - container.clientWidth / 2;
+    container.scrollTop = bottom - top > container.clientHeight - 2 * margin
+      ? top - margin
+      : (top + bottom) / 2 - container.clientHeight / 2;
+  }
+
+  /**
+   * v2.39 "Ambil ulang": put a box and column lines on the page, as if the
+   * user had drawn them (the lines count as set by the user).
+   */
+  function setAreaSelection({ bbox, columns = [] } = {}) {
+    if (!area || !Array.isArray(bbox) || bbox.length < 4) return false;
+    const values = bbox.slice(0, 4).map(Number);
+    if (!values.every(Number.isFinite)) return false;
+    const [x0, y0, x1, y1] = normalizedBox(...values);
+    area.bbox = [Math.max(0, x0), Math.max(0, y0), Math.min(lastPageWidth || x1, x1), Math.min(lastPageHeight || y1, y1)];
+    area.columns = (Array.isArray(columns) ? columns : [])
+      .map(Number)
+      .filter((value) => Number.isFinite(value) && value > area.bbox[0] + 1 && value < area.bbox[2] - 1)
+      .sort((a, b) => a - b);
+    area.columnsTouched = true;
+    drawArea();
+    revealArea();
+    return true;
+  }
+
+  function stopAreaSelection() {
+    area = null;
+    areaLayer.replaceChildren();
+    areaLayer.hidden = true;
+    container.classList.remove("is-area-mode");
+  }
+
+  /**
+   * Words of the PDF text layer of a page, in page points with a top-left
+   * origin (the same frame the backend uses), for digital pages.
+   */
+  async function getPageTextWords(pageNumber = currentPage) {
+    if (!pdfDocument) return [];
+    const page = await pdfDocument.getPage(pageNumber);
+    const viewport = page.getViewport({ scale: 1 });
+    const pageHeight = viewport.height;
+    const content = await page.getTextContent();
+    const words = [];
+    for (const item of content.items ?? []) {
+      const text = String(item?.str ?? "");
+      if (!text.trim() || !Array.isArray(item.transform)) continue;
+      const [a, b, c, d, e, f] = item.transform;
+      // Only horizontal text has a meaningful column position.
+      if (Math.abs(b) > Math.abs(a) * 0.2) continue;
+      const fontHeight = Math.hypot(c, d) || Number(item.height) || 0;
+      const width = Number(item.width) || 0;
+      if (fontHeight <= 0 || width <= 0) continue;
+      // A space is narrower than an average letter (about a quarter of the
+      // font size); spreading the width evenly would make the gap inside
+      // "USD 41.00" look like a column gap.
+      const spaces = (text.match(/\s/g) ?? []).length;
+      const spaceWidth = Math.min(fontHeight * 0.28, width / text.length);
+      const charWidth = (width - spaces * spaceWidth) / Math.max(1, text.length - spaces);
+      const top = pageHeight - (f + fontHeight * 0.85);
+      const bottom = pageHeight - (f - fontHeight * 0.2);
+      let cursor = e;
+      let word = "";
+      let wordStart = e;
+      for (const char of text) {
+        if (/\s/.test(char)) {
+          if (word) words.push([word, wordStart, top, cursor, bottom]);
+          word = "";
+          cursor += spaceWidth;
+        } else {
+          if (!word) wordStart = cursor;
+          word += char;
+          cursor += charWidth;
+        }
+      }
+      if (word) words.push([word, wordStart, top, cursor, bottom]);
+    }
+    return words;
+  }
+
   /** Mark a source area and bring it into view; the zoom never changes. */
   async function highlightSource({ pageNumber, bbox } = {}) {
     const page = Number(pageNumber);
@@ -686,6 +1025,13 @@ export function createPdfViewer({
     loadFile,
     goToPage,
     highlightSource,
+    startAreaSelection,
+    setAreaColumns,
+    setAreaSelection,
+    stopAreaSelection,
+    getAreaSelection: areaSnapshot,
+    isAreaSelecting: () => Boolean(area),
+    getPageTextWords,
     goPrevious,
     goNext,
     goFirst,

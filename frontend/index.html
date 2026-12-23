@@ -161,6 +161,17 @@
                 <span class="toolbar-spacer"></span>
 
                 <button
+                  id="pdf-area-button"
+                  class="toolbar-button toolbar-text-button toolbar-area-button"
+                  type="button"
+                  disabled
+                  aria-pressed="false"
+                  title="Tarik kotak di sekeliling tabel yang tidak terdeteksi atau terbaca salah"
+                >
+                  ⬚ Pilih area tabel
+                </button>
+
+                <button
                   id="pdf-zoom-out"
                   class="toolbar-button zoom-button"
                   type="button"
@@ -286,6 +297,17 @@
                 </button>
 
                 <span class="toolbar-spacer"></span>
+
+                <button
+                  id="scan-pdf-area-button"
+                  class="toolbar-button toolbar-text-button toolbar-area-button"
+                  type="button"
+                  disabled
+                  aria-pressed="false"
+                  title="Tarik kotak di sekeliling tabel yang tidak terdeteksi atau terbaca salah"
+                >
+                  ⬚ Pilih area tabel
+                </button>
 
                 <button
                   id="scan-pdf-zoom-out"
@@ -626,6 +648,12 @@
               <li>Kata yang disarankan bergaris bawah ungu putus-putus. Klik kata itu untuk <i>Ganti</i>, <i>Ganti semua</i>, atau <i>Abaikan</i>. Di daftar Saran, <i>Lihat</i> membuka sel berikutnya dan menyorot asalnya di PDF.</li>
               <li>Angka tidak pernah disarankan karena selisih angka bisa menjadi temuan audit. Tidak ada kata yang diganti sebelum <i>Ganti</i> dipilih. Penggantian yang disetujui diingat untuk dokumen berikutnya di kolom yang sama.</li>
               <li>Koreksi dan nama tabel ikut tersimpan di ekspor dan Riwayat.</li>
+              <li><b>Mengubah susunan tabel</b>: klik kanan sel (atau tombol ⋯ di pojok sel) untuk menyisipkan atau menghapus baris dan kolom, menjadikan baris sebagai header, memisah isi kolom (misalnya "2 sets" menjadi "2" dan "sets"), menggabung kolom, menggeser sel yang meleset, serta memisah atau menggabung baris.</li>
+              <li>Sel yang diubah diberi segitiga biru. <i>↶ Urungkan</i> atau Ctrl+Z membatalkan langkah terakhir, <i>↷ Ulangi</i> atau Ctrl+Y mengulanginya, dan <i>Kembalikan ke hasil asli</i> membuang semua perubahan di tabel itu.</li>
+              <li><b>Pilih area tabel</b>: untuk tabel yang tidak terdeteksi atau kolomnya berantakan. Klik <i>⬚ Pilih area tabel</i> di toolbar pratinjau, tarik kotak di sekeliling tabel, geser garis biru untuk mengatur batas kolom (klik dua kali di dalam kotak untuk menambah garis, tarik keluar kotak untuk menghapus), lalu klik <i>Ambil tabel</i>. Esc untuk batal.</li>
+              <li>Kalau kotaknya menimpa tabel yang sudah terdeteksi, muncul <i>⚠ Kotak ini menimpa Tabel N</i> dan dua tombol: <i>Ganti Tabel N</i> (tabel lama diganti, tidak ada data dobel) atau <i>Tambah sebagai tabel baru</i>.</li>
+              <li><b>Ambil ulang tabel yang salah</b>: klik kanan sel di tabel itu, pilih <i>↻ Ambil ulang tabel ini dari PDF</i>. Kotak dan garis kolom langsung terpasang dari tabel lama; geser garis yang salah lalu klik <i>Ganti Tabel N</i>. Kalau tabel lama sudah pernah diubah manual, aplikasi bertanya dulu. Penggantian bisa diurungkan dengan Ctrl+Z atau <i>Kembalikan ke hasil asli</i>.</li>
+              <li>Tabel dari area pilihan tidak memakai OCR ulang. Sel yang dibaca OCR dengan yakin rendah tetap ditandai kuning, jadi cocokkan dengan PDF-nya.</li>
             </ul>
           </section>
           <section>

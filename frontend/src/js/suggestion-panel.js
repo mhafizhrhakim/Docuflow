@@ -15,6 +15,7 @@ import {
   suggestionCellValue,
 } from "./document-suggestions.js";
 import { applyOcrCorrectionSuggestion, notifyTableEdited } from "./extraction-table.js";
+import { markCellEdited, recordEdit, snapshotTable } from "./table-edit.js";
 import { getAcceptedCorrectionRules, recordCorrectionDecision } from "./correction-library.js";
 
 const PUNCTUATION_NAMES = {
@@ -267,6 +268,13 @@ export function createSuggestionPanel({
       .filter((occurrence) => occurrences.some((item) => sameOccurrence(item, occurrence)))
       .sort((left, right) => right.start - left.start);
     let applied = 0;
+    // v2.38: a replacement is an edit like any other: undoable per table and
+    // marked on the cell.
+    const before = new Map();
+    const changed = new Map();
+    wanted.forEach((occurrence) => {
+      if (!before.has(occurrence.table)) before.set(occurrence.table, snapshotTable(occurrence.table));
+    });
     wanted.forEach((occurrence) => {
       const value = suggestionCellValue(occurrence.table, occurrence.rowIndex, occurrence.columnIndex);
       if (value.slice(occurrence.start, occurrence.end) !== occurrence.original) return;
@@ -275,9 +283,17 @@ export function createSuggestionPanel({
         { row_index: occurrence.rowIndex, column_index: occurrence.columnIndex, raw_value: value },
         { start: occurrence.start, end: occurrence.end, original: occurrence.original, suggestion: occurrence.suggestion, basis: live.basis },
       );
-      if (outcome.applied) applied += 1;
+      if (outcome.applied) {
+        applied += 1;
+        if (!changed.has(occurrence.table)) changed.set(occurrence.table, []);
+        changed.get(occurrence.table).push([occurrence.rowIndex, occurrence.columnIndex]);
+      }
     });
     if (!applied) return;
+    changed.forEach((cells, table) => {
+      recordEdit(table, before.get(table));
+      cells.forEach(([row, column]) => markCellEdited(table, row, column));
+    });
     afterChange();
     if (live.basis === "document" && isWord(live.original)) {
       // Remember it: the same misreading in this column of a later document is

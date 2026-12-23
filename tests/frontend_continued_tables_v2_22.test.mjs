@@ -4,7 +4,7 @@ import test from "node:test";
 
 const correctionLibraryUrl = new URL("../frontend/src/js/correction-library.js", import.meta.url).href;
 const source = await readFile(new URL("../frontend/src/js/extraction-table.js", import.meta.url), "utf8");
-const resolved = source.replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl));
+const resolved = source.replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl)).replaceAll('"./table-edit.js"', JSON.stringify(new URL("../frontend/src/js/table-edit.js", import.meta.url).href)).replaceAll('"./table-edit-menu.js"', JSON.stringify(new URL("../frontend/src/js/table-edit-menu.js", import.meta.url).href));
 const { buildExportBook, continuationText } = await import(`data:text/javascript;base64,${Buffer.from(resolved).toString("base64")}`);
 
 const headers = ["Line No.", "Item", "Qty"];

@@ -528,6 +528,34 @@ def _extract_ocr_rows_by_dynamic_identifier_anchors(
 
 
 
+_LEADING_ROW_NUMBER = re.compile(r"^\(?\d{1,3}[.)]?$")
+
+
+def _leading_row_number_word(line: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the line's first word when it is a short item number.
+
+    The number must come first on the line and be followed, after a clear
+    gap, by text with letters; "2 sets" or "12.75 Bar" therefore never count.
+    """
+    words = sorted(
+        (word for run in line.get("runs", []) for word in run.get("words", [])),
+        key=lambda word: float(word.get("x0", 0.0)),
+    )
+    if len(words) < 2:
+        return None
+    first, following = words[0], words[1]
+    if not _LEADING_ROW_NUMBER.match(str(first.get("text", "")).strip()):
+        return None
+    try:
+        gap = float(following["x0"]) - float(first["x1"])
+        height = max(1.0, float(first["y1"]) - float(first["y0"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if gap < 1.5 * height or not re.search(r"[A-Za-zÀ-ž]{2,}", str(following.get("text", ""))):
+        return None
+    return first
+
+
 def _extract_ocr_rows_by_repeated_numeric_lanes(
     page: Any,
     visual_lines: list[dict[str, Any]],
@@ -547,7 +575,15 @@ def _extract_ocr_rows_by_repeated_numeric_lanes(
         if y <= after_y:
             continue
         words = [word for run in line.get("runs", []) for word in run.get("words", [])]
-        numeric_words = [word for word in words if _is_numeric_token(str(word.get("text", "")))]
+        # A short integer printed before the description ("1", "2.", "3)")
+        # is the row's item number, not one of the value lanes. Counting it
+        # as a value put it left of the description, so the whole row was
+        # dropped (v2.38).
+        row_number_word = _leading_row_number_word(line)
+        numeric_words = [
+            word for word in words
+            if word is not row_number_word and _is_numeric_token(str(word.get("text", "")))
+        ]
         if len(numeric_words) < 3:
             continue
         numeric_left = min(float(word["x0"]) for word in numeric_words)
@@ -560,10 +596,13 @@ def _extract_ocr_rows_by_repeated_numeric_lanes(
         if not descriptions:
             continue
         description = min(descriptions, key=lambda run: float(run["x0"]))
+        if row_number_word is not None and float(row_number_word["x1"]) > float(description["x0"]):
+            row_number_word = None
         candidates.append({
             "line": line,
             "description": description,
             "numeric_words": numeric_words,
+            "row_number": row_number_word,
             "y": y,
         })
 
@@ -631,6 +670,15 @@ def _extract_ocr_rows_by_repeated_numeric_lanes(
         return index if abs(float(word["x0"]) - lanes[index]) <= 14.0 else None
 
     boundaries = [(left + right) / 2.0 for left, right in zip(lanes, lanes[1:])]
+    # Keep the item numbers as their own first column when most rows carry
+    # one at the same x position.
+    numbered = [candidate["row_number"] for candidate in group if candidate.get("row_number") is not None]
+    number_lane: float | None = None
+    if numbered and len(numbered) * 2 >= len(group):
+        number_lane = float(median(float(word["x0"]) for word in numbered))
+        if any(abs(float(word["x0"]) - number_lane) > 14.0 for word in numbered):
+            number_lane = None
+    lead = 1 if number_lane is not None else 0
     rows: list[list[str]] = []
     row_boxes: list[list[float]] = []
     cell_source_bboxes: list[list[list[float] | None]] = []
@@ -691,8 +739,13 @@ def _extract_ocr_rows_by_repeated_numeric_lanes(
                     included.extend(measure_words)
         if sum(bool(value) for value in values) < 4:
             return None
+        number_word = candidate.get("row_number") if lead else None
+        if lead:
+            values = [str(number_word.get("text", "")).strip() if number_word is not None else ""] + values
         rows.append(values)
-        cell_boxes = [_words_bbox(description_words)] + [
+        cell_boxes = ([_words_bbox([number_word]) if number_word is not None else None] if lead else []) + [
+            _words_bbox(description_words)
+        ] + [
             _words_bbox(words) for words in lane_words
         ]
         cell_source_bboxes.append(cell_boxes)
@@ -718,15 +771,18 @@ def _extract_ocr_rows_by_repeated_numeric_lanes(
                 _is_numeric_token(str(word.get("text", ""))) for word in run.get("words", [])
             ):
                 continue
+            if number_lane is not None and abs(float(run.get("x0", 0.0)) - number_lane) <= 14.0:
+                header_labels.append((-1 - lead, run))
+                continue
             for lane_index, lane in enumerate(lanes):
                 if abs(float(run.get("x0", 0.0)) - lane) <= 24.0:
                     header_labels.append((lane_index, run))
                     break
 
-    headers = [""] * (len(lanes) + 1)
+    headers = [""] * (len(lanes) + 1 + lead)
     header_cells: list[dict[str, Any]] = []
     for lane_index, run in header_labels:
-        column = lane_index + 1
+        column = lane_index + 1 + lead
         text = str(run.get("text", "")).strip()
         if headers[column] and text not in headers[column]:
             headers[column] = f"{headers[column]} {text}".strip()
@@ -735,7 +791,7 @@ def _extract_ocr_rows_by_repeated_numeric_lanes(
     for column, text in enumerate(headers):
         if not text:
             continue
-        runs = [run for lane_index, run in header_labels if lane_index + 1 == column]
+        runs = [run for lane_index, run in header_labels if lane_index + 1 + lead == column]
         header_cells.append({
             "row": 0, "column": column, "text": text,
             "rowspan": 1, "colspan": 1,

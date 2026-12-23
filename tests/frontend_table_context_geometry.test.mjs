@@ -4,7 +4,7 @@ import test from "node:test";
 
 const source = await readFile(new URL("../frontend/src/js/extraction-table.js", import.meta.url), "utf8");
 const correctionLibraryUrl = new URL("../frontend/src/js/correction-library.js", import.meta.url).href;
-const resolvedSource = source.replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl));
+const resolvedSource = source.replaceAll('"./correction-library.js"', JSON.stringify(correctionLibraryUrl)).replaceAll('"./table-edit.js"', JSON.stringify(new URL("../frontend/src/js/table-edit.js", import.meta.url).href)).replaceAll('"./table-edit-menu.js"', JSON.stringify(new URL("../frontend/src/js/table-edit-menu.js", import.meta.url).href));
 const module = await import(`data:text/javascript;base64,${Buffer.from(resolvedSource).toString("base64")}`);
 
 test("row-linked item attributes are merged into their parent source cell", () => {

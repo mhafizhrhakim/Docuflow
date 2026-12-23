@@ -421,3 +421,19 @@ export async function deleteDocumentCache(documentSha256, pageCount = 0) {
   if (!response.ok) throw new Error(getErrorMessage(await readResponse(response), response.status));
   return readResponse(response);
 }
+
+/**
+ * v2.38 "Pilih area tabel": build a table from the words inside a box the
+ * user drew. Nothing is stored on the server; the browser keeps the result.
+ */
+export async function buildAreaTable({ words, bbox, columns = null, firstRowHeader = false, signal } = {}) {
+  const response = await apiFetch(`${API_BASE_URL}/documents/area-table`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ words, bbox, columns, first_row_header: Boolean(firstRowHeader) }),
+    signal,
+  });
+  const payload = await readResponse(response);
+  if (!response.ok) throw new Error(getErrorMessage(payload, response.status));
+  return payload;
+}

@@ -33,6 +33,41 @@ NATIVE_DETECTOR_HELPER_NAMES: tuple[str, ...] = (
     "_cluster_boundaries",
 )
 
+def _text_columns_cut_words(
+    page: Any,
+    bbox: tuple[float, ...],
+    cell_bboxes: list[list[tuple[float, ...] | None]],
+) -> bool:
+    """True when the candidate's inner column edges split printed words."""
+    if len(bbox) != 4:
+        return False
+    x0, y0, x1, y1 = bbox
+    edges: set[float] = set()
+    for row in cell_bboxes:
+        for cell in row:
+            if cell and len(cell) == 4:
+                for edge in (float(cell[0]), float(cell[2])):
+                    if x0 + 1.0 < edge < x1 - 1.0:
+                        edges.add(round(edge, 1))
+    if not edges:
+        return False
+    try:
+        words = page.get_text("words")
+    except Exception:
+        return False
+    inside = 0
+    cut = 0
+    for word in words:
+        wx0, wy0, wx1, wy1 = (float(value) for value in word[:4])
+        middle_y = (wy0 + wy1) / 2.0
+        if not (x0 <= wx0 and wx1 <= x1 and y0 <= middle_y <= y1):
+            continue
+        inside += 1
+        if any(wx0 + 2.0 < edge < wx1 - 2.0 for edge in edges):
+            cut += 1
+    return cut >= 3 or (cut >= 2 and cut * 10 >= inside)
+
+
 def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[..., Any]]:
     """Bind native detector routines to the current facade dependencies.
 
@@ -125,6 +160,13 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                         row_bboxes.append(None)
                     while len(cell_bboxes) < len(rows):
                         cell_bboxes.append([])
+                    # A column boundary never runs through the middle of a
+                    # printed word in a real table. When the text strategy's
+                    # columns cut several words apart ("QUO | TA | TION"),
+                    # its columns come from unrelated text, not a table (v2.38).
+                    if strategy == "text" and _text_columns_cut_words(page, bbox, cell_bboxes):
+                        methods_failed.append("text: columns cut through words")
+                        continue
                     seen_bboxes.append(bbox)
                     candidates.append({
                         "bbox": bbox, "rows": rows, "multiline_rows": multiline_rows,

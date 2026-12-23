@@ -72,6 +72,8 @@ Semua ada di `backend/engine/table_extraction/`, diatur oleh `pipeline.py`. Kelo
 
 Hasil tabel selalu membawa `headers` dan `rows` untuk ditampilkan, ditambah koordinat sumber setiap baris dan sel, tanda tinjau, dan alasannya. Isi asli dari PDF atau OCR tidak pernah ditimpa; koreksi pengguna disimpan terpisah.
 
+Tabel dari *Pilih area tabel* dibuat oleh `backend/engine/area_table.py` lewat `POST /api/documents/area-table`. Browser mengirim kata-kata di dalam kotak yang ditarik pengguna (dari `ocr_words` hasil OCR halaman itu, atau dari teks PDF lewat PDF.js) beserta garis kolomnya, dan server menyusunnya menjadi baris dan kolom. Tidak ada file yang diunggah ulang dan tidak ada yang disimpan di server.
+
 Endpoint `/documents/compare` dan `/documents/corrections/suggest` masih ada dari tahap pengembangan sebelumnya, tetapi tidak dipanggil oleh tampilan saat ini.
 
 ## Frontend
@@ -82,6 +84,9 @@ Frontend memakai Vite dengan JavaScript biasa (tanpa framework) dan PDF.js untuk
 - `single-pdf.js`, `multi-document.js`, `history-view.js`: tiga alur kerja (Single PDF dan Digital / Scan, Multi-document, Riwayat).
 - `api.js`: semua request ke backend, termasuk upload, pemantauan progres, dan pengambilan hasil.
 - `extraction-table.js`: tampilan tabel, tanda kuning, koreksi, salin, dan ekspor.
+- `table-edit.js`, `table-edit-menu.js`: perubahan susunan tabel (sisip/hapus baris dan kolom, header, pisah/gabung kolom dan baris), menu klik kanan, Urungkan/Ulangi, dan Kembalikan ke hasil asli. Setiap perubahan ikut menggeser data pendamping tabel (koordinat sumber, tanda kuning, koreksi) supaya tetap menunjuk ke sel yang benar.
+- `area-select.js`: mode *Pilih area tabel* (kotak dan garis kolom di pratinjau, pratinjau tabel, Ambil tabel) dan *Ambil ulang tabel* (Ganti Tabel N, Tambah sebagai tabel baru, konfirmasi kalau tabel lama sudah diedit).
+- `area-geometry.js`: posisi baris data tabel di halaman, garis kolom dari sel-selnya, dan tabel mana yang tertimpa kotak pilihan.
 - `pdf-viewer.js`, `workspace-keys.js`, `table-maximize.js`: pratinjau PDF, zoom, tombol keyboard, dan popup ⤢ Perbesar.
 - `document-suggestions.js`, `suggestion-panel.js`, `correction-library.js`: fitur Saran. Kata yang dicurigai dicari dari teks yang berulang di dokumen yang sama, dan penggantian yang disetujui disimpan di IndexedDB untuk dokumen berikutnya.
 - `history-store.js`: penyimpanan Riwayat di IndexedDB, dengan umur 24 jam.

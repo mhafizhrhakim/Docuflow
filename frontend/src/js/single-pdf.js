@@ -15,6 +15,7 @@ import { createElapsedTimer } from "./elapsed-timer.js";
 import { addTableMaximizeButton } from "./table-maximize.js";
 import { getHistoryStore } from "./history-store.js";
 import { createSuggestionPanel } from "./suggestion-panel.js";
+import { createAreaSelector } from "./area-select.js";
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -95,6 +96,9 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   let pageFilter = "all";
   let lastSource = null;
   let selectionToken = 0;
+  // v2.38 "Pilih area tabel", one per panel; set once the viewers exist.
+  let digitalArea = null;
+  let scanArea = null;
   let analysisAbortController = null;
 
   let analysisResult = null;
@@ -392,6 +396,14 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       return;
     }
 
+    const isScan = container === scanTableContainer;
+    const area = isScan ? scanArea : digitalArea;
+    if (area?.isActive()) {
+      area.paint();
+      subtitle.textContent = `Halaman PDF ${pageNumber} · pratinjau area pilihan`;
+      return;
+    }
+
     renderDetectedTables({
       container,
       tables: page.tables ?? [],
@@ -402,8 +414,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       sourceName,
       searchText: searchInput?.value ?? "",
       selectionState: rowSelectionState,
-      suggestions: container === scanTableContainer ? scanSuggestions : null,
+      suggestions: isScan ? scanSuggestions : null,
       onLocateSource: (location) => viewer?.highlightSource(location),
+      onTablesChanged: () => (isScan ? renderScanPanel() : renderDigitalPanel()),
+      emptyAction: area ? { onClick: () => area.start() } : null,
+      onRetakeTable: area ? (table) => area.start({ replaceTable: table }) : null,
       subtitle: null,
       footer,
     });
@@ -432,6 +447,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       digitalXlsxButton.disabled = true;
       digitalSearch.disabled = true;
       refreshSelectionButtons("digital");
+      digitalArea?.refresh();
       digitalSubtitle.textContent = "Belum ada halaman untuk ditampilkan";
 
       if (analysisState === "complete") {
@@ -483,6 +499,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       viewer: digitalViewer,
     });
     refreshSelectionButtons("digital");
+    digitalArea?.refresh();
   }
 
   function renderScanPanel() {
@@ -501,6 +518,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       scanXlsxButton.disabled = true;
       scanSearch.disabled = true;
       refreshSelectionButtons("scan");
+      scanArea?.refresh();
       scanSubtitle.textContent = "Belum ada halaman scan untuk ditampilkan";
 
       if (analysisState === "complete") {
@@ -558,6 +576,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
       viewer: scanViewer,
     });
     refreshSelectionButtons("scan");
+    scanArea?.refresh();
 
     if (
       page.table_extraction_status === "awaiting_ocr"
@@ -635,6 +654,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     },
 
     onPageChange: ({ page, sequencePage, navigationCount }) => {
+      digitalArea?.syncPage(page);
       if (!page) {
         activeDigitalPage = 0;
         updateSequenceInput({
@@ -689,6 +709,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     },
 
     onPageChange: ({ page, sequencePage, navigationCount }) => {
+      scanArea?.syncPage(page);
       if (!page) {
         activeScanPage = 0;
         updateSequenceInput({
@@ -743,6 +764,32 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     label: "halaman scan",
   });
 
+  // v2.38: "Pilih area tabel" on each preview.
+  const areaContext = (pageNumber) => {
+    // Only on the full result: a partial one is replaced when OCR finishes.
+    if (!selectedFile || analysisState !== "complete" || pageNumber < 1) return null;
+    const page = getPageResult(pageNumber);
+    return page ? { page, pageNumber, sourceName: selectedFile.name } : null;
+  };
+  const digitalAreaButton = $("#pdf-area-button");
+  digitalArea = createAreaSelector({
+    viewer: digitalViewer,
+    button: digitalAreaButton,
+    toolbar: digitalAreaButton?.closest(".viewer-toolbar"),
+    tableContainer: digitalTableContainer,
+    getContext: () => areaContext(activeDigitalPage),
+    onExit: () => renderDigitalPanel(),
+  });
+  const scanAreaButton = $("#scan-pdf-area-button");
+  scanArea = createAreaSelector({
+    viewer: scanViewer,
+    button: scanAreaButton,
+    toolbar: scanAreaButton?.closest(".viewer-toolbar"),
+    tableContainer: scanTableContainer,
+    getContext: () => areaContext(activeScanPage),
+    onExit: () => renderScanPanel(),
+  });
+
   function resetUi() {
     analysisAbortController?.abort();
     analysisAbortController = null;
@@ -757,6 +804,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     scanPages = [];
     otherPages = [];
 
+    digitalArea?.cancel();
+    scanArea?.cancel();
     activeDigitalPage = 0;
     activeScanPage = 0;
     focusedPage = 0;
@@ -921,6 +970,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     scanPages = [];
     otherPages = [];
 
+    digitalArea?.cancel();
+    scanArea?.cancel();
     activeDigitalPage = 0;
     activeScanPage = 0;
     focusedPage = 0;

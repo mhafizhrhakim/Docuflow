@@ -979,6 +979,56 @@ def _empty_table_result(status: str, error: str | None = None) -> dict[str, Any]
     return result
 
 
+
+def _area_selection_words(ocr_page: Any) -> list[list[Any]]:
+    """OCR words as [text, x0, y0, x1, y1, confidence] on the page as the preview shows it.
+
+    Word boxes are kept in a levelled frame for extraction; the shear is
+    undone here, and a perspective-corrected page is mapped back, so a box
+    drawn on the preview selects the words that are visibly inside it.
+    """
+    shear = float(getattr(ocr_page, "_shear_k", 0.0) or 0.0)
+    texts: list[str] = []
+    boxes: list[list[float]] = []
+    scores: list[float | None] = []
+    for item in getattr(ocr_page, "items", None) or []:
+        try:
+            text = str(item.get("text") or "").strip()
+            x0, y0, x1, y1 = (float(item[key]) for key in ("x0", "y0", "x1", "y1"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if not text:
+            continue
+        try:
+            score = round(float(item.get("confidence")), 3)
+        except (TypeError, ValueError):
+            score = None
+        # OCR returns text segments ("2 sets ¥"); split them into words with
+        # positions in proportion to their characters, so column lines can
+        # fall between words of one segment.
+        width = max(0.0, x1 - x0)
+        unit = width / max(1, len(text))
+        offset = 0
+        for part in text.split(" "):
+            if part:
+                left = x0 + offset * unit
+                right = x0 + (offset + len(part)) * unit
+                shift = shear * (left + right) / 2.0
+                texts.append(part)
+                boxes.append([left, y0 + shift, right, y1 + shift])
+                scores.append(score)
+            offset += len(part) + 1
+    matrix = getattr(ocr_page, "perspective_matrix", None)
+    if matrix and boxes:
+        try:
+            boxes = map_rectified_geometry({"bboxes": boxes}, matrix, int(getattr(ocr_page, "_dpi", 150)))["bboxes"]
+        except Exception:
+            return []
+    return [
+        [text, round(box[0], 1), round(box[1], 1), round(box[2], 1), round(box[3], 1), score]
+        for text, box, score in zip(texts, boxes, scores)
+    ]
+
 def inspect_pdf(
     pdf_bytes: bytes,
     *,
@@ -1353,6 +1403,7 @@ def inspect_pdf(
             use_ocr = context["use_ocr"]
             ocr_applied = False
             ocr_word_count = 0
+            ocr_words: list[list[Any]] = []
             ocr_elapsed_seconds: float | None = None
             ocr_inference_timing: float | None = None
             render_elapsed_seconds: float | None = None
@@ -1437,6 +1488,7 @@ def inspect_pdf(
                     ocr_applied = True
                     ocr_pages_completed += 1
                     ocr_word_count = ocr_page.ocr_word_count
+                    ocr_words = _area_selection_words(ocr_page)
                     ocr_elapsed_seconds = ocr_page.ocr_elapsed_seconds
                     ocr_inference_timing = getattr(
                         ocr_page, "ocr_inference_elapsed_seconds", ocr_elapsed_seconds
@@ -1601,6 +1653,9 @@ def inspect_pdf(
                 "image_count": image_count,
                 "ocr_applied": ocr_applied,
                 "ocr_word_count": ocr_word_count,
+                # v2.38: the page's OCR words in page points, for "Pilih area
+                # tabel" (the browser builds a table from the words in a box).
+                "ocr_words": ocr_words,
                 "ocr_elapsed_seconds": ocr_elapsed_seconds,
                 "ocr_cache_hit": ocr_cache_hit,
                 "deskew_angle_degrees": deskew_angle_degrees,

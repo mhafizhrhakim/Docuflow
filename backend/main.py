@@ -19,6 +19,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from backend.api.routes.health import router as health_router
 from backend.api.routes.documents import router as documents_router
+from backend.api.routes.area_table import router as area_table_router
 from backend.api.routes.export import router as export_router
 from backend.api.routes.session import router as session_router
 from backend.cache.maintenance import cleanup_all_temporary_data
@@ -136,6 +137,7 @@ app.include_router(health_router, prefix="/api")
 app.include_router(session_router, prefix="/api")
 app.include_router(documents_router, prefix="/api")
 app.include_router(export_router, prefix="/api")
+app.include_router(area_table_router, prefix="/api")
 
 
 @app.get("/", tags=["system"])

@@ -1,4 +1,5 @@
 import { createPdfViewer } from "./pdf-viewer.js";
+import { createAreaSelector } from "./area-select.js";
 import { convertDocumentToPdf, inspectPdfDocument } from "./api.js";
 import { addTableMaximizeButton } from "./table-maximize.js";
 import {
@@ -95,7 +96,12 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   zoomOutButton.title = "Perkecil (Ctrl + −)";
   zoomInButton.title = "Perbesar (Ctrl + =)";
   fitButton.title = "Pas lebar panel (Ctrl+0)";
-  toolbar.append(firstButton, previousButton, pageLabel, nextButton, lastButton, spacer, zoomOutButton, zoomLabel, zoomInButton, fitButton);
+  // v2.38: "Pilih area tabel".
+  const areaButton = makeButton("⬚ Pilih area tabel", "toolbar-button toolbar-text-button toolbar-area-button", "Pilih area tabel");
+  areaButton.disabled = true;
+  areaButton.setAttribute("aria-pressed", "false");
+  areaButton.title = "Tarik kotak di sekeliling tabel yang tidak terdeteksi atau terbaca salah";
+  toolbar.append(firstButton, previousButton, pageLabel, nextButton, lastButton, spacer, areaButton, zoomOutButton, zoomLabel, zoomInButton, fitButton);
 
   const status = createElement("div", "viewer-status multi-card-status", "Menyiapkan pratinjau PDF…");
   status.setAttribute("role", "status");
@@ -210,6 +216,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   let currentPage = 1;
   let historyId = null;
   let inspectionResult = null;
+  let areaSelector = null;
   let cardState = "pending";
   let abortController = null;
   let previewLoaded = false;
@@ -288,6 +295,12 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   const renderCurrentPage = () => {
     const page = getPageResult();
     const resultPages = pageResults();
+    areaSelector?.refresh();
+    if (inspectionResult && page && areaSelector?.isActive()) {
+      areaSelector.paint();
+      extractionSubtitle.textContent = `Halaman PDF ${page.page_number} · pratinjau area pilihan`;
+      return;
+    }
     if (!inspectionResult || !page) {
       copyButton.disabled = true;
       csvButton.disabled = true;
@@ -319,6 +332,9 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       selectionState: rowSelectionState,
       suggestions,
       onLocateSource: (location) => viewer.highlightSource(location),
+      onTablesChanged: () => renderCurrentPage(),
+      emptyAction: areaSelector ? { onClick: () => areaSelector.start() } : null,
+      onRetakeTable: areaSelector ? (table) => areaSelector.start({ replaceTable: table }) : null,
       subtitle: extractionSubtitle,
       footer,
     });
@@ -452,6 +468,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       status.textContent = message;
     },
     onPageChange: ({ page, totalPages }) => {
+      areaSelector?.syncPage(page);
       currentPage = page;
       pageLabel.textContent = `Halaman ${page} / ${totalPages}`;
       fileMeta.textContent = `${formatBytes(file.size)} · ${totalPages} halaman`;
@@ -462,6 +479,17 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     },
   });
   const pane = registerPane({ elements: [article], viewer });
+  areaSelector = createAreaSelector({
+    viewer,
+    button: areaButton,
+    toolbar,
+    tableContainer: tableWrap,
+    getContext: () => {
+      const page = inspectionResult && ["completed", "needs_review", "failed"].includes(cardState) ? getPageResult() : null;
+      return page ? { page, pageNumber: Number(page.page_number), sourceName: file.name } : null;
+    },
+    onExit: () => renderCurrentPage(),
+  });
 
   async function preparePreview({ isCurrent = () => true } = {}) {
     empty.hidden = true;

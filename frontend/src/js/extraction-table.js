@@ -5,6 +5,18 @@
  * creates invoice-specific headers.
  */
 
+import {
+  markCellEdited,
+  markHeaderEdited,
+  recordEdit,
+  redoTableEdit,
+  rememberOriginal,
+  revertTable,
+  snapshotTable,
+  undoTableEdit,
+} from "./table-edit.js";
+import { attachTableEditing, noteEditedTable, showTableToast, tableEditChrome } from "./table-edit-menu.js";
+
 function setText(element, value) {
   if (element) element.textContent = value ?? "";
 }
@@ -338,6 +350,7 @@ export function applyOcrCorrectionSuggestion(tableData, cellResult, suggestion) 
   }
 
   const correctedValue = `${rawValue.slice(0, start)}${proposed}${rawValue.slice(end)}`;
+  rememberOriginal(tableData);
   if (!updateExtractedTableCell(tableData, rowIndex, columnIndex, correctedValue)) {
     return { applied: false, reason: "cell_update_failed" };
   }
@@ -478,7 +491,7 @@ function readEditableCellText(cell) {
   return String(cell.textContent ?? "");
 }
 
-function registerEditableCell(cell, updateValue) {
+function registerEditableCell(cell, updateValue, hooks = {}) {
   let editing = false;
   let originalValue = String(cell.textContent ?? "");
 
@@ -498,6 +511,7 @@ function registerEditableCell(cell, updateValue) {
     setEditing(false);
     cell.textContent = value;
     updateValue(value);
+    if (value !== originalValue) hooks.onCommit?.(cell);
     notifyTableEdited();
   };
 
@@ -518,6 +532,7 @@ function registerEditableCell(cell, updateValue) {
     event?.preventDefault?.();
     if (editing) return;
     originalValue = readEditableCellText(cell);
+    hooks.onBegin?.();
     setEditing(true);
     cell.focus?.();
     const selection = globalThis.getSelection?.();
@@ -1027,6 +1042,7 @@ export function getTableTitle(table) {
   const user = clean(table?.user_title);
   if (user) return { text: user, source: "user" };
   const printed = clean(table?.table_title);
+  if (printed && table?.table_title_source === "area") return { text: printed, source: "area" };
   if (printed) {
     return table?.table_title_source === "continued"
       ? { text: printed, source: "continued", page: Number(table?.table_title_page) || null }
@@ -1046,6 +1062,7 @@ const TABLE_TITLE_SOURCE_LABELS = {
   continued: ["lanjutan", "Tabel lanjutan; judul dari tabel yang sama di halaman sebelumnya."],
   columns: ["dari nama kolom", "Tidak ada judul tercetak di atas tabel; nama dibentuk dari kolomnya."],
   user: ["diubah manual", "Nama diubah manual. Kosongkan untuk kembali ke nama otomatis."],
+  area: ["dibuat manual", "Tabel ini dibuat dari kotak yang ditarik di pratinjau PDF (Pilih area tabel)."],
 };
 
 /** Short badge text and tooltip for a title source. */
@@ -1077,6 +1094,9 @@ function renderDetectedTable(tableData, index, options = {}) {
 
   const wrapper = document.createElement("section");
   wrapper.className = "extracted-table-block";
+  // v2.38: the right-click menu finds the table object through its block.
+  wrapper.__docuflowTable = tableData;
+  const rerender = typeof options.rerender === "function" ? options.rerender : () => {};
 
   const title = document.createElement("div");
   title.className = "extracted-table-title";
@@ -1101,7 +1121,39 @@ function renderDetectedTable(tableData, index, options = {}) {
     titleSource.textContent = sourceLabel;
     titleSource.title = sourceHint;
     titleSource.hidden = !sourceLabel;
-    title.replaceChildren(titleText, titleSource, renameButton);
+    const chrome = tableEditChrome(tableData, {
+      onUndo: () => { if (undoTableEdit(tableData)) { notifyTableEdited(); rerender(); } },
+      onRedo: () => { if (redoTableEdit(tableData)) { notifyTableEdited(); rerender(); } },
+      onRevert: () => {
+        if (!revertTable(tableData)) return;
+        notifyTableEdited();
+        rerender();
+        showTableToast(options.container, "Tabel dikembalikan ke hasil ekstraksi semula.", () => {
+          if (undoTableEdit(tableData)) { notifyTableEdited(); rerender(); }
+        });
+      },
+    });
+    title.replaceChildren(titleText, titleSource, ...chrome, renameButton);
+  };
+  // A typed cell is recorded like a structural edit: undoable, marked with a
+  // corner triangle and counted in the title.
+  const editHooks = (mark) => {
+    let before = null;
+    return {
+      onBegin: () => { before = snapshotTable(tableData); },
+      onCommit: (cell) => {
+        recordEdit(tableData, before);
+        before = null;
+        mark();
+        cell.classList.add("cell-manual-edit");
+        noteEditedTable(options.container, tableData);
+        paintTitle();
+      },
+    };
+  };
+  const headerMarks = Array.isArray(tableData.manual_header_marks) ? tableData.manual_header_marks : [];
+  const markHeaderCell = (cell, row, column) => {
+    if (headerMarks[row]?.[column]) cell.classList.add("cell-manual-edit");
   };
   renameButton.addEventListener("click", () => {
     const current = getTableTitle(tableData);
@@ -1241,20 +1293,66 @@ function renderDetectedTable(tableData, index, options = {}) {
       // cells. They are source-derived; the renderer does not infer any labels.
       const headerRowCount = Math.max(
         1,
+        headerRows.length,
         ...structuredHeaderCells.map((cell) => Number(cell.row || 0) + Math.max(1, Number(cell.rowspan) || 1)),
       );
       const renderedRows = Array.from({ length: headerRowCount }, () => document.createElement("tr"));
       const orderedCells = [...structuredHeaderCells].sort(
         (left, right) => Number(left.row || 0) - Number(right.row || 0) || Number(left.column || 0) - Number(right.column || 0),
       );
+      // v2.38: header cells may cover only some columns (for example a lone
+      // "HS code" above the last column). Empty cells fill the gaps so every
+      // label stays above its own column instead of sliding to the left.
+      const occupied = Array.from({ length: headerRowCount }, () => new Array(columnCount).fill(false));
       orderedCells.forEach((item) => {
+        const top = Math.max(0, Math.min(headerRowCount - 1, Number(item.row) || 0));
+        const start = Math.max(0, Number(item.column) || 0);
+        const rowspan = Math.max(1, Number(item.rowspan) || 1);
+        const colspan = Math.max(1, Number(item.colspan) || 1);
+        for (let row = top; row < Math.min(headerRowCount, top + rowspan); row += 1) {
+          for (let column = start; column < Math.min(columnCount, start + colspan); column += 1) occupied[row][column] = true;
+        }
+      });
+      const gapCells = [];
+      occupied.forEach((columns, rowIndex) => {
+        columns.forEach((taken, column) => {
+          if (!taken) gapCells.push({ row: rowIndex, column, text: "", rowspan: 1, colspan: 1, gap: true });
+        });
+      });
+      const hasGaps = gapCells.length > 0 && gapCells.length < headerRowCount * columnCount;
+      const placedCells = hasGaps
+        ? [...orderedCells, ...gapCells].sort(
+          (left, right) => Number(left.row || 0) - Number(right.row || 0) || Number(left.column || 0) - Number(right.column || 0),
+        )
+        : orderedCells;
+      placedCells.forEach((item) => {
         const rowIndex = Math.max(0, Math.min(headerRowCount - 1, Number(item.row) || 0));
+        if (item.gap) {
+          const filler = makeCell("", "th");
+          filler.dataset.sourceColumn = String(item.column);
+          filler.dataset.headerRow = String(rowIndex);
+          alignColumn(filler, item.column);
+          // A label typed into an empty slot becomes a real header cell, so it
+          // is still in place when the table is drawn again (Riwayat).
+          let created = null;
+          markHeaderCell(filler, rowIndex, item.column);
+          registerEditableCell(filler, (value) => {
+            if (!created) {
+              created = { row: rowIndex, column: item.column, text: "", rowspan: 1, colspan: 1, source_bbox: null };
+              tableData.header_cells.push(created);
+            }
+            updateExtractedTableHeaderCell(tableData, { rowIndex, columnIndex: item.column, headerCell: created }, value);
+          }, editHooks(() => markHeaderEdited(tableData, rowIndex, item.column)));
+          renderedRows[rowIndex].append(filler);
+          return;
+        }
         const cell = makeCell(item.text ?? "", "th");
         cell.rowSpan = Math.max(1, Number(item.rowspan) || 1);
         cell.colSpan = Math.max(1, Number(item.colspan) || 1);
         cell.dataset.sourceColumn = String(Number(item.column) || 0);
         cell.dataset.headerRow = String(rowIndex);
         alignColumn(cell, Number(item.column) || 0, cell.colSpan);
+        markHeaderCell(cell, rowIndex, Number(item.column) || 0);
         registerEditableCell(cell, (value) => {
           if (updateExtractedTableHeaderCell(tableData, {
             rowIndex,
@@ -1264,7 +1362,7 @@ function renderDetectedTable(tableData, index, options = {}) {
           }, value)) {
             tableData.manual_header_edits = true;
           }
-        });
+        }, editHooks(() => markHeaderEdited(tableData, rowIndex, Number(item.column) || 0)));
         renderedRows[rowIndex].append(cell);
       });
       renderedRows[0].prepend(selectionHeader);
@@ -1282,9 +1380,10 @@ function renderDetectedTable(tableData, index, options = {}) {
           cell.dataset.sourceColumn = String(columnIndex);
           cell.dataset.headerRow = String(headerIndex);
           alignColumn(cell, columnIndex);
+          markHeaderCell(cell, headerIndex, columnIndex);
           registerEditableCell(cell, (value) => {
             updateExtractedTableHeaderCell(tableData, { rowIndex: headerIndex, columnIndex }, value);
-          });
+          }, editHooks(() => markHeaderEdited(tableData, headerIndex, columnIndex)));
           row.append(cell);
         }
         thead.append(row);
@@ -1300,9 +1399,10 @@ function renderDetectedTable(tableData, index, options = {}) {
         cell.dataset.headerRow = "0";
         alignColumn(cell, columnIndex);
         if (isCompactIdentifierHeader(header)) cell.classList.add("table-identifier-column");
+        markHeaderCell(cell, 0, columnIndex);
         registerEditableCell(cell, (value) => {
           updateExtractedTableHeaderCell(tableData, { rowIndex: 0, columnIndex }, value);
-        });
+        }, editHooks(() => markHeaderEdited(tableData, 0, columnIndex)));
         headerRow.append(cell);
       }
       thead.append(headerRow);
@@ -1317,9 +1417,10 @@ function renderDetectedTable(tableData, index, options = {}) {
       cell.dataset.sourceColumn = String(columnIndex);
       cell.dataset.headerRow = "0";
       alignColumn(cell, columnIndex);
+      markHeaderCell(cell, 0, columnIndex);
       registerEditableCell(cell, (value) => {
         updateExtractedTableHeaderCell(tableData, { rowIndex: 0, columnIndex }, value);
-      });
+      }, editHooks(() => markHeaderEdited(tableData, 0, columnIndex)));
       headerRow.append(cell);
     }
     thead.append(headerRow);
@@ -1422,7 +1523,8 @@ function renderDetectedTable(tableData, index, options = {}) {
           if (updateExtractedTableCell(tableData, rowIndex, columnIndex, value)) {
             tableData.manual_edits = true;
           }
-        });
+        }, editHooks(() => markCellEdited(tableData, rowIndex, columnIndex)));
+        if (tableData.manual_cell_marks?.[rowIndex]?.[columnIndex]) cell.classList.add("cell-manual-edit");
         renderedDataCells.set(`${rowIndex}:${columnIndex}`, cell);
         cell.dataset.columnIndex = String(columnIndex);
         if (suggestions && !signatureColumns.has(columnIndex)) {
@@ -1503,7 +1605,9 @@ function renderDetectedTable(tableData, index, options = {}) {
   if (!hasReadableHeader && rows.length > 0 && !headerlessByDesign) {
     const note = document.createElement("p");
     note.className = "table-note";
-    note.textContent = "Header tidak ditemukan pada halaman ini. Kolom ditampilkan sesuai urutan data yang terdeteksi.";
+    note.textContent = tableData.manual_area
+      ? "Tabel ini belum punya header. Klik kanan baris yang berisi judul kolom lalu pilih Jadikan baris ini header, atau klik dua kali sel header yang kosong untuk mengisinya."
+      : "Header tidak ditemukan pada halaman ini. Kolom ditampilkan sesuai urutan data yang terdeteksi.";
     wrapper.append(note);
   }
 
@@ -1853,9 +1957,25 @@ export function renderDetectedTables({
   onLocateSource = null,
   pageReviewIssues = [],
   infoBoxes = [],
-}) {
+  onTablesChanged = null,
+  emptyAction = null,
+  onRetakeTable = null,
+} = {}) {
   if (!container) return;
   const safeTables = Array.isArray(tables) ? tables : [];
+  const renderArguments = arguments[0];
+  // v2.38: after a structural edit the view redraws the panel (its own
+  // callback refreshes the subtitle and Saran too); without one, only the
+  // tables are drawn again.
+  const rerender = typeof onTablesChanged === "function"
+    ? () => onTablesChanged()
+    : () => renderDetectedTables(renderArguments);
+  attachTableEditing(container, {
+    rerender,
+    notify: notifyTableEdited,
+    getTables: () => safeTables,
+    retake: typeof onRetakeTable === "function" ? onRetakeTable : null,
+  });
 
   // Do not turn free-form metadata, document summaries, or form-like document
   // headers into pseudo tables. Keep real source data-table regions only.
@@ -1882,6 +2002,8 @@ export function renderDetectedTables({
       selectionState,
       suggestions,
       onLocateSource,
+      rerender,
+      container,
     }));
   });
   const effectiveStatus = sourceTables.length === 0 && status === "table_found"
@@ -1889,6 +2011,22 @@ export function renderDetectedTables({
     : status;
   if (sourceTables.length === 0) {
     renderState(container, effectiveStatus);
+    // v2.38: a page where no table was found offers "Pilih area tabel".
+    if (emptyAction && typeof emptyAction.onClick === "function"
+      && ["no_table_detected", "table_found", "no_tables"].includes(String(effectiveStatus))) {
+      const state = container.querySelector(".extraction-empty-state");
+      const box = document.createElement("div");
+      box.className = "extraction-empty-action";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "button button-small button-primary";
+      button.textContent = "⬚ Pilih area tabel di PDF";
+      button.addEventListener("click", () => emptyAction.onClick());
+      const hint = document.createElement("p");
+      hint.textContent = "Kalau di halaman ini sebenarnya ada tabel, tarik kotak di sekelilingnya pada pratinjau. Tabel dibuat dari teks di dalam kotak itu.";
+      box.append(button, hint);
+      state?.append(box);
+    }
   }
   const pageReviewPanel = renderPageReviewIssues(pageReviewIssues, pageNumber);
   if (pageReviewPanel) container.append(pageReviewPanel);
@@ -2598,7 +2736,7 @@ export function assignSheetNames(wanted) {
   });
 }
 
-function orderedSourceTables(tables) {
+export function orderedSourceTables(tables) {
   return (Array.isArray(tables) ? tables : [])
     .filter((table) => isSourceDataTable(table) && Array.isArray(table?.rows))
     .sort(compareSourcePosition);
