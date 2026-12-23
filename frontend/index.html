@@ -29,6 +29,7 @@
           <button class="workflow-tab active" data-mode="single" type="button" aria-pressed="true">Single PDF</button>
           <button class="workflow-tab" data-mode="multi" type="button" aria-pressed="false">Multi-document</button>
           <button class="workflow-tab" data-mode="pages" type="button" aria-pressed="false" title="Proses hanya halaman digital (tanpa OCR, paling cepat) atau hanya halaman scan">Digital / Scan</button>
+          <button class="workflow-tab" data-mode="snip" type="button" aria-pressed="false" title="Ambil teks dan tabel dari kotak yang ditarik di PDF, dari satu atau banyak dokumen">✂ Snip</button>
           <button class="workflow-tab" data-mode="history" type="button" aria-pressed="false" title="Dokumen yang diekstrak di browser ini dalam 24 jam terakhir">Riwayat <span id="history-count" class="workflow-tab-count" hidden></span></button>
         </nav>
 
@@ -79,6 +80,7 @@
                   <button id="document-csv-export-button" class="button button-small" type="button" disabled title="Satu CSV per halaman (beberapa halaman diunduh sebagai ZIP).">CSV · file per halaman</button>
                 </div>
               </details>
+              <button id="open-in-snip-button" class="button button-small" type="button" hidden title="Buka dokumen ini di tab Snip, di halaman yang sama, tanpa OCR ulang. Tabel hasil ekstraksi di sini tidak berubah.">✂ Buka di Snip</button>
               <button id="replace-document-button" class="button button-small" type="button">Ganti dokumen</button>
             </div>
 
@@ -416,8 +418,12 @@
                       <button id="digital-xlsx-selected-button" class="button button-small" type="button" disabled title="Centang baris di tabel dulu">Excel baris terpilih</button>
                     </div>
                   </details>
+
+                  <button id="digital-hitung-button" class="button button-small hitung-toggle" type="button" disabled title="Beri label A, B, C pada kolom atau sel, lalu hitung dan cocokkan dengan angka di dokumen">🧮 Hitung</button>
                 </div>
               </div>
+
+              <div id="digital-hitung-host" class="hitung-host" hidden></div>
 
               <div id="digital-table-container" class="data-table-wrap">
                 <div class="extraction-empty-state" role="status">
@@ -469,8 +475,12 @@
                       <button id="scan-xlsx-selected-button" class="button button-small" type="button" disabled title="Centang baris di tabel dulu">Excel baris terpilih</button>
                     </div>
                   </details>
+
+                  <button id="scan-hitung-button" class="button button-small hitung-toggle" type="button" disabled title="Beri label A, B, C pada kolom atau sel, lalu hitung dan cocokkan dengan angka di dokumen">🧮 Hitung</button>
                 </div>
               </div>
+
+              <div id="scan-hitung-host" class="hitung-host" hidden></div>
 
               <div id="scan-table-container" class="data-table-wrap">
                 <div class="extraction-empty-state" role="status">
@@ -537,6 +547,68 @@
             class="multi-document-grid"
             aria-label="Kartu dokumen"
           ></section>
+        </section>
+
+        <!-- Snip workflow (v2.40): Text snip and Table snip over one or many documents -->
+        <section id="snip-workflow" hidden aria-label="Snip">
+          <section class="panel snip-bar">
+            <div class="snip-mode-switch" role="radiogroup" aria-label="Jenis snip">
+              <button id="snip-mode-table" class="snip-mode-button" type="button" role="radio" aria-checked="false">▦ Table snip</button>
+              <button id="snip-mode-text" class="snip-mode-button is-active" type="button" role="radio" aria-checked="true">T Text snip</button>
+            </div>
+            <div class="snip-doc-nav">
+              <button id="snip-doc-prev" class="toolbar-button" type="button" title="Dokumen sebelumnya" aria-label="Dokumen sebelumnya">‹</button>
+              <span class="snip-doc-label">Dokumen</span>
+              <strong id="snip-doc-name">Belum ada dokumen</strong>
+              <span id="snip-doc-count" class="snip-doc-count"></span>
+              <button id="snip-doc-next" class="toolbar-button" type="button" title="Dokumen berikutnya" aria-label="Dokumen berikutnya">›</button>
+            </div>
+            <button id="snip-add-button" class="button button-small" type="button">＋ Tambah dokumen</button>
+            <button id="snip-from-single-button" class="button button-small" type="button" title="Pakai dokumen yang sudah selesai diekstrak di Single PDF, tanpa OCR ulang">Pakai dokumen dari Single PDF</button>
+            <input id="snip-file-input" type="file" multiple hidden />
+            <span class="toolbar-spacer"></span>
+            <span id="snip-status" class="snip-status" role="status" aria-live="polite"></span>
+            <button id="snip-new-button" class="button button-small" type="button" title="Kosongkan sesi Snip ini">Sesi baru</button>
+            <button id="snip-hitung-button" class="button button-small hitung-toggle" type="button" title="Beri label A, B, C pada kolom atau sel, lalu hitung dan cocokkan">🧮 Hitung</button>
+            <button id="snip-copy-button" class="button button-small" type="button">Salin</button>
+            <button id="snip-export-button" class="button button-small button-primary" type="button">⇩ Ekspor Excel</button>
+          </section>
+
+          <section class="snip-grid">
+            <article class="panel preview-card snip-preview-card">
+              <div class="pane-heading">
+                <span id="snip-page-tag" class="pane-tag pane-tag-scan" hidden>Scan</span>
+                <p id="snip-page-subtitle" class="pane-subtitle">Tambahkan dokumen untuk mulai</p>
+              </div>
+              <div class="viewer-toolbar">
+                <button id="snip-pdf-first" class="toolbar-button toolbar-text-button" type="button" disabled>Home</button>
+                <button id="snip-pdf-prev" class="toolbar-button" type="button" disabled aria-label="Halaman sebelumnya">←</button>
+                <span id="snip-page-label" class="page-label">Halaman 1 / 1</span>
+                <button id="snip-pdf-next" class="toolbar-button" type="button" disabled aria-label="Halaman berikutnya">→</button>
+                <button id="snip-pdf-last" class="toolbar-button toolbar-text-button" type="button" disabled>End</button>
+                <span class="toolbar-spacer"></span>
+                <button id="snip-zoom-out" class="toolbar-button zoom-button" type="button" disabled aria-label="Perkecil">−</button>
+                <span id="snip-zoom-label" class="zoom-label">100%</span>
+                <button id="snip-zoom-in" class="toolbar-button zoom-button" type="button" disabled aria-label="Perbesar">+</button>
+                <button id="snip-zoom-fit" class="toolbar-button toolbar-text-button" type="button" disabled>Pas</button>
+              </div>
+              <div id="snip-viewer-container" class="pdf-viewer-container snip-viewer-container">
+                <div id="snip-viewer-empty" class="empty-preview">
+                  <div class="empty-document-icon">PDF</div>
+                  <strong>Belum ada dokumen</strong>
+                  <p>Klik ＋ Tambah dokumen (bisa beberapa sekaligus), atau pakai dokumen yang sudah dibuka di Single PDF.</p>
+                </div>
+                <canvas id="snip-pdf-canvas" hidden aria-label="Pratinjau dokumen untuk Snip"></canvas>
+              </div>
+              <div id="snip-viewer-status" class="viewer-status" role="status" aria-live="polite"></div>
+            </article>
+
+            <article class="panel snip-result-card">
+              <div id="snip-hitung-host" class="hitung-host" hidden></div>
+              <div id="snip-text-panel"></div>
+              <div id="snip-table-panel" hidden></div>
+            </article>
+          </section>
         </section>
 
         <!-- History workflow (v2.19): this browser only, 24 hours -->
@@ -628,6 +700,8 @@
               <li><b>Single PDF</b>: satu dokumen. Halaman digital dan scan ditampilkan terpisah.</li>
               <li><b>Multi-document</b>: beberapa dokumen sekaligus, masing-masing dalam satu kartu.</li>
               <li><b>Digital / Scan</b>: hanya halaman digital (paling cepat, tanpa OCR) atau hanya halaman scan.</li>
+              <li><b>🧮 Hitung</b> (tombol di atas tabel dan di Snip): beri label pada kolom atau sel, lalu cek perhitungan dan cocokkan dengan dokumen. Lihat bagian 5.</li>
+              <li><b>✂ Snip</b>: mengambil isian tertentu (nomor dokumen, tanggal, total, dan lainnya) atau tabel tertentu dari banyak dokumen dengan menarik kotak di PDF. Lihat bagian 4.</li>
               <li><b>Riwayat</b>: membuka lagi hasil 24 jam terakhir tanpa ekstraksi ulang.</li>
               <li>File yang bisa dibuka: PDF, Word (.docx), PNG, dan JPG. Word dan gambar diubah dulu ke PDF dalam beberapa detik. Dokumen Google Docs diunduh dulu lewat <i>File &gt; Download &gt; Microsoft Word (.docx)</i> atau PDF.</li>
             </ul>
@@ -655,9 +729,30 @@
               <li><b>Ambil ulang tabel yang salah</b>: klik kanan sel di tabel itu, pilih <i>↻ Ambil ulang tabel ini dari PDF</i>. Kotak dan garis kolom langsung terpasang dari tabel lama; geser garis yang salah lalu klik <i>Ganti Tabel N</i>. Kalau tabel lama sudah pernah diubah manual, aplikasi bertanya dulu. Penggantian bisa diurungkan dengan Ctrl+Z atau <i>Kembalikan ke hasil asli</i>.</li>
               <li>Tabel dari area pilihan tidak memakai OCR ulang. Sel yang dibaca OCR dengan yakin rendah tetap ditandai kuning, jadi cocokkan dengan PDF-nya.</li>
             </ul>
+            <h3>4. Snip: ambil isian dan tabel pilihan</h3>
+            <ul>
+              <li><b>Menambah dokumen</b>: klik <i>＋ Tambah dokumen</i> (bisa beberapa sekaligus), atau <i>Pakai dokumen dari Single PDF</i>. Di Single PDF juga ada tombol <i>✂ Buka di Snip</i>. Dokumen diproses satu per satu; yang statusnya <i>Siap</i> sudah bisa dipakai walaupun dokumen lain masih <i>Antre</i> atau sedang OCR.</li>
+              <li><b>Text snip</b>: satu baris per dokumen, satu kolom per isian. Klik judul kolom untuk mengganti namanya, <i>＋ Kolom</i> untuk menambah kolom. Tarik kotak di sekitar teks di PDF; isinya masuk ke sel yang bergaris biru putus-putus, lalu sel aktif pindah ke kolom berikutnya. Setelah kolom terakhir, dokumen berikutnya dibuka otomatis.</li>
+              <li>Isian yang memang tidak ada di dokumen itu: klik <i>Lewati sel ini</i>. Salah ambil: <kbd>Ctrl</kbd> + <kbd>Z</kbd>, atau klik sel mana saja lalu tarik kotak lagi. <kbd>Delete</kbd> mengosongkan sel aktif. Klik dua kali sel untuk mengetik isinya sendiri.</li>
+              <li>Klik sel yang sudah terisi untuk melihat asalnya di PDF (kotak biru; isian lain di halaman itu bergaris hijau). Sel kuning dibaca OCR dengan yakin rendah.</li>
+              <li><b>Tipe kolom</b> di bawah judul kolom: <i>Teks</i>, <i>Tanggal</i>, atau <i>Angka</i>. Kolom Angka masuk Excel sebagai angka asli (bisa langsung dijumlah, mata uang tetap tampil) dan kolom Tanggal sebagai tanggal Excel. Isi yang tidak terbaca sebagai angka atau tanggal digarisbawahi merah dan tetap masuk sebagai teks.</li>
+              <li><b>Table snip</b>: tarik kotak di sekitar tabel, atur garis kolom seperti di <i>Pilih area tabel</i>, lalu <i>Simpan snip</i>. Table snip yang tersimpan bisa dirapikan lewat klik kanan, dilihat lagi di PDF, disalin, atau dihapus.</li>
+              <li><b>⇩ Ekspor Excel</b>: sheet <i>Text snip</i> (setiap sel punya catatan asal file dan halamannya) ditambah satu sheet per Table snip. <i>Salin</i> menyalin grid Text snip atau semua Table snip untuk ditempel di Excel.</li>
+              <li>Sesi Snip tersimpan di browser ini selama 24 jam, jadi aman kalau halaman tertutup. Dokumennya ikut tersimpan di Riwayat. <i>Sesi baru</i> mengosongkan sesi tanpa menghapus Riwayat.</li>
+            </ul>
+            <h3>5. 🧮 Hitung: cek perhitungan dan cocokkan</h3>
+            <ul>
+              <li>Klik <i>🧮 Hitung</i> di atas tabel (Single PDF, Digital / Scan, dan dokumen Single PDF yang dibuka dari Riwayat) atau di bar Snip. Belum ada di Multi-document. Selama Hitung aktif, klik judul kolom atau sel untuk memberi label A, B, C. Tahan <kbd>Ctrl</kbd> lalu klik beberapa sel untuk menjadikannya satu label.</li>
+              <li>Susun rumus dengan label dan tombol <i>+ − × ÷ ( ) Σ %</i> (atau ketik langsung, misalnya <i>D*11%</i>), isi <i>cocokkan dengan</i>, lalu <i>Simpan cek</i> atau <kbd>Enter</kbd>. <kbd>Tab</kbd> pindah ke kotak sebelahnya.</li>
+              <li><b>Kolom dengan kolom dihitung per baris</b>, misalnya Qty × Harga = Jumlah. Hasilnya muncul sebagai kolom tambahan di tabel, dan baris yang beda ditandai merah beserta selisihnya. <b>Σ</b> menjumlah satu kolom, misalnya Σ(Jumlah) = Subtotal. Satu sel boleh dipakai untuk semua baris.</li>
+              <li>Selisih 1 pada digit terakhir yang tercetak dianggap pembulatan. Sel yang bukan angka ("N/A") ditandai dan tidak pernah dianggap 0. Jumlah baris yang berbeda dan pembagian dengan nol juga ditandai.</li>
+              <li><b>Teks dan tanggal</b> bisa dicocokkan dengan "=": ✓ sama, ≈ mirip (hanya beda huruf besar-kecil, spasi, atau tanda baca), ✗ beda dengan bagian yang beda disorot. Tanggal yang ditulis beda tetapi harinya sama dianggap cocok.</li>
+              <li><i>Lihat</i> menandai cek itu di tabel dan PDF, <i>Angka</i> membuka angka yang dipakai. Hilangkan centang kalau ada angka yang tidak seharusnya ikut.</li>
+              <li>Cek tersimpan bersama dokumen (Riwayat atau sesi Snip) dan masuk sheet <i>Pengecekan</i> saat ekspor Excel, lengkap dengan rumus Excel aslinya.</li>
+            </ul>
           </section>
           <section>
-            <h3>4. Salin dan ekspor</h3>
+            <h3>6. Salin dan ekspor</h3>
             <ul>
               <li><b>Salin ▾</b>: <i>Semua tabel di halaman ini</i> atau <i>Baris terpilih</i> (centang barisnya dulu), lalu tempel langsung di Excel.</li>
               <li><b>Ekspor ▾</b> di atas tabel: halaman yang sedang dibuka, sebagai CSV, Excel yang mirip dokumen (ditambah sheet data), atau <i>Excel baris terpilih</i>.</li>
@@ -665,7 +760,7 @@
               <li><b>Ekspor hasil gabungan</b> (Multi-document): satu sheet per dokumen, dinamai sesuai nama filenya.</li>
               <li><b>⤢ Perbesar</b>: membuka tabel dalam popup setengah layar, berdampingan dengan halaman PDF-nya. Tutup dengan ✕, ⤡ Kecilkan, atau Esc.</li>
             </ul>
-            <h3>5. Pratinjau dan keyboard</h3>
+            <h3>7. Pratinjau dan keyboard</h3>
             <p>Klik pratinjau atau tabel untuk memilih panel (bergaris biru). Tombol keyboard bekerja di panel itu seperti di Adobe Acrobat, kecuali saat sedang mengetik di kotak Cari atau mengubah sel.</p>
             <dl class="guide-keys">
               <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>halaman sebelumnya / berikutnya (juga Page Up / Page Down)</dd>
@@ -678,14 +773,14 @@
               <li><b>Mouse</b>: tarik pratinjau untuk menggeser, <kbd>Ctrl</kbd> + scroll untuk zoom di posisi kursor.</li>
               <li><b>Touchpad</b>: cubit untuk zoom, geser dua jari untuk menggeser.</li>
             </ul>
-            <h3>6. Riwayat</h3>
+            <h3>8. Riwayat</h3>
             <ul>
               <li>Setiap ekstraksi yang berhasil tersimpan otomatis dan terhapus 24 jam setelah diekstrak.</li>
               <li><b>Buka</b> menampilkan hasil di layar asalnya: Single PDF (digital di kiri, scan di kanan) atau kartu Multi-document. Dokumen tidak diekstrak ulang, dan perubahan sel ikut tersimpan.</li>
               <li>Riwayat hanya ada di browser dan komputer ini. Kalau satu akun Windows dipakai bergantian, hapus dokumen rahasia setelah selesai.</li>
               <li><b>Hapus</b> membuang dokumen dari browser sekaligus dari cache di server.</li>
             </ul>
-            <h3>7. Batasan yang perlu dicek manual</h3>
+            <h3>9. Batasan yang perlu dicek manual</h3>
             <ul>
               <li><b>Tulisan tangan</b> tidak dibaca. Di kolom Paraf/TTD hanya ditandai ✓ atau kosong.</li>
               <li><b>Angka yang tertutup stempel</b> atau coretan bisa tidak terbaca. Biasanya barisnya ditandai kuning.</li>
@@ -695,9 +790,9 @@
               <li><b>Foto HP</b> yang diambil dari samping, gelap, atau kertasnya melengkung bisa berantakan.</li>
               <li><b>Word dengan font khusus</b> bisa sedikit bergeser tata letaknya, tetapi isi tabelnya tetap terbaca.</li>
             </ul>
-            <h3>8. Tips scan dan foto</h3>
+            <h3>10. Tips scan dan foto</h3>
             <p>Scan berwarna 200–300 DPI dengan kertas lurus, miring tidak lebih dari 1°. Pada tabel tanpa garis kolom, scan yang miring 2–3° bisa membuat kolom tergabung tanpa tanda kuning. Scan berwarna juga membuat stempel biru atau merah bisa dihapus otomatis. Untuk foto HP: kertas di permukaan rata, difoto tegak lurus dari atas, terang tanpa bayangan, dan seluruh tabel masuk.</p>
-            <h3>9. Arti pesan di halaman</h3>
+            <h3>11. Arti pesan di halaman</h3>
             <ul>
               <li><b>Halaman kosong</b>: halaman scan tanpa tulisan, misalnya sisi belakang kertas. Bukan kegagalan.</li>
               <li><b>Halaman terputar</b>: halaman scan dalam posisi tidur. Putar halaman itu di PDF (Rotate di Adobe Reader atau Microsoft Edge), simpan, lalu unggah lagi.</li>

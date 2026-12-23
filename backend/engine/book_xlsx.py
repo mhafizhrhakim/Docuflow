@@ -24,6 +24,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from backend.engine.hitung_xlsx import SHEET_NAME as CHECK_SHEET, write_pengecekan
 from backend.engine.layout_xlsx import (
     neutralize_formulas,
     BORDER,
@@ -161,6 +162,13 @@ def build_book_workbook(book: dict[str, Any], *, source_name: str = "dokumen") -
     for sheet, name in zip(sheets, names):
         ws = wb.create_sheet(name)
         placements.append((name, _write_sheet(ws, sheet)))
+    # v2.41: the Hitung checks, with real formulas (written after the
+    # formula neutralizer has run over the document values).
+    checks = [check for check in book.get("checks") or [] if isinstance(check, dict)]
+    check_sheet = None
+    if checks:
+        check_name = safe_sheet_names([*names, CHECK_SHEET])[-1]
+        check_sheet = wb.create_sheet(check_name)
 
     contents["A1"] = "Hasil ekstraksi DocuFlow"
     contents["A1"].font = HEADING_FONT
@@ -194,6 +202,12 @@ def build_book_workbook(book: dict[str, Any], *, source_name: str = "dokumen") -
             link.hyperlink = f"#'{sheet_name}'!A1"
             link.font = LINK_FONT
 
+    if check_sheet is not None:
+        row += 2
+        link = contents.cell(row=row, column=1, value=f"{check_sheet.title}: {len(checks)} cek dari 🧮 Hitung")
+        link.hyperlink = f"#'{check_sheet.title}'!A1"
+        link.font = LINK_FONT
+
     if any(blocks for _name, blocks in placements):
         row += 3
         contents.cell(row=row, column=1, value="Daftar tabel").font = TITLE_FONT
@@ -219,6 +233,8 @@ def build_book_workbook(book: dict[str, Any], *, source_name: str = "dokumen") -
     contents.sheet_properties.pageSetUpPr.fitToPage = True
 
     neutralize_formulas(wb)
+    if check_sheet is not None:
+        write_pengecekan(check_sheet, checks, source_name=source_name)
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

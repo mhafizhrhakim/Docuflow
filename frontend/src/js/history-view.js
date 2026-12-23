@@ -137,7 +137,7 @@ export function createHistoryWorkflow({ root, countBadge, onDocumentInfo = () =>
 
       const nameCell = el("td", "history-name-cell");
       nameCell.append(el("strong", "", meta.name),
-        el("span", "history-subtle", `${meta.source === "multi" ? "Multi-document" : "Single PDF"} · ${formatTime(meta.extractedAt)}`));
+        el("span", "history-subtle", `${({ multi: "Multi-document", snip: "Snip" })[meta.source] ?? "Single PDF"} · ${formatTime(meta.extractedAt)}`));
       const content = contentText(summary);
       const contentCell = el("td", "");
       contentCell.append(el("span", "", content.main), el("span", "history-subtle", content.detail));

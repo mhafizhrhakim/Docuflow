@@ -347,6 +347,8 @@ function ensureMoreButton() {
 function placeMore(container, context) {
   const button = ensureMoreButton();
   if (context.cell.getAttribute("contenteditable") === "true") { hideMore(); return; }
+  // v2.41: while Hitung is on, a click on a cell gives it a label.
+  if (container?.closest?.(".is-hitung-on")) { hideMore(); return; }
   const rect = context.cell.getBoundingClientRect();
   if (rect.width < 44 || rect.height < 16) { hideMore(); return; }
   button.hidden = false;
@@ -366,7 +368,8 @@ function globalKeys(event) {
   const container = activeContainer;
   const entry = container && registry.get(container);
   const table = entry?.lastTable;
-  if (!table || !container.isConnected) return;
+  // A table in a tab that is not shown is left alone (v2.40).
+  if (!table || !container.isConnected || container.closest("[hidden]")) return;
   const done = undo ? edit.undoTableEdit(table) : edit.redoTableEdit(table);
   if (!done) return;
   event.preventDefault();

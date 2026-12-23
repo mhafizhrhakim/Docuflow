@@ -382,6 +382,7 @@ export async function exportBookWorkbook({ book, filename, sourceName } = {}) {
       mode: book?.mode,
       sheets: book?.sheets ?? [],
       contents: book?.contents ?? [],
+      checks: book?.checks ?? [],
     }),
   });
   if (!response.ok) throw new Error(getErrorMessage(await readResponse(response), response.status));
@@ -436,4 +437,18 @@ export async function buildAreaTable({ words, bbox, columns = null, firstRowHead
   const payload = await readResponse(response);
   if (!response.ok) throw new Error(getErrorMessage(payload, response.status));
   return payload;
+}
+
+/**
+ * v2.40 Snip: the snip workbook (a "Text snip" sheet with one row per
+ * document, and one sheet per Table snip). Resolves to a Blob.
+ */
+export async function exportSnipWorkbook(payload = {}) {
+  const response = await apiFetch(`${API_BASE_URL}/snips/export/xlsx`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(getErrorMessage(await readResponse(response), response.status));
+  return response.blob();
 }

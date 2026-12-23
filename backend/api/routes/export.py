@@ -8,7 +8,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from backend.engine.book_xlsx import build_book_workbook
+from backend.engine.hitung_xlsx import clean_checks
 from backend.engine.layout_xlsx import build_layout_workbook
+from backend.engine.snip_xlsx import build_snip_workbook
 from backend.sessions.dependencies import require_browser_session_write
 from backend.sessions.store import BrowserSession
 
@@ -139,7 +141,7 @@ def _validate_book(payload: Any) -> tuple[str, dict[str, Any], str]:
     contents = [entry for entry in payload.get("contents") or [] if isinstance(entry, dict)][: _MAX_SHEETS * 2]
     mode = "documents" if payload.get("mode") == "documents" else "pages"
     source = str(payload.get("source_name") or "dokumen")[:200]
-    book = {"mode": mode, "sheets": clean_sheets, "contents": contents}
+    book = {"mode": mode, "sheets": clean_sheets, "contents": contents, "checks": clean_checks(payload.get("checks"))}
     return source, book, _safe_filename(payload.get("filename"), "docuflow-hasil.xlsx")
 
 
@@ -161,6 +163,85 @@ async def export_book_workbook(
         raise HTTPException(status_code=400, detail="Data ekspor bukan JSON yang valid.") from exc
     source, book, filename = _validate_book(payload)
     content = build_book_workbook(book, source_name=source)
+    return Response(
+        content=content,
+        media_type=_XLSX,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+_MAX_SNIP_FIELDS = 100
+_MAX_SNIP_DOCUMENTS = 2000
+_MAX_SNIP_TABLES = 500
+
+
+def _validate_snip(payload: Any) -> tuple[dict[str, Any], str]:
+    """v2.40: the Snip session as the browser holds it."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Format permintaan ekspor tidak valid.")
+    fields = payload.get("fields")
+    documents = payload.get("documents")
+    tables = payload.get("tables") or []
+    if not isinstance(fields, list) or not isinstance(documents, list) or not isinstance(tables, list):
+        raise HTTPException(status_code=400, detail="Data Snip tidak valid.")
+    if not documents and not tables and not payload.get("checks"):
+        raise HTTPException(status_code=400, detail="Belum ada dokumen atau table snip untuk diekspor.")
+    if len(fields) > _MAX_SNIP_FIELDS or len(documents) > _MAX_SNIP_DOCUMENTS or len(tables) > _MAX_SNIP_TABLES:
+        raise HTTPException(status_code=413, detail="Sesi Snip terlalu besar untuk satu file Excel.")
+    clean_fields = [
+        {"name": str(field.get("name") or "")[:200], "kind": str(field.get("kind") or "text")}
+        for field in fields if isinstance(field, dict)
+    ]
+    cell_count = 0
+    clean_documents = []
+    for document in documents:
+        if not isinstance(document, dict):
+            raise HTTPException(status_code=400, detail="Data dokumen Snip tidak valid.")
+        cells = document.get("cells") if isinstance(document.get("cells"), list) else []
+        cells = [cell if isinstance(cell, dict) else None for cell in cells[: len(clean_fields)]]
+        cell_count += len(cells)
+        clean_documents.append({"name": str(document.get("name") or "")[:300], "cells": cells})
+    clean_tables = []
+    for table in tables:
+        if not isinstance(table, dict) or not isinstance(table.get("rows"), list):
+            raise HTTPException(status_code=400, detail="Data table snip tidak valid.")
+        rows = [list(row) if isinstance(row, (list, tuple)) else [] for row in table["rows"]]
+        headers = table.get("headers") if isinstance(table.get("headers"), list) else []
+        cell_count += len(headers) + sum(len(row) for row in rows)
+        clean_tables.append({
+            "title": str(table.get("title") or "")[:100],
+            "source": str(table.get("source") or "")[:300],
+            "page": table.get("page") if isinstance(table.get("page"), int) else None,
+            "headers": headers,
+            "rows": rows,
+        })
+    if cell_count > _MAX_CELLS:
+        raise HTTPException(status_code=413, detail="Sesi Snip terlalu besar untuk satu file Excel.")
+    snip = {"fields": clean_fields, "documents": clean_documents, "tables": clean_tables, "checks": clean_checks(payload.get("checks"))}
+    return snip, _safe_filename(payload.get("filename"), "snip.xlsx")
+
+
+@router.post("/snips/export/xlsx")
+async def export_snip_workbook(
+    request: Request,
+    _session: BrowserSession = Depends(require_browser_session_write),
+) -> Response:
+    """v2.40 Snip: a "Text snip" sheet (one row per document) and one sheet per Table snip."""
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > _MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Data ekspor terlalu besar.")
+    body = await request.body()
+    if len(body) > _MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Data ekspor terlalu besar.")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Data ekspor bukan JSON yang valid.") from exc
+    snip, filename = _validate_snip(payload)
+    content = build_snip_workbook(snip)
     return Response(
         content=content,
         media_type=_XLSX,

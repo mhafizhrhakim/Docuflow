@@ -16,6 +16,8 @@ Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan 
 | Single PDF | Satu dokumen dengan pratinjau. Halaman digital dan scan ditampilkan terpisah. Hasil halaman digital langsung muncul selagi halaman scan masih dibaca. |
 | Digital / Scan | Sama seperti Single PDF, tetapi hanya memproses satu jenis halaman. Pilihan "Hanya halaman digital" paling cepat karena tidak memakai OCR. |
 | Multi-document | Beberapa dokumen sekaligus, boleh campuran PDF, Word, dan gambar. Setiap dokumen punya kartu dan progresnya sendiri. |
+| Snip | Mengambil isian tertentu dari banyak dokumen dengan menarik kotak di PDF. *Text snip* mengisi tabel satu baris per dokumen (misalnya nomor invoice, tanggal, total); *Table snip* menyimpan tabel dari kotak pilihan. Kolom bertipe Angka dan Tanggal masuk Excel sebagai angka dan tanggal asli, dan setiap sel diberi catatan asal file dan halamannya. Dokumen bisa diambil dari Single PDF tanpa OCR ulang. |
+| Hitung | Beri label A, B, C pada kolom atau sel, lalu cek perhitungan dokumen: kolom dengan kolom per baris (Qty × Harga = Jumlah), Σ satu kolom (= Subtotal), persen (Subtotal × 11% = PPN), dan rumus yang lebih panjang. Selisih yang bukan pembulatan ditandai, sel yang bukan angka tidak pernah dianggap 0, dan teks atau tanggal bisa dicocokkan (✓ sama, ≈ mirip, ✗ beda). Cek tersimpan bersama dokumen dan diekspor ke sheet Pengecekan dengan rumus Excel asli. Ada di Single PDF, Digital / Scan, dokumen Single PDF yang dibuka dari Riwayat, dan Snip; belum ada di Multi-document. |
 | Riwayat | Hasil 24 jam terakhir bisa dibuka lagi tanpa ekstraksi ulang, termasuk koreksinya. Data riwayat disimpan di browser pengguna. |
 | Deteksi tabel | Tabel bergaris penuh, hanya garis horizontal, zebra, tanpa garis, dan tabel yang hanya punya garis di bawah header. Satu halaman bisa berisi beberapa tabel, dan tabel yang bersambung ke halaman berikutnya dikenali. Tidak ada aturan khusus per vendor atau per file. |
 | Header | Header dua atau tiga baris, judul bertingkat ("Quantity" di atas "Order" dan "Deliv."), kolom berjudul simbol seperti "#" atau "%", dan judul di atas angka rata kanan. |
@@ -28,7 +30,7 @@ Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan 
 | Saran | Kata yang kemungkinan salah baca OCR, dicari dari teks yang berulang di dokumen yang sama. Contoh: satu baris "Ordered trom catalog" di antara puluhan baris "Ordered from catalog". Angka tidak pernah disarankan, dan tidak ada yang berubah sebelum pengguna memilih Ganti. |
 | Kolom Paraf / TTD | Sel berisi ✓ kalau ada coretan paraf atau tanda tangan, kosong kalau tidak ada. Pada scan yang sedikit miring, posisi baris mengikuti garis tabel. |
 | Baris bernomor | Baris yang hanya berisi nomor (misalnya hari libur berarsir di formulir lembur) tetap menjadi baris sendiri, dan nomor baris tidak pernah ditumpuk dalam satu sel. |
-| Ekspor | Per halaman (CSV, atau Excel yang mirip dokumen ditambah sheet data), semua halaman (Excel satu sheet per halaman dengan Daftar Isi, atau CSV per halaman dalam ZIP), dan gabungan Multi-document (satu sheet per dokumen). |
+| Ekspor | Per halaman (CSV, atau Excel yang mirip dokumen ditambah sheet data), semua halaman (Excel satu sheet per halaman dengan Daftar Isi, atau CSV per halaman dalam ZIP), gabungan Multi-document (satu sheet per dokumen), dan hasil Snip (sheet Text snip ditambah satu sheet per Table snip). Kalau ada cek Hitung, Excel-nya mendapat sheet Pengecekan. |
 | Pratinjau | Zoom 25–800% dengan Ctrl + scroll atau cubit touchpad, geser dengan menarik, dan tombol keyboard seperti di Adobe Acrobat. Klik baris tabel untuk melihat asalnya di PDF. Tombol ⤢ Perbesar membuka tabel dan halaman PDF-nya berdampingan. |
 | Pesan halaman | Halaman scan kosong, halaman yang terputar 90°, PDF rusak atau terpotong, PDF berpassword, dan gambar yang terlalu besar diberi pesan yang menjelaskan apa yang harus dilakukan. |
 
@@ -84,7 +86,8 @@ Aplikasi ini tidak punya akun pengguna. Setiap browser mendapat sesi anonim (coo
 | Hasil job (JSON) | `job-results/` | dihapus setelah diambil browser, paling lama 1 jam |
 | Cache hasil ekstraksi | `result-cache/` | paling lama 24 jam |
 | Cache OCR per halaman | `ocr-cache/` | paling lama 24 jam |
-| Riwayat (PDF, hasil, dan koreksi) | browser pengguna (IndexedDB) | 24 jam sejak diekstrak, atau sampai dihapus |
+| Riwayat (PDF, hasil, koreksi, dan cek Hitung) | browser pengguna (IndexedDB) | 24 jam sejak diekstrak, atau sampai dihapus |
+| Sesi Snip (nama kolom, isi yang diambil, Table snip, cek Hitung) | browser pengguna (localStorage) | 24 jam sejak terakhir diubah, atau sampai *Sesi baru* |
 
 Menghapus dokumen dari Riwayat juga menghapus cache-nya di server. Server tidak menyimpan PDF secara permanen. Semua data server ada di satu folder (`DOCUFLOW_DATA_DIR`), yang di Docker berupa volume `docuflow-data`.
 

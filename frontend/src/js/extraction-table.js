@@ -2955,5 +2955,6 @@ export async function downloadExportBook({ book, format = "xlsx", baseName = "do
   const { exportBookWorkbook } = await import("./api.js");
   const blob = await exportBookWorkbook({ book, filename: `${baseName}.xlsx`, sourceName });
   triggerBlobDownload(blob, `${baseName}.xlsx`);
-  return `Excel dengan ${sheets.length} sheet`;
+  const checks = Array.isArray(book?.checks) ? book.checks.length : 0;
+  return `Excel dengan ${sheets.length} sheet${checks ? ` + Pengecekan (${checks} cek)` : ""}`;
 }

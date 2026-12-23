@@ -69,6 +69,12 @@ export function createPdfViewer({
   areaLayer.hidden = true;
   container.append(areaLayer);
   let area = null;
+  // v2.40 Snip: boxes of values already taken, drawn under the area layer.
+  const markLayer = document.createElement("div");
+  markLayer.className = "pdf-mark-layer";
+  markLayer.hidden = true;
+  container.append(markLayer);
+  let marks = [];
 
   function placeHighlightOverlay() {
     highlightCanvas.style.width = canvas.style.width || "0px";
@@ -79,6 +85,10 @@ export function createPdfViewer({
     areaLayer.style.height = canvas.style.height || "0px";
     areaLayer.style.left = `${canvas.offsetLeft}px`;
     areaLayer.style.top = `${canvas.offsetTop}px`;
+    markLayer.style.width = areaLayer.style.width;
+    markLayer.style.height = areaLayer.style.height;
+    markLayer.style.left = areaLayer.style.left;
+    markLayer.style.top = areaLayer.style.top;
   }
 
   function drawSourceHighlight() {
@@ -250,6 +260,7 @@ export function createPdfViewer({
 
       drawSourceHighlight();
       drawArea();
+      drawMarks();
 
       notifyPageChange();
       notifyZoomChange();
@@ -521,6 +532,7 @@ export function createPdfViewer({
     highlightCanvas.height = 0;
     highlightCanvas.hidden = true;
     stopAreaSelection();
+    setMarks([]);
 
     if (pageLabel) {
       pageLabel.textContent = "Page 1 of 1";
@@ -711,6 +723,7 @@ export function createPdfViewer({
 
   function drawArea() {
     areaLayer.replaceChildren();
+    if (area?.anyPage && !area.bbox) area.pageNumber = currentPage;
     const visible = Boolean(area && lastViewport && area.pageNumber === currentPage && !canvas.hidden);
     areaLayer.hidden = !visible;
     container.classList.toggle("is-area-mode", Boolean(area));
@@ -718,7 +731,7 @@ export function createPdfViewer({
     placeHighlightOverlay();
     if (!area.bbox) {
       const hint = makeAreaElement("pdf-area-hint");
-      hint.textContent = "Tarik kotak di sekeliling tabel";
+      hint.textContent = area.hint || "Tarik kotak di sekeliling tabel";
       areaLayer.append(hint);
       return;
     }
@@ -736,7 +749,9 @@ export function createPdfViewer({
       width: `${width * 100}%`,
       height: `${height * 100}%`,
     });
-    box.title = "Geser untuk memindahkan kotak. Klik dua kali untuk menambah garis kolom.";
+    box.title = area.guides
+      ? "Geser untuk memindahkan kotak. Klik dua kali untuk menambah garis kolom."
+      : "Geser untuk memindahkan kotak.";
     AREA_HANDLES.forEach((handle) => {
       const knob = makeAreaElement(`pdf-area-handle is-${handle}`, { areaPart: "handle", handle });
       knob.title = "Tarik untuk mengubah ukuran kotak";
@@ -843,7 +858,7 @@ export function createPdfViewer({
   }
 
   function onAreaDoubleClick(event) {
-    if (!area?.bbox || event.target?.dataset?.areaPart === "handle") return;
+    if (!area?.bbox || !area.guides || event.target?.dataset?.areaPart === "handle") return;
     event.preventDefault();
     event.stopPropagation();
     const [x, y] = eventToPage(event);
@@ -863,11 +878,99 @@ export function createPdfViewer({
   areaLayer.addEventListener("dblclick", onAreaDoubleClick);
 
   /** Start "Pilih area tabel" on the page shown now. */
-  function startAreaSelection({ onChange = null } = {}) {
+  function startAreaSelection({ onChange = null, guides = true, hint = "", anyPage = false } = {}) {
     if (!pdfDocument) return false;
-    area = { pageNumber: currentPage, bbox: null, columns: [], columnsTouched: false, onChange, drag: null };
+    area = { pageNumber: currentPage, bbox: null, columns: [], columnsTouched: false, onChange, drag: null, guides, hint, anyPage };
     drawArea();
     return true;
+  }
+
+  /** Remove the drawn box but stay in the mode, ready for the next one (v2.40 Snip). */
+  function clearAreaBox() {
+    if (!area) return;
+    area.bbox = null;
+    area.columns = [];
+    area.columnsTouched = false;
+    area.pageNumber = currentPage;
+    drawArea();
+  }
+
+  /**
+   * v2.40 Snip: boxes of values already taken. Each mark is
+   * { pageNumber, bbox, label, tone: "saved" | "focus" }.
+   */
+  function setMarks(next = []) {
+    marks = (Array.isArray(next) ? next : []).filter((mark) => Array.isArray(mark?.bbox) && mark.bbox.length >= 4);
+    drawMarks();
+  }
+
+  function drawMarks() {
+    markLayer.replaceChildren();
+    const visible = marks.filter((mark) => Number(mark.pageNumber) === currentPage);
+    markLayer.hidden = !visible.length || !lastViewport || canvas.hidden;
+    if (markLayer.hidden) return;
+    placeHighlightOverlay();
+    visible.forEach((mark) => {
+      const [x0, y0, x1, y1] = mark.bbox.map(Number);
+      const [fa, fb] = pageToFraction(x0, y0);
+      const [fc, fd] = pageToFraction(x1, y1);
+      const element = document.createElement("div");
+      element.className = `pdf-mark is-${mark.tone === "focus" ? "focus" : "saved"}`;
+      // v2.41: Hitung labels each have their own colour.
+      if (/^#[0-9a-f]{6}$/i.test(String(mark.color ?? ""))) {
+        element.classList.add("has-color");
+        element.style.setProperty("--mark-color", mark.color);
+        element.style.setProperty("--mark-fill", `${mark.color}1f`);
+      }
+      Object.assign(element.style, {
+        left: `${Math.min(fa, fc) * 100}%`,
+        top: `${Math.min(fb, fd) * 100}%`,
+        width: `${Math.abs(fc - fa) * 100}%`,
+        height: `${Math.abs(fd - fb) * 100}%`,
+      });
+      if (mark.label && String(mark.label).trim()) {
+        const tag = document.createElement("span");
+        tag.className = "pdf-mark-tag";
+        tag.textContent = mark.label;
+        element.append(tag);
+      }
+      markLayer.append(element);
+    });
+    placeMarkTags();
+  }
+
+  /**
+   * Labels go above their box unless that covers another box or label (two
+   * values on neighbouring lines); then right, below or left of it.
+   */
+  function placeMarkTags() {
+    const elements = [...markLayer.querySelectorAll(".pdf-mark")];
+    const boxes = elements.map((element) => element.getBoundingClientRect());
+    const layer = markLayer.getBoundingClientRect();
+    const placed = [];
+    const overlaps = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+    // The selected box is placed first, so its label gets the best spot.
+    const order = elements.map((element, index) => index)
+      .sort((a, b) => Number(elements[b].classList.contains("is-focus")) - Number(elements[a].classList.contains("is-focus")));
+    order.forEach((index) => {
+      const tag = elements[index].querySelector(".pdf-mark-tag");
+      if (!tag) return;
+      const box = boxes[index];
+      const width = tag.offsetWidth;
+      const height = tag.offsetHeight;
+      const spots = [
+        ["above", box.left, box.top - height - 1],
+        ["right", box.right + 3, box.top],
+        ["below", box.left, box.bottom + 1],
+        ["left", box.left - width - 3, box.top],
+      ].map(([side, left, top]) => ({ side, rect: { left, top, right: left + width, bottom: top + height } }));
+      const free = spots.find(({ rect }) => rect.top >= layer.top - 2 && rect.left >= layer.left - 2 && rect.right <= layer.right + 2
+        && !boxes.some((other, otherIndex) => otherIndex !== index && overlaps(rect, other))
+        && !placed.some((other) => overlaps(rect, other)));
+      const chosen = free ?? spots[box.top - height < layer.top ? 2 : 0];
+      elements[index].classList.add(`is-tag-${chosen.side}`);
+      placed.push(chosen.rect);
+    });
   }
 
   /** Show column guides the server suggested; they stay "suggested" until moved. */
@@ -1029,6 +1132,8 @@ export function createPdfViewer({
     setAreaColumns,
     setAreaSelection,
     stopAreaSelection,
+    clearAreaBox,
+    setMarks,
     getAreaSelection: areaSnapshot,
     isAreaSelecting: () => Boolean(area),
     getPageTextWords,

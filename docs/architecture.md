@@ -57,6 +57,8 @@ File penting di `backend/engine/`:
 - `render_budget.py`: membatasi ukuran render supaya halaman raksasa tidak menghabiskan memori.
 - `document_conversion.py`: konversi Word (LibreOffice) dan gambar (Pillow, PyMuPDF) ke PDF.
 - `book_xlsx.py` dan `layout_xlsx.py`: Excel semua halaman dan Excel yang meniru tata letak tabel.
+- `hitung_xlsx.py`: sheet *Pengecekan* untuk cek Hitung. Nilai yang dipakai ditulis di sheet, dan kolom hasilnya berupa rumus Excel (`=B9*C9`, `SUMPRODUCT` dengan kolom *Ikut*, `IF(ABS(...)<=toleransi,"✓","✗")`). Sheet ini ditulis setelah `neutralize_formulas`, karena rumusnya memang disengaja; nilai dari dokumen tetap disimpan sebagai teks.
+- `snip_xlsx.py`: Excel dari tab Snip (sheet *Text snip* dengan angka, tanggal, dan catatan asal tiap sel, ditambah satu sheet per Table snip).
 
 ### Ekstraksi tabel
 
@@ -74,6 +76,10 @@ Hasil tabel selalu membawa `headers` dan `rows` untuk ditampilkan, ditambah koor
 
 Tabel dari *Pilih area tabel* dibuat oleh `backend/engine/area_table.py` lewat `POST /api/documents/area-table`. Browser mengirim kata-kata di dalam kotak yang ditarik pengguna (dari `ocr_words` hasil OCR halaman itu, atau dari teks PDF lewat PDF.js) beserta garis kolomnya, dan server menyusunnya menjadi baris dan kolom. Tidak ada file yang diunggah ulang dan tidak ada yang disimpan di server.
 
+Cek Hitung ikut dikirim dalam permintaan ekspor (`checks` di `/api/documents/export/workbook` dan `/api/snips/export/xlsx`), lalu ditulis ke sheet *Pengecekan*. Isian yang tidak berbentuk benar diabaikan, bukan membuat ekspor gagal.
+
+Ekspor tab Snip lewat `POST /api/snips/export/xlsx`. Browser mengirim isi sesi Snip (nama dan tipe kolom, isi tiap sel beserta halaman asalnya, dan Table snip); server hanya menyusun file Excel dan tidak menyimpan apa pun. Pembacaan angka dan tanggal dilakukan di browser dan dicek ulang di server sebelum ditulis sebagai angka atau tanggal Excel. Batasnya sama dengan ekspor lain (32 MB, 500 ribu sel).
+
 Endpoint `/documents/compare` dan `/documents/corrections/suggest` masih ada dari tahap pengembangan sebelumnya, tetapi tidak dipanggil oleh tampilan saat ini.
 
 ## Frontend
@@ -82,12 +88,14 @@ Frontend memakai Vite dengan JavaScript biasa (tanpa framework) dan PDF.js untuk
 
 - `app.js`: titik masuk, memilih alur kerja.
 - `single-pdf.js`, `multi-document.js`, `history-view.js`: tiga alur kerja (Single PDF dan Digital / Scan, Multi-document, Riwayat).
+- `hitung-formula.js`, `hitung-panel.js`, `hitung-sources.js`: 🧮 Hitung. `hitung-formula.js` membaca rumus (+ − × ÷, kurung, Σ, %), menghitung nilai tunggal dan daftar (per baris, dengan satu nilai berlaku untuk semua baris), dan mencocokkan angka (toleransi satu satuan digit terakhir yang tercetak), teks (✓/≈/✗), dan tanggal, tanpa DOM. `hitung-panel.js` adalah panelnya (label, kotak rumus, daftar hasil, kolom hasil di tabel, kotak berwarna di PDF) dan tidak tahu asal nilainya; Single PDF dan Snip memberinya adapter. `hitung-sources.js` membaca nilai dari tabel hasil ekstraksi lewat `hitung_key` yang disimpan di tabel, supaya label tetap menunjuk tabel yang sama setelah diedit, diambil ulang, atau dibuka dari Riwayat. Label dan cek disimpan di `result.hitung` (Riwayat) atau di sesi Snip.
+- `snip-workflow.js`: tab Snip (antrean dokumen, pratinjau, Text snip, Table snip, Salin, Ekspor Excel, dan penyimpanan sesi di localStorage). Status sesinya dipegang `snip-session.js` (kolom, dokumen, isi sel, Urungkan/Ulangi, Table snip) tanpa DOM, dan pembacaan teks di dalam kotak, angka, serta tanggal ada di `snip-values.js`. Seperti Riwayat, membuka tab Snip tidak menghapus pekerjaan yang sedang terbuka di Single PDF atau Multi-document.
 - `api.js`: semua request ke backend, termasuk upload, pemantauan progres, dan pengambilan hasil.
 - `extraction-table.js`: tampilan tabel, tanda kuning, koreksi, salin, dan ekspor.
 - `table-edit.js`, `table-edit-menu.js`: perubahan susunan tabel (sisip/hapus baris dan kolom, header, pisah/gabung kolom dan baris), menu klik kanan, Urungkan/Ulangi, dan Kembalikan ke hasil asli. Setiap perubahan ikut menggeser data pendamping tabel (koordinat sumber, tanda kuning, koreksi) supaya tetap menunjuk ke sel yang benar.
 - `area-select.js`: mode *Pilih area tabel* (kotak dan garis kolom di pratinjau, pratinjau tabel, Ambil tabel) dan *Ambil ulang tabel* (Ganti Tabel N, Tambah sebagai tabel baru, konfirmasi kalau tabel lama sudah diedit).
 - `area-geometry.js`: posisi baris data tabel di halaman, garis kolom dari sel-selnya, dan tabel mana yang tertimpa kotak pilihan.
-- `pdf-viewer.js`, `workspace-keys.js`, `table-maximize.js`: pratinjau PDF, zoom, tombol keyboard, dan popup ⤢ Perbesar.
+- `pdf-viewer.js`, `workspace-keys.js`, `table-maximize.js`: pratinjau PDF, zoom, tombol keyboard, dan popup ⤢ Perbesar. Sejak v2.40 pratinjau juga bisa menampilkan kotak penanda berlabel (`setMarks`) untuk isian Snip yang sudah diambil.
 - `document-suggestions.js`, `suggestion-panel.js`, `correction-library.js`: fitur Saran. Kata yang dicurigai dicari dari teks yang berulang di dokumen yang sama, dan penggantian yang disetujui disimpan di IndexedDB untuk dokumen berikutnya.
 - `history-store.js`: penyimpanan Riwayat di IndexedDB, dengan umur 24 jam.
 - `document-input.js`: format file yang diterima dan konversi Word/gambar sebelum diproses.

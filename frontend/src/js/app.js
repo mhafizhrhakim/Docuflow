@@ -3,6 +3,7 @@ import { checkApiHealth } from "./api.js";
 import { createSinglePdfWorkflow } from "./single-pdf.js";
 import { createMultiDocumentWorkflow } from "./multi-document.js";
 import { createHistoryWorkflow } from "./history-view.js";
+import { createSnipWorkflow } from "./snip-workflow.js";
 import "./workspace-keys.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -13,6 +14,7 @@ const replaceButton = $("#replace-document-button");
 const singleWorkflowElement = $("#single-workflow");
 const multiWorkflowElement = $("#multi-workflow");
 const historyWorkflowElement = $("#history-workflow");
+const snipWorkflowElement = $("#snip-workflow");
 const pageFilterBar = $("#page-filter-bar");
 const pageFilterInputs = [...document.querySelectorAll('input[name="page-filter"]')];
 const documentName = $("#document-name");
@@ -31,6 +33,10 @@ function updateDocumentIdentity(name, meta) {
 
 const singleWorkflow = createSinglePdfWorkflow({
   onDocumentInfo: updateDocumentIdentity,
+  onOpenInSnip: async ({ page }) => {
+    await setMode("snip");
+    await snipWorkflow.addFromSingle({ page });
+  },
 });
 
 const multiWorkflow = createMultiDocumentWorkflow({
@@ -58,6 +64,12 @@ const historyWorkflow = createHistoryWorkflow({
   },
 });
 
+// v2.40 Snip: like Riwayat, visiting it keeps the open Single/Multi work.
+const snipWorkflow = createSnipWorkflow({
+  root: snipWorkflowElement,
+  getSingleDocument: () => singleWorkflow.getCurrentDocument(),
+});
+
 async function setMode(mode) {
   const previousMode = currentMode;
   currentMode = mode;
@@ -76,14 +88,20 @@ async function setMode(mode) {
   singleWorkflowElement.dataset.pageFilter = filter;
   multiWorkflowElement.hidden = mode !== "multi";
   historyWorkflowElement.hidden = mode !== "history";
-  fileInput.multiple = mode === "multi";
+  snipWorkflowElement.hidden = mode !== "snip";
+  fileInput.multiple = mode === "multi" || mode === "snip";
   fileInput.value = "";
 
-  chooseButton.textContent = mode === "multi" ? "＋ Pilih beberapa dokumen" : "＋ Pilih dokumen";
+  chooseButton.textContent = mode === "multi" || mode === "snip" ? "＋ Pilih beberapa dokumen" : "＋ Pilih dokumen";
   replaceButton.textContent = "Ganti dokumen";
   if (previousMode === "history" && mode !== "history") await historyWorkflow.hide();
+  if (previousMode === "snip" && mode !== "snip") snipWorkflow.hide();
   if (mode === "history") {
     await historyWorkflow.show();
+    return;
+  }
+  if (mode === "snip") {
+    await snipWorkflow.show();
     return;
   }
   // Switching between Single and Multi starts fresh (results stay in Riwayat);
@@ -123,6 +141,8 @@ fileInput.addEventListener("change", async () => {
   }
   if (currentMode === "multi") {
     void multiWorkflow.handleFiles(files);
+  } else if (currentMode === "snip") {
+    void snipWorkflow.addFiles(files);
   } else {
     void singleWorkflow.handleFiles(files);
   }

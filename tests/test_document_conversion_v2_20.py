@@ -247,7 +247,7 @@ def test_convert_endpoint_refuses_unsupported_and_broken_files(browser_session_c
 def test_health_and_formats_report_word_support(browser_session_client_factory):
     client, _csrf = browser_session_client_factory()
     health = client.get("/api/health").json()
-    assert health["version"] == "2.39.0"
+    assert health["version"] == "2.41.0"
     assert health["formats"]["pdf"] is True and health["formats"]["png"] is True
     assert health["formats"]["docx"] is docx_conversion_available()
     assert client.get("/api/documents/formats").json()["docx"] is docx_conversion_available()

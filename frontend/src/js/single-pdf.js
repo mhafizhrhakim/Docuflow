@@ -9,7 +9,9 @@ import {
   needsConversion,
 } from "./document-input.js";
 import { isScanPage, pageHasNativeText, pageType } from "./page-classification.mjs";
-import { buildExportBook, collectSelectedTables, copyTablesToClipboard, downloadExportBook, downloadLayoutXlsx, downloadTablesAsCsv, downloadTablesAsXlsx, renderDetectedTables, isSourceDataTable } from "./extraction-table.js";
+import { buildExportBook, collectSelectedTables, copyTablesToClipboard, downloadExportBook, downloadLayoutXlsx, downloadTablesAsCsv, downloadTablesAsXlsx, renderDetectedTables, isSourceDataTable, notifyTableEdited } from "./extraction-table.js";
+import { createHitungPanel } from "./hitung-panel.js";
+import { findInPages, tableSource } from "./hitung-sources.js";
 import { registerPane } from "./workspace-keys.js";
 import { createElapsedTimer } from "./elapsed-timer.js";
 import { addTableMaximizeButton } from "./table-maximize.js";
@@ -19,8 +21,10 @@ import { createAreaSelector } from "./area-select.js";
 
 const $ = (selector) => document.querySelector(selector);
 
-export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
+export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSnip = null } = {}) {
   const fileInput = $("#pdf-input");
+  // v2.40: "✂ Buka di Snip" hands the finished document to the Snip tab.
+  const openInSnipButton = $("#open-in-snip-button");
   const documentName = $("#document-name");
   const documentMeta = $("#document-meta");
   const classificationStatus = $("#classification-status");
@@ -743,6 +747,69 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     },
   });
 
+  // v2.41 🧮 Hitung: one set of labels and checks per document, shared by
+  // the digital and the scan panel; the box shows in the panel it was opened from.
+  const hitungButtons = { digital: $("#digital-hitung-button"), scan: $("#scan-hitung-button") };
+  const hitungHosts = { digital: $("#digital-hitung-host"), scan: $("#scan-hitung-host") };
+  const hitungTables = tableSource({
+    find: (key) => findInPages(analysisResult?.pages ?? allPages, key),
+    scopes: () => [digitalTableContainer, scanTableContainer],
+  });
+  const hitung = createHitungPanel({
+    ...hitungTables,
+    scopes: () => [digitalTableContainer, scanTableContainer],
+    setMarks: (marks) => {
+      digitalViewer.setMarks(marks);
+      scanViewer.setMarks(marks);
+    },
+    locate: (location) => {
+      const viewer = scanPages.includes(Number(location?.pageNumber)) ? scanViewer : digitalViewer;
+      void viewer.highlightSource(location);
+    },
+    load: () => analysisResult?.hitung ?? null,
+    save: (state) => {
+      if (!analysisResult) return;
+      analysisResult.hitung = state;
+      notifyTableEdited();
+    },
+  });
+
+  function refreshHitungButtons() {
+    const ready = analysisState === "complete";
+    // While Hitung is open its panel takes the full width (the extra
+    // "A × B" and "Cek" columns need the room); the other panel goes below.
+    const grid = digitalTableContainer.closest(".extraction-grid");
+    const openKind = Object.keys(hitungHosts).find((kind) => hitung.isActive() && hitung.hostIs(hitungHosts[kind]));
+    grid?.classList.toggle("is-hitung-wide", Boolean(openKind));
+    grid?.querySelectorAll(".extraction-card").forEach((card) => card.classList.toggle("is-hitung-first", card.dataset.pageKind === openKind));
+    Object.entries(hitungButtons).forEach(([kind, button]) => {
+      if (!button) return;
+      const pages = kind === "scan" ? scanPages : digitalPages;
+      button.disabled = !ready || !pages.length;
+      const on = hitung.isActive() && hitung.hostIs(hitungHosts[kind]);
+      button.classList.toggle("is-on", on);
+      button.setAttribute("aria-pressed", String(on));
+      const count = hitung.count();
+      button.replaceChildren("🧮 Hitung");
+      if (count && !button.disabled) {
+        const chip = document.createElement("span");
+        chip.className = "hitung-count";
+        chip.textContent = String(count);
+        button.append(chip);
+      }
+    });
+  }
+  hitung.onChange(refreshHitungButtons);
+  Object.entries(hitungButtons).forEach(([kind, button]) => {
+    button?.addEventListener("click", () => hitung.toggle(hitungHosts[kind]));
+  });
+
+  function resetHitung(saved = null) {
+    if (hitung.isActive()) hitung.close();
+    hitung.reset(saved);
+    refreshHitungButtons();
+  }
+
   // v2.36: "Saran (n)" — only scan pages are read by OCR, so only the scan
   // table gets suggestions; digital pages still count as evidence.
   const scanCard = document.querySelector('.extraction-card[data-page-kind="scan"]');
@@ -798,6 +865,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     analysisResult = null;
     analysisState = "not_started";
     analysisError = null;
+    if (openInSnipButton) openInSnipButton.hidden = true;
+    resetHitung(null);
 
     allPages = [];
     digitalPages = [];
@@ -963,6 +1032,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
     analysisResult = null;
     analysisState = "analyzing";
     analysisError = null;
+    if (openInSnipButton) openInSnipButton.hidden = true;
+    resetHitung(null);
 
     allPages = [];
     refreshDocumentExport();
@@ -1140,6 +1211,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
         .map((page) => page.page_number);
 
       analysisState = "complete";
+      if (openInSnipButton) openInSnipButton.hidden = typeof onOpenInSnip !== "function";
+      resetHitung(result.hitung ?? null);
 
       updateClassificationCounts();
       refreshDocumentExport();
@@ -1474,6 +1547,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
         mode: "pages",
         documents: [{ name, pages: allPages }],
       });
+      // v2.41: the checks go into a "Pengecekan" sheet with real formulas.
+      if (format === "xlsx" && hitung.count()) book.checks = hitung.exportChecks();
       button.disabled = true;
       if (documentExportStatus) documentExportStatus.textContent = "Menyiapkan ekspor semua halaman…";
       try {
@@ -1537,10 +1612,28 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {} } = {}) {
   });
 
 
+  openInSnipButton?.addEventListener("click", () => {
+    if (analysisState !== "complete" || typeof onOpenInSnip !== "function") return;
+    void onOpenInSnip({ page: focusedPage || activeDigitalPage || activeScanPage || 1 });
+  });
+
   resetUi();
 
   return {
     handleFiles,
+    /**
+     * v2.40: the finished document for the Snip tab. ``ocrSkipped`` is true
+     * in "Digital / Scan" with digital pages only, where scans have no OCR.
+     */
+    getCurrentDocument: () => (analysisState === "complete" && selectedFile && analysisResult
+      ? {
+        file: selectedFile,
+        name: lastSource?.name ?? selectedFile.name,
+        result: analysisResult,
+        historyId,
+        ocrSkipped: pageFilter === "digital",
+      }
+      : null),
     /** Show a Riwayat result exactly as Single PDF showed it (v2.35). */
     openStored: ({ file, result, id, extractedLabel }) =>
       handleFiles([file], { stored: { result, id, extractedLabel } }),
