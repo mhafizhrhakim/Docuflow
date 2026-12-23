@@ -1,218 +1,121 @@
 # Arsitektur DocuFlow
 
-## Alur aplikasi
+Dokumen ini menjelaskan bagian-bagian DocuFlow dan bagaimana sebuah dokumen diproses dari upload sampai menjadi tabel di layar. Cara instalasi ada di [DEPLOYMENT.md](../DEPLOYMENT.md), dan alasan di balik aturan ekstraksi ada di [DECISIONS.md](DECISIONS.md).
+
+## Komponen
 
 ```text
 Browser (Vite + PDF.js)
-        │ /api/*
-        ▼
-FastAPI (backend.main:app)
-        │
-        ├── PyMuPDF: buka PDF, baca teks/struktur native, klasifikasikan halaman
-        ├── RapidOCR + ONNX Runtime: baca halaman scan secara lokal
-        └── table_extractor: deteksi tabel, rekonstruksi baris/kolom, tandai hasil yang perlu ditinjau
+        |  /api/*
+        v
+Nginx (container frontend)
+        |
+        v
+FastAPI (container backend, satu proses)
+        |-- antrean job dan scheduler sumber daya
+        |-- PyMuPDF dan PDF.js (Node): teks dan garis halaman digital
+        |-- RapidOCR + ONNX Runtime: halaman scan
+        |-- LibreOffice, Pillow: konversi Word dan gambar ke PDF
+        |-- SQLite: sesi browser dan progres job
+        '-- folder data: upload sementara, cache, hasil job
 ```
 
-`npm run dev` menjalankan Vite di `127.0.0.1:5173` dan Uvicorn di `127.0.0.1:8000`. Vite meneruskan route `/api` ke backend. Entry point backend adalah `backend.main:app`.
+Saat pengembangan, `npm run dev` menjalankan Vite di `127.0.0.1:5173` dan Uvicorn di `127.0.0.1:8000`. Vite meneruskan `/api` ke backend. Di server, Nginx menyajikan hasil build frontend dan meneruskan `/api` ke container backend. Titik masuk backend adalah `backend.main:app`.
 
-## Alur pemrosesan dokumen
+## Alur satu dokumen
 
-1. Frontend memuat preview menggunakan PDF.js.
-2. Frontend mengirim PDF ke `POST /api/documents/inspect`.
-3. `document_parser.inspect_pdf()` memeriksa setiap halaman dan memakai klasifikasi per halaman:
-   - Halaman dengan teks/struktur native diproses melalui jalur PyMuPDF.
-   - Halaman scan atau halaman dengan gambar halaman penuh diarahkan ke OCR lokal RapidOCR.
-   - Dokumen campuran dapat menggunakan jalur berbeda pada halaman berbeda.
-4. `table_extractor.extract_tables_from_page()` mencari kandidat tabel native dan membentuk baris/kolom dari struktur atau posisi teks. Untuk scan, hasil kata OCR dan koordinatnya dapat dipakai dalam rekonstruksi geometri.
-5. Hasil tabel, metadata halaman, koordinat sumber yang tersedia, status OCR, dan indikator yang perlu ditinjau dikirim ke frontend.
-6. Frontend menampilkan hasil pada halaman/dokumen yang sesuai. Copy memakai TSV; ekspor CSV dibuat dari tabel.
+1. Kalau file berupa Word atau gambar, browser mengirimnya ke `POST /api/documents/convert` dan menerima PDF. PDF itu yang dipakai untuk pratinjau dan ekstraksi.
+2. Browser membuat ID progres (`POST /api/documents/inspect/progress/{id}/start`), lalu mengunggah PDF ke `POST /api/documents/inspect` dengan `async_job=true`. Server menyimpan file dengan nama acak, memasukkannya ke antrean, dan langsung menjawab HTTP 202.
+3. Scheduler (`backend/runtime/resource_scheduler.py`) menjalankan job kalau ada CPU dan RAM yang cukup. Selama menunggu, browser melihat posisinya di antrean.
+4. `document_parser.inspect_pdf()` memeriksa setiap halaman. `page_classifier.py` menentukan apakah halaman itu digital atau scan berdasarkan teks bawaan dan luas gambar di halaman.
+   - Halaman digital dibaca dari teks dan garis di dalam PDF (PyMuPDF, dibantu PDF.js lewat `pdfjs_native.py`).
+   - Halaman scan dirender, diluruskan, dibersihkan dari stempel berwarna, lalu dibaca OCR (`ocr_adapter.py`). Deteksi teks memakai RapidOCR, sedangkan pembaca teksnya PP-OCRv6 small.
+5. `table_extraction/pipeline.py` mencari tabel di halaman, menyusun baris dan kolom, mengisi judul tabel, menjalankan pemeriksaan silang, dan memberi tanda kuning pada bagian yang meragukan.
+6. Browser memantau progres lewat `GET /api/documents/inspect/progress/{id}`. Begitu halaman digital selesai, hasil sementara bisa diambil dari `.../jobs/{id}/partial` sehingga tabel digital tampil lebih dulu.
+7. Setelah job selesai, browser mengambil hasil lengkap dari `GET /api/documents/inspect/jobs/{id}/result` (JSON yang dikompres gzip), lalu langsung menghapus salinannya di server.
+8. Di browser, tabel ditampilkan, bisa dikoreksi, dicari kata yang perlu Saran, disimpan ke Riwayat (IndexedDB), dan diekspor. Ekspor Excel dibuat di server (`/api/documents/export/xlsx` dan `/workbook`) dari tabel yang dikirim browser, termasuk koreksinya.
 
-Header yang tidak ditemukan tidak selalu menghentikan ekstraksi. Header continuation dapat diwarisi dalam kondisi yang memenuhi aturan parser. Nilai yang meragukan tidak seharusnya dianggap benar tanpa pemeriksaan sumber.
+Kalau dokumen yang sama diunggah lagi oleh sesi yang sama dan versi mesin ekstraksinya belum berubah, hasilnya diambil dari cache.
 
-## Workflow frontend
+## Backend
 
-### Single PDF
+| Folder | Isi |
+| --- | --- |
+| `backend/api/routes/` | Endpoint dokumen (konversi, upload, progres, hasil, cache), ekspor Excel, sesi, dan health. |
+| `backend/engine/` | Pemrosesan dokumen: klasifikasi halaman, OCR, ekstraksi tabel, konversi, dan pembuatan Excel. |
+| `backend/runtime/` | Antrean job, scheduler CPU/RAM, dan deteksi sumber daya mesin atau container. |
+| `backend/cache/` | Cache hasil, hasil job yang menunggu diambil, dan pembersihan berkala. |
+| `backend/sessions/` | Sesi browser anonim dan progres job di SQLite. |
+| `backend/config/` | Pembacaan konfigurasi dari environment dan `.env`. |
 
-Workflow Single menerima satu PDF, menampilkan preview dan navigasi halaman, klasifikasi halaman, serta tabel hasil. Progress memakai endpoint progress yang sama dengan workflow Multi-document.
+File penting di `backend/engine/`:
 
-### Multi-document
+- `document_parser.py`: mengatur proses per halaman dan menggabungkan hasilnya.
+- `page_classifier.py`: menentukan halaman digital atau scan.
+- `ocr_adapter.py`: render halaman, pelurusan, penghapusan stempel, OCR, dan cache OCR per halaman.
+- `pdfjs_native.py` dan `pdfjs_table_bridge.mjs`: membaca teks dan garis PDF digital lewat PDF.js.
+- `render_budget.py`: membatasi ukuran render supaya halaman raksasa tidak menghabiskan memori.
+- `document_conversion.py`: konversi Word (LibreOffice) dan gambar (Pillow, PyMuPDF) ke PDF.
+- `book_xlsx.py` dan `layout_xlsx.py`: Excel semua halaman dan Excel yang meniru tata letak tabel.
 
-Workflow Multi membuat kartu dan viewer terpisah untuk setiap dokumen. Setiap dokumen dikirim dan diproses secara independen melalui endpoint inspeksi yang sama; progress kartu dan progres keseluruhan didasarkan pada halaman yang dilaporkan selesai.
+### Ekstraksi tabel
 
-## Progress API, Session, dan Penyimpanan
+Semua ada di `backend/engine/table_extraction/`, diatur oleh `pipeline.py`. Kelompok utamanya:
 
-DocuFlow menggunakan SQLite untuk menyimpan anonymous browser session dan metadata progress inspection job.
+- Deteksi tabel: `native_detector.py` (tabel bergaris di PDF digital), `ocr_raster_detector.py` (garis tabel di gambar scan), `geometry_extraction.py` (tabel tanpa garis, dari posisi teks), `table_classifier.py` (membedakan tabel, formulir, dan bukan tabel), `reconciliation.py` (memilih kandidat yang paling cocok).
+- Header dan kolom: `header_resolver.py`, `ocr_geometry.py` (header dan baris dari posisi kata OCR), `column_split.py`, `table_titles.py`.
+- Baris: `row_reconstructor.py`, `row_repair.py` (baris bernomor), `table_continuation.py` (tabel yang bersambung ke halaman berikutnya), `parent_child.py` (judul grup dan item di bawahnya).
+- Perbaikan nilai scan: `numeric_recovery.py`, `ocr_text_recovery.py`, `scan_cell_repairs.py`, `occlusion_repair.py` (sel tertutup stempel atau coretan), `column_vocabulary.py`.
+- Kolom khusus: `signature_cells.py` (kolom Paraf/TTD berisi ✓ atau kosong), `key_value_extraction.py` (panel label dan nilai), `summary_extraction.py` (blok total).
+- Pemeriksaan dan tanda kuning: `consistency_checks.py` (misalnya Qty × harga dibanding jumlah), `validation.py`, `smart_review.py` (alasan setiap tanda, dikelompokkan per baris), `structural_recognition.py` (anotasi asal setiap sel).
+- Kamus: `hunspell_adapter.py`, `local_dictionary.py`, dan `symspell_index.py`. Kamus Hunspell (Indonesia dan Inggris) dipakai antara lain untuk memulihkan spasi yang hilang di kata hasil OCR. Rinciannya di [hunspell-dictionaries.md](hunspell-dictionaries.md).
 
-Database menggunakan mode WAL dan foreign key. Lokasi database secara default berada di `backend/storage/data/docuflow.sqlite3` dan dapat diubah melalui `DOCUFLOW_DATABASE_PATH` atau `DOCUFLOW_DATA_DIR`.
+Hasil tabel selalu membawa `headers` dan `rows` untuk ditampilkan, ditambah koordinat sumber setiap baris dan sel, tanda tinjau, dan alasannya. Isi asli dari PDF atau OCR tidak pernah ditimpa; koreksi pengguna disimpan terpisah.
 
-### Browser Session
+Endpoint `/documents/compare` dan `/documents/corrections/suggest` masih ada dari tahap pengembangan sebelumnya, tetapi tidak dipanggil oleh tampilan saat ini.
 
-- Tidak menggunakan login, signup, akun, atau role.
-- Setiap browser session memiliki opaque cookie token.
-- Database hanya menyimpan SHA-256 hash token, CSRF token, dan metadata masa berlaku.
-- Default session TTL adalah 24 jam.
-- Inspection job terhubung dengan pemilik browser session.
+## Frontend
 
-### Inspection Job dan Progress
+Frontend memakai Vite dengan JavaScript biasa (tanpa framework) dan PDF.js untuk pratinjau. File di `frontend/src/js/`:
 
-Metadata job disimpan dalam tabel `inspection_jobs`, termasuk status, progress, waktu pembuatan, pembaruan, dan kedaluwarsa.
+- `app.js`: titik masuk, memilih alur kerja.
+- `single-pdf.js`, `multi-document.js`, `history-view.js`: tiga alur kerja (Single PDF dan Digital / Scan, Multi-document, Riwayat).
+- `api.js`: semua request ke backend, termasuk upload, pemantauan progres, dan pengambilan hasil.
+- `extraction-table.js`: tampilan tabel, tanda kuning, koreksi, salin, dan ekspor.
+- `pdf-viewer.js`, `workspace-keys.js`, `table-maximize.js`: pratinjau PDF, zoom, tombol keyboard, dan popup ⤢ Perbesar.
+- `document-suggestions.js`, `suggestion-panel.js`, `correction-library.js`: fitur Saran. Kata yang dicurigai dicari dari teks yang berulang di dokumen yang sama, dan penggantian yang disetujui disimpan di IndexedDB untuk dokumen berikutnya.
+- `history-store.js`: penyimpanan Riwayat di IndexedDB, dengan umur 24 jam.
+- `document-input.js`: format file yang diterima dan konversi Word/gambar sebelum diproses.
+- `progress.js`, `elapsed-timer.js`, `concurrency.js`: tampilan progres, penghitung waktu, dan pembatas jumlah pekerjaan yang berjalan bersamaan di browser.
 
-Progress menyimpan informasi numerik/status pemrosesan, bukan isi dokumen atau hasil tabel.
+## Sesi dan data
 
-Job yang masih berjalan ketika aplikasi restart ditandai sebagai interrupted/failed.
+- Tidak ada login, akun, atau peran. Setiap browser mendapat token sesi acak di cookie HttpOnly. Database hanya menyimpan hash SHA-256 dari token itu, token CSRF, dan waktu kedaluwarsanya (default 24 jam).
+- Setiap job terikat ke sesi pemiliknya. Sesi lain tidak bisa melihat progres atau hasilnya.
+- SQLite berjalan dalam mode WAL. Lokasinya `backend/storage/data/docuflow.sqlite3`, bisa diubah lewat `DOCUFLOW_DATABASE_PATH` atau `DOCUFLOW_DATA_DIR`.
+- Progres job hanya menyimpan angka dan status, bukan isi dokumen.
+- Job yang masih berjalan saat server restart ditandai terhenti, dan browser langsung meminta pengguna mengunggah ulang.
 
-### Storage dan Cache
+Umur data di server:
 
-Direktori penyimpanan default:
+| Data | Umur |
+| --- | --- |
+| File upload sementara | selama antre dan diproses (dibersihkan paling lambat 30 menit kalau tertinggal) |
+| Cache hasil ekstraksi | 24 jam |
+| Cache OCR per halaman | 24 jam |
+| Hasil job | sampai diambil browser, paling lama 1 jam |
+| Sesi | 24 jam |
 
-- `backend/storage/data/`: persistent application data.
-- `uploads/`: temporary upload staging.
-- `result-cache/`: reusable document result cache.
-
-Lokasi dapat disesuaikan melalui environment configuration.
-
-Default konfigurasi:
-
-- Upload TTL: 30 menit.
-- Session TTL: 24 jam.
-- Result cache idle TTL: 24 jam.
-- Result cache maximum age: 24 jam (v2.19; sama dengan umur Riwayat di browser).
-- OCR cache maximum age: 24 jam (v2.19).
-- Job result: dihapus begitu diambil browser; paling lama 1 jam.
-- Riwayat: di browser pengguna (IndexedDB), 24 jam sejak ekstraksi. Menghapus dari Riwayat juga menghapus cache hasil dan cache OCR dokumen itu di server.
-- Cleanup interval: 30 menit.
-- Result cache maximum size: otomatis, 5% ruang disk yang tersedia (min. 512 MB).
-- Maximum PDF upload: tidak dibatasi; upload hanya ditolak bila disk server tidak cukup (v2.16).
-
-### Temporary Data Lifecycle
-
-Cleanup dijalankan saat startup dan secara berkala ketika aplikasi aktif.
-
-Komponen cleanup meliputi:
-
-1. Abandoned upload staging.
-2. OCR cache.
-3. Legacy OCR cache.
-4. Document result cache.
-5. Expired session dan inspection job data.
-
-Kegagalan cleanup dicatat dan tidak dimaksudkan untuk menghentikan keseluruhan proses inspeksi dokumen.
-### Arsitektur Backend Modular
-
-Backend dipisahkan berdasarkan tanggung jawab:
-
-- `backend/api/`: endpoint dan routing API.
-- `backend/cache/`: pengelolaan cache.
-- `backend/config/`: konfigurasi aplikasi.
-- `backend/engine/`: pemrosesan dokumen, PDF, OCR, dan ekstraksi.
-- `backend/runtime/`: scheduler dan pengelolaan resource.
-- `backend/sessions/`: browser session dan inspection job.
-- `backend/storage/`: penyimpanan data runtime.
-
-### Modul Table Extraction
-
-Direktori: `backend/engine/table_extraction/`
-
-- `page_analysis.py`: analisis halaman.
-- `native_detector.py`: deteksi kandidat tabel native.
-- `geometry_extraction.py`: ekstraksi berbasis geometri.
-- `header_resolver.py`: resolusi header.
-- `ocr_geometry.py`: analisis geometri OCR.
-- `ocr_raster_detector.py`: deteksi tabel pada raster.
-- `ocr_text_recovery.py`: pemulihan teks OCR.
-- `ocr_correction.py`: koreksi hasil OCR.
-- `local_dictionary.py`: pengelolaan kosakata lokal.
-- `numeric_recovery.py`: pemulihan nilai numerik.
-- `key_value_extraction.py`: ekstraksi pasangan key-value.
-- `models.py`: model dan struktur data.
-- `parent_child.py`: penanganan relasi parent-child.
-- `text_utils.py`: utilitas pemrosesan teks.
-- `reconciliation.py`: rekonsiliasi kandidat tabel.
-- `row_reconstructor.py`: rekonstruksi baris.
-- `table_classifier.py`: klasifikasi tabel.
-- `table_continuation.py`: penanganan tabel lanjutan.
-- `summary_extraction.py`: ekstraksi bagian ringkasan.
-- `validation.py`: validasi hasil.
-- `pipeline.py`: koordinasi proses ekstraksi.
-
-### Structural Recognition Phase 4D
-
-`table_extraction.structural_recognition` menambahkan anotasi struktural tanpa
-mengubah kontrak `headers` dan `rows` yang sudah dipakai frontend. Output
-menyediakan header elements, klasifikasi baris (`table_header` dan
-`data_row`), cell-to-source geometry, status provenance OCR, context elements
-(`section_context`, `parent_item_context`, `continuation`, dan `needs_review`),
-continuation segments, serta relasi parent-child.
-
-Urutan `rows` tidak diurutkan ulang oleh anotasi struktural. Jika geometri
-sumber menunjukkan urutan vertikal yang bertentangan, hasil dipertahankan dan
-ditandai untuk review. Status urutan membedakan `verified`, `partial`,
-`mismatch`, dan `unavailable`, sehingga tidak adanya geometri tidak dianggap
-sebagai bukti urutan yang benar.
-
-Konteks sebelum baris pertama dan parent-item context memakai jalur pemrosesan
-bersama untuk halaman digital dan OCR. Langkah OCR-specific cleanup tetap
-terpisah. Continuation yang ditemukan pada ekstraksi geometri maupun rekonsiliasi
-baris menyimpan row/column reference dan bounding box sumber bila tersedia.
-
-Kontrak ini merupakan fondasi Phase 4D, bukan klaim bahwa seluruh audit
-dokumen vendor atau seluruh klasifikasi struktural telah selesai.
-Test terkait berada di `tests/test_structural_recognition.py`,
-`tests/test_phase4d_continuation_provenance.py`, dan
-`tests/test_ocr_continuation_geometry.py`.
-
-### Klasifikasi Region dan Acceptance Phase 5E–5F
-
-`table_classifier.classify_table_regions()` membedakan kandidat menjadi
-`physical_table`, `document_form`, `non_table`, dan `needs_review`. Diagnostik
-per halaman memuat ringkasan jumlah region serta kandidat ambigu dengan alasan
-dan bounding box sumber, tanpa menyalin isi sel ke telemetry.
-
-Kandidat geometri yang membentang beberapa region ruled independen hanya ditolak
-sebagai kandidat gabungan ketika bukti bounding box, header, dan row-band
-alignment mendukung keputusan tersebut. Overlap saja tidak cukup.
-
-Acceptance integration Phase 5F berada di
-`tests/test_phase5f_integration_acceptance.py`.
-
-## Dependency dan eksperimen
-
-- `frontend/vite.config.js`: root frontend, dev server, dan proxy API.
-- `package.json` / `package-lock.json`: Vite, `concurrently`, PDF.js.
-- `backend/requirements.txt`: FastAPI, Uvicorn, PyMuPDF, RapidOCR, ONNX Runtime, dan dependency backend lainnya.
-- `tools/rapidocr_pilot/` serta `tools/paddleocr_vl_pilot/` adalah eksperimen pendukung; keduanya bukan bagian dari request aplikasi.
+Pembersihan berjalan saat start dan setiap 30 menit. Ukuran cache dibatasi 5% ruang disk (minimal 512 MB untuk cache hasil dan 256 MB untuk cache OCR). Menghapus dokumen dari Riwayat juga menghapus cache hasil dan cache OCR-nya di server. Kalau pembersihan gagal, kegagalannya dicatat di log tanpa menghentikan pemrosesan dokumen.
 
 ## Tes
 
-Tes backend berada di `tests/`. Jalankan pytest dengan direktori tersebut secara eksplisit agar discovery tidak mengimpor skrip eksperimen OCR di `tools/` atau salinan di `scripts/tools/`:
-
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests -q
-node --test tests/frontend_table_interactions.test.mjs
+python -m pytest -q
+node --test tests/*.mjs
 npm run build
 ```
 
+Tes backend dan frontend ada di `tests/`. Beberapa tes scan butuh model OCR dari `python tools/fetch_ocr_models.py`. Benchmark dan audit tambahan ada di `tools/` (lihat bagian Pengembangan di [README](../README.md)).
 
-### OCR Correction Engine — Integrated Phase 6
-
-OCR Correction Suggestions are a separate, non-destructive workflow from Smart Review. The extraction pipeline attaches a canonical `cell_word_evidence` representation to both native digital tables and OCR tables. Each word retains its source text, word-level bounding box, source method (`native_pdf` or `rapidocr`), page number, and OCR confidence where applicable. Native PDF confidence remains `null`; it is not synthesized as an OCR score. `cell_ocr_data` remains a compatibility alias during the contract migration.
-
-The backend maps evidence words to a table cell only when geometric assignment is sufficiently unambiguous. Candidate generation uses a SymSpell-style deletion index followed by exact edit-distance verification and similarity ranking. It incorporates confidence, protected column context, accepted same-context corrections, and document-wide term repetition supplied as a bounded token-count map. The current offline bilingual vocabulary is a project-maintained seed corpus for invoice, procurement, and shipping terminology; it is not a comprehensive Indonesian or English dictionary. No remote lookup is required.
-
-Suggestions remain proposals. The frontend does not replace a token until the user selects **Ganti**; **Abaikan** suppresses that candidate for the current in-memory table. Raw word evidence remains unchanged, while the effective cell value and correction provenance are maintained separately. **Lihat sumber** navigates to the source page and highlights the word/cell bounding box in the PDF viewer. Single-PDF and multi-document workflows scope candidate data to their own document.
-
-Only accepted single-token decisions are stored in browser-local IndexedDB. The existing database name, object store, and version are retained so the upgrade does not discard existing entries. The correction engine reads accepted rules internally; no Library history, delete/clear, import, or export controls are exposed. Raw document text, filenames, bounding boxes, and complete cell values are not stored in the correction history.
-
-Smart Review continues to report structural/geometric findings independently. A correction candidate never resolves or removes a Smart Review finding. The complete Phase 6 scope, touched-file manifest, tests, and verification limits are recorded in `docs/phase6-acceptance.md`.
-
-### Smart Review report contract (Phase 4D/4E)
-
-Each extracted table carries a read-only `smart_review_report` built from existing `review_issues`. Findings are grouped by explicit table row; cell-level details remain separate within the item. Multi-row issues are attached to each referenced row. An issue without a valid row reference stays unresolved rather than being located from an approximate bounding box. The page result includes `smart_review_summary`.
-
-Smart Review handles geometry and structural integrity only. OCR spelling candidates belong to the separate OCR Correction Suggestions workflow implemented in integrated Phase 6. The two reports have separate schemas and status handling. Neither report mutates canonical `headers` or `rows`.
-
-The Phase 4E review and correction workflow decision is documented in `docs/phase4e-final-audit-review-design.md`.
-
-## OCR correction dictionary engine
-
-OCR correction uses a local Hunspell adapter (`spylls`) with pinned Indonesian, English-US, and English-UK `.aff`/`.dic` payloads, plus a project-curated domain vocabulary and SymSpell-style candidate index. The setup script installs upstream dictionaries once and verifies each file against a pinned upstream Git blob ID. After setup, dictionary lookup and suggestions are offline. Hunspell only provides lexical validity and suggestions; DocuFlow still performs contextual candidate ranking, protected-value checks, and explicit user approval. Raw OCR/native evidence remains immutable. Spylls does not implement every rare Hunspell directive or full morphological analysis; see `hunspell-dictionaries.md` for the tested compatibility boundary.
+Dokumen lama tentang tahap pengembangan sebelumnya masih disimpan sebagai arsip: [phase4e-final-audit-review-design.md](phase4e-final-audit-review-design.md) dan [phase6-acceptance.md](phase6-acceptance.md).

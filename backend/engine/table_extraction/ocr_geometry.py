@@ -279,6 +279,15 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                 runs = sorted(runs + symbol_runs, key=lambda run: float(run["x0"]))
                 if len(runs) > 12:
                     continue
+            # v2.37: a grouped header ("Quantity" spanning "Order | Deliv.")
+            # puts the sub-labels on the line under the other labels, where
+            # no column label sits above them. Those sub-labels are columns
+            # of their own; a group label right above names them both.
+            sub_runs = _grouped_sub_label_runs(line, runs, lines, ocr_page=ocr_page)
+            if sub_runs:
+                runs = sorted(runs + sub_runs, key=lambda run: float(run["x0"]))
+                if len(runs) > 12:
+                    continue
             x0 = min(float(run["x0"]) for run in runs)
             x1 = max(float(run["x1"]) for run in runs)
             coverage = (x1 - x0) / max(1.0, page_width)
@@ -318,6 +327,70 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             })
         return candidates
 
+    def _grouped_sub_label_runs(
+        line: dict[str, Any], runs: list[dict[str, Any]], lines: list[dict[str, Any]],
+        *, ocr_page: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Sub-labels printed one line under a header, in a gap between its labels.
+
+        Returns header runs for them, prefixed with a group label printed one
+        line above when that label spans two or more of them ("Quantity
+        Order", "Quantity Deliv."). Each sub-label must stand clear of every
+        label on the header line, the sub-label line must hold only labels,
+        and nothing is returned for a single loose word.
+        """
+        line_y = float(line.get("y", 0.0))
+        def clear_of_labels(run: dict[str, Any]) -> bool:
+            r0, r1 = float(run.get("x0", 0.0)), float(run.get("x1", 0.0))
+            return all(r1 + 4.0 <= float(o["x0"]) or float(o["x1"]) + 4.0 <= r0 for o in runs)
+        def label_text(run: dict[str, Any]) -> str:
+            return _clean_cell(run.get("text", "")).strip()
+        below = [other for other in lines if 3.0 <= float(other.get("y", 0.0)) - line_y <= 15.0]
+        above = [other for other in lines if 3.0 <= line_y - float(other.get("y", 0.0)) <= 15.0]
+        for sub_line in below:
+            sub_runs = [run for run in sub_line.get("runs", []) if isinstance(run, dict)]
+            if not 2 <= len(sub_runs) <= 6:
+                continue
+            if not all(
+                _is_header_like_run(run, ocr_page=ocr_page)
+                and len(label_text(run)) <= 24
+                and not _is_numeric_token(label_text(run))
+                and clear_of_labels(run)
+                for run in sub_runs
+            ):
+                continue
+            # The sub-labels sit in one block between two header labels.
+            left = min(float(run["x0"]) for run in sub_runs)
+            right = max(float(run["x1"]) for run in sub_runs)
+            if any(float(o["x0"]) < right and float(o["x1"]) > left for o in runs):
+                continue
+            group = ""
+            for group_line in above:
+                spanning = [
+                    run for run in group_line.get("runs", [])
+                    if isinstance(run, dict) and _is_header_like_run(run, ocr_page=ocr_page)
+                    and float(run["x0"]) >= left - 30.0 and float(run["x1"]) <= right + 30.0
+                    and sum(
+                        float(run["x0"]) < float(sub["x1"]) + 12.0 and float(run["x1"]) > float(sub["x0"]) - 12.0
+                        for sub in sub_runs
+                    ) >= 2
+                ]
+                if len(spanning) == 1:
+                    group = label_text(spanning[0])
+                    break
+            output = []
+            for run in sub_runs:
+                text = f"{group} {label_text(run)}".strip()
+                output.append({
+                    **run,
+                    "text": text,
+                    "words": [{"text": text, "x0": run["x0"], "x1": run["x1"],
+                               "y0": run.get("y0"), "y1": run.get("y1")}],
+                    "grouped_sub_label": True,
+                })
+            return output
+        return []
+
     _UNIT_SYMBOL_LABEL = re.compile(r"\(?\s*[%‰°#№]\s*\)?")
 
     def _is_stacked_unit_column_label(
@@ -343,11 +416,14 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
         right = [other for other in others if float(other.get("x0", 0.0)) >= x1]
         if not left and not right:
             return False
-        # More than a word space on both sides (OCR boxes are taller than the
-        # glyphs, so one box height is still several word spaces).
-        if left and x0 - float(left[-1].get("x1", 0.0)) < height:
+        # More than a word space on both sides. v2.37: 0.6 of the box height
+        # (it was a full height, which rejected "#" 11.6 pt from "Item" under
+        # an 11.7 pt box). A word space is about a quarter of the height, and
+        # the evidence below (a caption, or numbers under the symbol) is still
+        # required.
+        if left and x0 - float(left[-1].get("x1", 0.0)) < 0.6 * height:
             return False
-        if right and float(right[0].get("x0", 0.0)) - x1 < height:
+        if right and float(right[0].get("x0", 0.0)) - x1 < 0.6 * height:
             return False
         line_y = float(line.get("y", 0.0))
         for other_line in lines:
@@ -382,10 +458,19 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                 run for run in other_line.get("runs", [])
                 if _is_numeric_token(_clean_cell(run.get("text", "")).strip())
             ]
+            # v2.37: a row number can be grouped with the text beside it
+            # ("1 Shackle ..."); its own word box still sits under the symbol.
+            leading_numbers = [
+                word for run in other_line.get("runs", [])
+                for word in (run.get("words") or [])[:1]
+                if isinstance(word, dict) and word.get("x0") is not None and word.get("x1") is not None
+                and re.fullmatch(r"\d{1,4}[.)]?", _clean_cell(word.get("text", "")).strip())
+                and not _is_numeric_token(_clean_cell(run.get("text", "")).strip())
+            ]
             if len(numbers) < 3:
                 continue
             data_lines += 1
-            for run in numbers:
+            for run in numbers + leading_numbers:
                 r0, r1 = float(run.get("x0", 0.0)), float(run.get("x1", 0.0))
                 inside_gap = r0 > left_edge and r1 < right_edge
                 overlap = min(x1, r1) - max(x0, r0)
@@ -441,13 +526,40 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             return [run]
         return [_positioned_word_group(group) for group in groups]
 
-    def _reads_as_data_row(line: dict[str, Any]) -> bool:
-        """A line with two or more number values (or a decimal amount) is a row."""
+    _ROW_NUMBER_TEXT = re.compile(r"\(?(\d{1,4})[.)]?")
+
+    def _reads_as_data_row(line: dict[str, Any], lines: list[dict[str, Any]] | None = None) -> bool:
+        """A line with two or more number values (or a decimal amount) is a row.
+
+        v2.37: so is a line that starts with a row number when the next line
+        below starts with the next number at the same place ("1. Tali
+        tambang | 10 Rol" then "2. Kawat las"). A second header line never
+        counts on like that.
+        """
         try:
             texts = [_clean_cell(run.get("text", "")).strip() for run in line.get("runs", [])]
             numbers = sum(1 for text in texts if text and _is_numeric_token(text))
             decimals = sum(1 for text in texts if re.search(r"\d[.,]\d", text))
-            return numbers >= 2 or decimals >= 1
+            if numbers >= 2 or decimals >= 1:
+                return True
+            runs = sorted(line.get("runs", []), key=lambda run: float(run.get("x0", 0.0)))
+            if not lines or len(runs) < 2:
+                return False
+            first = _ROW_NUMBER_TEXT.fullmatch(_clean_cell(runs[0].get("text", "")).strip())
+            if not first:
+                return False
+            x0 = float(runs[0].get("x0", 0.0)); y = float(line.get("y", 0.0))
+            for other in lines:
+                delta = float(other.get("y", 0.0)) - y
+                if not 4.0 < delta <= 60.0:
+                    continue
+                other_runs = sorted(other.get("runs", []), key=lambda run: float(run.get("x0", 0.0)))
+                if not other_runs or abs(float(other_runs[0].get("x0", 0.0)) - x0) > 6.0:
+                    continue
+                following = _ROW_NUMBER_TEXT.fullmatch(_clean_cell(other_runs[0].get("text", "")).strip())
+                if following:
+                    return int(following.group(1)) == int(first.group(1)) + 1
+            return False
         except Exception:
             return False
 
@@ -482,7 +594,7 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             delta = float(line["y"]) - header_y
             if delta == 0 or delta < -14.0 or delta > 15.0 or abs(delta) < 2.5:
                 continue
-            if delta > 0 and _reads_as_data_row(line):
+            if delta > 0 and _reads_as_data_row(line, lines):
                 # v2.31: the first item row printed close under the labels
                 # ("70.00 1441745 ... 12.00 CAN TUNA") is data, not a second
                 # header line; "Delivered (12.00 CAN)" was the result.
@@ -930,6 +1042,10 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
         likely_data_starts: list[tuple[float, int]] = []
         # v2.27: right edge of each numeric value recorded as a lane start.
         numeric_right_edges: dict[tuple[float, int], float] = {}
+        # v2.37: right edge of every observed start, to know how far a lane's
+        # values reach (a label centred over right-aligned numbers starts
+        # well left of them).
+        start_right_edges: dict[tuple[float, int], float] = {}
         likely_data_row_count = 0
         # v2.31: every word box of each data row, to see whether body text runs
         # through a lane (a description's second word is not a column start).
@@ -1036,6 +1152,9 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                         (word_x, likely_data_row_count - 1)
                         for word_x in word_lane_starts
                     )
+                    for word in compact_words:
+                        if id(word) in separated_ids and word.get("x1") is not None:
+                            start_right_edges[(float(word["x0"]), likely_data_row_count - 1)] = float(word["x1"])
                     continue
                 run_text = _clean_cell(run.get("text", "")).strip()
                 compact_cell = (
@@ -1049,6 +1168,8 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                     and run_x - description_start >= observed_page_width * 0.10
                 ):
                     likely_data_starts.append((run_x, likely_data_row_count - 1))
+                    if run.get("x1") is not None:
+                        start_right_edges[(run_x, likely_data_row_count - 1)] = float(run["x1"])
                     if run.get("x1") is not None and (
                         numeric_cell or re.fullmatch(r"[(+-]?\d[\d.,]*\)?", run_text)
                     ):
@@ -1112,11 +1233,20 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             1 if likely_data_row_count < 2 and has_quantity_unit_header
             else max(2, math.ceil(likely_data_row_count * 0.25))
         )
-        lanes = [
-            float(median(x for x, _row in cluster))
-            for cluster in clusters
+        supported_clusters = [
+            cluster for cluster in clusters
             if len({row_index for _x, row_index in cluster}) >= minimum_lane_support
         ]
+        lanes = [float(median(x for x, _row in cluster)) for cluster in supported_clusters]
+        # v2.37: where each compact lane's values sit (start to end), for labels
+        # centred over them. Wide prose lanes get no span.
+        lane_spans: dict[float, tuple[float, float]] = {}
+        for lane_x, cluster in zip(lanes, supported_clusters):
+            ends = [start_right_edges[item] for item in cluster if item in start_right_edges]
+            if len(ends) >= max(2, len(cluster) // 2):
+                span = (min(x for x, _row in cluster), float(median(ends)))
+                if span[1] - span[0] <= 60.0:
+                    lane_spans[lane_x] = span
         # OCR can repeatedly start words from a long description at a similar x
         # (for example, a catalog reference embedded mid-sentence), making that
         # text position look like an extra column lane. A genuine lane in a compact
@@ -1177,7 +1307,19 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
             for word in words:
                 x = float(word["x0"])
                 lane_index = min(range(len(lanes)), key=lambda index: abs(x - lanes[index]))
-                assignments.append(lane_index if abs(x - lanes[lane_index]) <= 22.0 else None)
+                if abs(x - lanes[lane_index]) > 22.0:
+                    # v2.37: a label centred over right-aligned numbers
+                    # ("Banyaknya" over 10 / 25 / 5) starts far left of them
+                    # but covers most of where they sit.
+                    w0, w1 = x, float(word.get("x1", x))
+                    covering = [
+                        index for index, lane_x in enumerate(lanes)
+                        if lane_x in lane_spans
+                        and min(w1, lane_spans[lane_x][1]) - max(w0, lane_spans[lane_x][0])
+                        >= 0.5 * (lane_spans[lane_x][1] - lane_spans[lane_x][0])
+                    ]
+                    lane_index = covering[0] if len(covering) == 1 else None
+                assignments.append(lane_index)
             if ocr_page:
                 # OCR sometimes places a second-line header fragment just inside
                 # the next data lane. Reattach a compact neighboring token only
@@ -1274,6 +1416,27 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                 if not groups or groups[-1]["lane"] != target_lane:
                     groups.append({"lane": target_lane, "words": []})
                 groups[-1]["words"].append(word)
+            # v2.37: lanes come from where values start; over right-aligned
+            # numbers a centred label ("Tax %" over 0 / 11) can straddle two of
+            # them. A lone unit symbol a word space from its label stays with
+            # it. (Labels may touch: "Invoice Qty" running into "Unit" is still
+            # two columns, so word gaps alone decide nothing.)
+            joined: list[dict[str, Any]] = []
+            for entry in groups:
+                if joined:
+                    previous_word = joined[-1]["words"][-1]
+                    first_word = entry["words"][0]
+                    gap = float(first_word["x0"]) - float(previous_word["x1"])
+                    word_height = max(1.0, float(first_word.get("y1", 0.0)) - float(first_word.get("y0", 0.0)))
+                    symbol_only = all(
+                        _UNIT_SYMBOL_LABEL.fullmatch(_clean_cell(word.get("text", "")).strip())
+                        for word in entry["words"]
+                    )
+                    if symbol_only and gap < word_height * 0.6:
+                        joined[-1]["words"].extend(entry["words"])
+                        continue
+                joined.append({"lane": entry["lane"], "words": list(entry["words"])})
+            groups = joined
             if len(groups) < 2:
                 rebuilt.append(run)
                 continue

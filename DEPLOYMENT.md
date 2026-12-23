@@ -1,81 +1,82 @@
-# DocuFlow Deployment Guide
+# Panduan deployment DocuFlow
 
-DocuFlow is a browser workspace with no application login. The company IT team owns network access, TLS, DNS, reverse-proxy policy and any identity integration in front of it.
+DocuFlow tidak punya login. Akses jaringan, TLS, DNS, aturan reverse proxy, dan SSO (kalau ada) diatur oleh tim IT di depan aplikasi.
 
-Two scenarios are supported: the official internal deployment with Docker Compose, and a temporary laptop demo through Ngrok.
+Ada dua cara menjalankan DocuFlow: deployment resmi di server kantor dengan Docker Compose, dan demo sementara dari laptop lewat Ngrok.
 
-## Architecture
+## Arsitektur
 
-- `frontend` (Nginx) serves the built Vite app on port `8080` and proxies `/api/*` to the backend.
-- `backend` (FastAPI, one Uvicorn worker) runs PyMuPDF, the PDF.js bridge (Node + `pdfjs-dist` inside the image) and RapidOCR on ONNX Runtime.
-- Word (.docx) and images (PNG/JPG) are converted to PDF by the backend before extraction (v2.20): Word through headless LibreOffice Writer (`libreoffice-writer-nogui`, no Java, no X11; each conversion uses a throwaway profile and a time limit), images through Pillow + PyMuPDF. The converted PDF goes back to the browser and is then extracted like any uploaded PDF.
-- OCR models are **baked into the backend image at build time** and smoke-tested there. The running server needs no internet access.
-- Extraction runs as a **background job**: the upload returns HTTP 202 immediately, the browser polls progress and then fetches the result. No request is held open for the duration of a scan, so company reverse proxies with 60–120 s timeouts are fine.
-- One named volume, `docuflow-data` → `/var/lib/docuflow`, holds everything persistent: SQLite (anonymous sessions + job progress), upload staging, OCR cache, result cache and finished job results.
-- Keep **one backend replica and one worker**. Job queue and OCR coordination are process-local.
+- Container `frontend` (Nginx) menyajikan aplikasi web di port `8080` dan meneruskan `/api/*` ke backend.
+- Container `backend` (FastAPI, satu worker Uvicorn) menjalankan PyMuPDF, PDF.js versi server (Node dan `pdfjs-dist` di dalam image), dan RapidOCR di atas ONNX Runtime.
+- File Word (.docx) dan gambar (PNG/JPG) diubah ke PDF oleh backend sebelum diekstrak. Word dikonversi dengan LibreOffice Writer tanpa tampilan (`libreoffice-writer-nogui`, tanpa Java dan X11). Setiap konversi memakai profil sementara dan batas waktu. Gambar dikonversi dengan Pillow dan PyMuPDF. PDF hasilnya dikirim ke browser, lalu diekstrak seperti PDF biasa.
+- Model OCR dimasukkan ke image saat build dan langsung diuji di sana. Server yang sudah berjalan tidak butuh internet.
+- Ekstraksi berjalan sebagai job di latar belakang. Upload langsung dijawab HTTP 202, browser memantau progres, lalu mengambil hasilnya. Tidak ada request yang menunggu lama selama scan dibaca, jadi reverse proxy kantor dengan timeout 60–120 detik tidak masalah.
+- Semua data yang perlu disimpan ada di satu volume, `docuflow-data` (`/var/lib/docuflow`): SQLite untuk sesi anonim dan progres job, file upload sementara, cache OCR, cache hasil, dan hasil job.
+- Jalankan satu replika backend dengan satu worker. Antrean job dan pembagian OCR hanya berlaku di dalam satu proses.
 
-## Build requirements
+## Kebutuhan build
 
-- Docker Engine with the Compose plugin.
-- During `docker compose build`: access to npm and PyPI registries, and either access to the RapidOCR model host (modelscope.cn) **or** an offline model bundle in `docker/models/` (see `docker/models/README.md`).
-- The PP-OCRv6 small text recognizer (default since v2.23) comes from the `onnxocr==4.0.0` wheel on **PyPI** (Apache-2.0); `tools/fetch_ocr_models.py` checks the wheel and both model files against pinned SHA-256 values. For an offline build, put `onnxocr-4.0.0-py3-none-any.whl` in `docker/models/`.
-- During the build, Debian packages for LibreOffice Writer and fonts metric-compatible with Calibri/Cambria/Arial/Times (Carlito, Caladea, Liberation). The backend image grows by roughly 400–500 MB.
-- The build fails if OCR models cannot be loaded, the smoke OCR cannot read its test image, the PDF.js bridge cannot read a PDF, or `docker/smoke_convert.py` cannot turn a test Word file and image into PDF. A broken image never reaches the server.
+- Docker Engine dengan plugin Compose.
+- Saat `docker compose build`: akses ke registry npm dan PyPI, ditambah akses ke host model RapidOCR (modelscope.cn) atau bundle model offline di `docker/models/` (lihat `docker/models/README.md`).
+- Model OCR utama (PP-OCRv6 small) diambil dari wheel `onnxocr==4.0.0` di PyPI (lisensi Apache-2.0). `tools/fetch_ocr_models.py` mencocokkan wheel dan kedua file modelnya dengan SHA-256 yang sudah ditetapkan. Untuk build tanpa internet, taruh `onnxocr-4.0.0-py3-none-any.whl` di `docker/models/`.
+- Paket Debian untuk LibreOffice Writer dan font pengganti Calibri, Cambria, Arial, dan Times (Carlito, Caladea, Liberation) ikut dipasang. Image backend jadi sekitar 400–500 MB lebih besar.
+- Build berhenti dengan error kalau model OCR tidak bisa dimuat, OCR uji tidak bisa membaca gambar contohnya, PDF.js tidak bisa membaca PDF, atau `docker/smoke_convert.py` gagal mengubah file Word dan gambar contoh ke PDF. Dengan begitu image yang rusak tidak sampai ke server.
 
-Building on a developer machine and transferring the image (`docker save` / registry) is fine; the server itself then needs no outbound access.
+Image boleh dibangun di komputer lain lalu dipindahkan ke server (`docker save` atau registry). Server sendiri tidak perlu akses keluar.
 
-## Sizing (measured in the v2.32 audit)
+## Kebutuhan server
 
-Measured on a 2 vCPU / 8 GB test machine with the production settings (backend process memory):
+Hasil ukur pada mesin uji 2 vCPU dan 8 GB RAM dengan setelan production (memori proses backend):
 
-| Workload | Time | Peak memory |
+| Beban | Waktu | Memori puncak |
 | --- | --- | --- |
-| Digital PDF, 150 pages | 24 s | ≈ 0.55 GB |
-| Scanned PDF, 30 pages (14.6 MB, through Nginx) | 59–63 s | ≈ 1.9 GB |
-| 6 uploads at once (3 × 30-page scans, 2 × 150-page digital, 1 small) | all finished, queued | ≈ 2.4 GB |
-| Page larger than A0 (e.g. 5 m long) | renders capped at 36 MP | < 1 GB |
-| Same file again (cache) | 0.1 s | — |
+| PDF digital 150 halaman | 24 detik | sekitar 0,55 GB |
+| PDF scan 30 halaman (14,6 MB, lewat Nginx) | 59–63 detik | sekitar 1,9 GB |
+| 6 upload bersamaan (3 scan 30 halaman, 2 digital 150 halaman, 1 kecil) | semua selesai lewat antrean | sekitar 2,4 GB |
+| Halaman lebih besar dari A0 (misalnya panjang 5 m) | render dibatasi 36 megapiksel | di bawah 1 GB |
+| File yang sama diunggah lagi (cache) | 0,1 detik | - |
 
-- **Minimum** (measured above): 2 vCPU and 4 GB RAM available to Docker. Uploads then queue and scans take about 2 s per page. **Recommended** for the audit team (README): 8 cores and 16 GB, so several auditors' scans run side by side. More cores mean more scan pages in parallel; nothing needs configuring.
-- **Disk:** the two images take roughly 2–3 GB (estimate; LibreOffice and the OCR runtime are the bulk); caches limit themselves to 5 % of free disk. 20 GB free is comfortable.
-- **Docker Desktop on Windows (WSL 2):** the VM gets a share of the host RAM. Give it at least 4 GB (`%UserProfile%\.wslconfig`: `[wsl2]` → `memory=6GB`, then `wsl --shutdown`). If the backend is killed for memory, `docker compose ps` shows a restart and the running upload fails; uploading again works.
+- Minimum: 2 vCPU dan 4 GB RAM untuk Docker. Dengan spesifikasi ini upload akan mengantre dan scan butuh sekitar 2 detik per halaman.
+- Disarankan untuk tim audit: 8 core dan 16 GB RAM, supaya scan dari beberapa auditor bisa jalan berdampingan. Makin banyak core, makin banyak halaman scan yang diproses bersamaan. Tidak ada yang perlu disetel.
+- Disk: kedua image sekitar 2–3 GB (perkiraan; sebagian besar LibreOffice dan runtime OCR). Cache membatasi dirinya sendiri di 5% ruang disk yang kosong. Ruang kosong 20 GB sudah cukup lega.
+- Docker Desktop di Windows (WSL 2): VM hanya mendapat sebagian RAM komputer. Beri minimal 4 GB lewat `%UserProfile%\.wslconfig` (bagian `[wsl2]`, isi `memory=6GB`), lalu jalankan `wsl --shutdown`. Kalau backend dimatikan karena kehabisan memori, `docker compose ps` menunjukkan restart dan upload yang sedang berjalan gagal. Mengunggah ulang akan berhasil.
 
-## Configure
+## Konfigurasi
 
 ```sh
 cp .env.example .env
 ```
 
-Set at least:
+Minimal isi:
 
 ```dotenv
-DOCUFLOW_FRONTEND_ORIGIN=https://docuflow.kantor.local   # exact URL users open, no path
-DOCUFLOW_BIND_ADDRESS=127.0.0.1                          # interface the reverse proxy reaches
+DOCUFLOW_FRONTEND_ORIGIN=https://docuflow.kantor.local   # alamat persis yang dibuka pengguna, tanpa path
+DOCUFLOW_BIND_ADDRESS=127.0.0.1                          # interface yang dijangkau reverse proxy
 DOCUFLOW_HTTP_PORT=8080
 ```
 
-| Variable | Default | Purpose |
+| Variabel | Default | Keterangan |
 | --- | --- | --- |
-| `DOCUFLOW_FRONTEND_ORIGIN` | `http://localhost:8080` | Allowed browser origin. HTTPS required except for localhost testing. |
-| `DOCUFLOW_SESSION_COOKIE_SECURE` | `auto` | `auto` = Secure cookie in production. Browsers drop Secure cookies on plain HTTP, so a test via `http://<server-ip>:8080` needs `false` **temporarily**; use HTTPS for real use. |
-| `MAX_UPLOAD_MB` | `0` | `0` = no fixed size; an upload is refused only when the server's disk cannot hold it (free space minus `UPLOAD_MIN_FREE_DISK_MB`). A number is an optional cap; Nginx has no body limit (`client_max_body_size 0`). On a shared server a cap such as `200` is reasonable: a 30-page scan at 300 DPI is about 15 MB. |
-| `MAX_PDF_PAGES` | `0` | `0` = no page limit. A number is an optional cap. |
-| `INSPECTION_WORKERS` | `auto` | Ceiling of concurrent documents, from the CPU count (`(cores+1)//2`). Free RAM is checked live before every document starts, not frozen at startup. |
-| `OCR_MAX_INFERENCES` | `auto` | Optional hard cap on concurrent OCR inferences. |
-| `OCR_INTRA_OP_THREADS` | `auto` | ONNX threads per OCR page: 1 on 1-3 cores, 2 on 4-11, 3 on 12-15, 4 on 16+. Pages run side by side on the remaining cores. |
-| `OCR_MODEL` | `ppocrv6-small` | Text recognizer for scans (v2.23). `ppocrv6-small` reads the audit scans far more accurately (item text exactly right 97% vs 72% on real delivery notes). `ppocrv5` restores the earlier recognizer; both are in the image, so switching needs only `docker compose up -d --force-recreate backend`. `/api/health` shows the active one in `ocr.model`. |
-| `OCR_MODEL_TIER` | `mobile` | Keep `mobile`: its Latin recognizer reads Indonesian/English best and keeps word spacing. `server` uses the Chinese/English recognizer, which glues Latin words; a stronger server gets faster through parallel pages, not through this setting. Changing it requires `docker compose build`. |
-| `OCR_DPI_DEFAULT` / `OCR_DPI_MAX` | `150` / `210` | Scan render resolution bounds. |
-| `OCR_SLOT_WAIT_TIMEOUT_SECONDS` | `0` | `0` = a queued scan page waits as long as needed and is never failed for being queued. A number restores a hard timeout. |
-| `DOCUFLOW_CACHE_MAX_MB` / `DOCUFLOW_OCR_CACHE_MAX_MB` | `auto` | Cache size backstop = 5 % of the disk space available to the cache (at least 512 MB / 256 MB). A number is a fixed cap. |
+| `DOCUFLOW_FRONTEND_ORIGIN` | `http://localhost:8080` | Origin browser yang diizinkan. Wajib HTTPS, kecuali untuk uji di localhost. |
+| `DOCUFLOW_SESSION_COOKIE_SECURE` | `auto` | `auto` memakai cookie Secure di production. Browser membuang cookie Secure di HTTP biasa, jadi uji lewat `http://<ip-server>:8080` perlu `false` untuk sementara. Pemakaian sebenarnya harus lewat HTTPS. |
+| `MAX_UPLOAD_MB` | `0` | `0` berarti tanpa batas ukuran. Upload hanya ditolak kalau disk server tidak cukup (ruang kosong dikurangi `UPLOAD_MIN_FREE_DISK_MB`). Nginx juga tidak membatasi (`client_max_body_size 0`). Di server bersama, batas seperti `200` masuk akal; scan 30 halaman 300 DPI sekitar 15 MB. |
+| `MAX_PDF_PAGES` | `0` | `0` berarti tanpa batas halaman. |
+| `INSPECTION_WORKERS` | `auto` | Batas atas dokumen yang diproses bersamaan, dihitung dari jumlah core (`(core+1)//2`). RAM kosong dicek setiap kali dokumen baru akan mulai, bukan hanya saat start. |
+| `OCR_MAX_INFERENCES` | `auto` | Batas keras jumlah OCR yang berjalan bersamaan (opsional). |
+| `OCR_INTRA_OP_THREADS` | `auto` | Thread ONNX per halaman OCR: 1 untuk 1–3 core, 2 untuk 4–11, 3 untuk 12–15, 4 untuk 16 ke atas. Halaman lain berjalan di core yang tersisa. |
+| `OCR_MODEL` | `ppocrv6-small` | Model pembaca teks scan. Pada delivery note asli, nama barang yang terbaca persis naik dari 72% (model lama) menjadi 97%. `ppocrv5` mengembalikan model lama. Keduanya ada di image, jadi cukup `docker compose up -d --force-recreate backend`. Model yang aktif terlihat di `/api/health`, bagian `ocr.model`. |
+| `OCR_MODEL_TIER` | `mobile` | Biarkan `mobile`. Model ini paling baik membaca teks Indonesia dan Inggris dan tidak menghilangkan spasi. `server` memakai model Mandarin/Inggris yang sering menempelkan kata. Mengubahnya butuh `docker compose build`. |
+| `OCR_DPI_DEFAULT` / `OCR_DPI_MAX` | `150` / `210` | Batas resolusi render halaman scan. |
+| `OCR_SLOT_WAIT_TIMEOUT_SECONDS` | `0` | `0` berarti halaman scan yang mengantre menunggu selama perlu dan tidak pernah digagalkan karena antre. |
+| `DOCUFLOW_CACHE_MAX_MB` / `DOCUFLOW_OCR_CACHE_MAX_MB` | `auto` | Batas ukuran cache, 5% ruang disk yang tersedia (minimal 512 MB dan 256 MB). Isi angka untuk batas tetap. |
 
-Nothing is fixed by the product (v2.16). The scheduler sizes document workers, OCR slots and ONNX threads from the CPU count, re-checks CPU load and free RAM every couple of seconds, counts its own running OCR as its own (so a busy server does not throttle itself), and only backs off for load from other processes or low memory. Under heavy memory pressure it still runs one item at a time rather than failing. Waiting uploads have no count limit; each sees its place in line (`antrean ke-N`) and is kept alive however long the queue takes. The same configuration works on a laptop and on a large server: more cores and RAM mean more pages in parallel.
+Aplikasi tidak memasang batas tetap. Scheduler menghitung jumlah dokumen, slot OCR, dan thread ONNX dari jumlah core, lalu mengecek beban CPU dan RAM kosong setiap beberapa detik. OCR miliknya sendiri tidak dihitung sebagai beban luar, jadi server yang sibuk tidak memperlambat dirinya sendiri. Scheduler hanya mengalah kalau ada beban dari proses lain atau RAM menipis, dan saat RAM sangat sempit pekerjaan tetap jalan satu per satu. Antrean upload tidak dibatasi jumlahnya; setiap pengguna melihat posisinya ("antrean ke-N") dan job-nya tetap hidup selama apa pun antreannya. Setelan yang sama dipakai di laptop maupun server besar.
 
-The backend log prints the resolved values at startup, for example `DocuFlow resources: adaptive (cpu_cores=8, document_workers=4, ocr_threads_per_page=2); no fixed caps`. If it lists fixed caps you did not intend, remove those lines from `.env`. `/api/health` → `resources` shows live capacity and the document queue.
+Saat start, log backend menulis nilai yang dipakai, misalnya `DocuFlow resources: adaptive (cpu_cores=8, document_workers=4, ocr_threads_per_page=2); no fixed caps`. Kalau di situ muncul batas tetap yang tidak disengaja, hapus barisnya dari `.env`. Kapasitas dan antrean saat ini bisa dilihat di `/api/health`, bagian `resources`.
 
-Network speed: OCR and table extraction run on the server CPU, so a faster connection does not make extraction itself faster. It shortens the upload and the download of the result (JSON results are gzip-compressed by the backend, typically to a fifth or less), and the browser polls progress more often on a fast link and less often on a slow or data-saving one.
+Kecepatan jaringan tidak mempercepat ekstraksi karena OCR dan penyusunan tabel berjalan di CPU server. Jaringan yang cepat hanya mempersingkat upload dan unduhan hasil. Hasil JSON dikompres gzip oleh backend, biasanya menjadi seperlima ukuran aslinya atau lebih kecil.
 
-## Start and operate
+## Menjalankan dan merawat
 
 ```sh
 docker compose config
@@ -86,86 +87,93 @@ docker compose logs -f backend
 curl -fsS http://localhost:8080/api/health
 ```
 
-`/api/health` reports `ocr.engine_state`; it becomes `ready` within seconds because models are already in the image. `formats.docx` must be `true` in Docker (LibreOffice is in the image).
+Di `/api/health`, `ocr.engine_state` menjadi `ready` dalam beberapa detik karena model sudah ada di image. `formats.docx` harus `true` (LibreOffice ada di image), dan `version` menunjukkan versi yang sedang berjalan.
 
-Stop without deleting data: `docker compose down`. Do **not** use `docker compose down -v` routinely: it deletes `docuflow-data`.
+Untuk berhenti tanpa menghapus data: `docker compose down`. Jangan memakai `docker compose down -v` untuk keperluan biasa, karena perintah itu menghapus volume `docuflow-data`.
 
-Upgrading: replace the source, `docker compose build`, `docker compose up -d`. Data in `docuflow-data` is kept; caches are versioned and invalidate themselves when the pipeline changes.
+Untuk update: ganti source code, lalu `docker compose build` dan `docker compose up -d`. Data di `docuflow-data` tetap ada. Cache punya nomor versi dan otomatis tidak dipakai lagi kalau mesin ekstraksinya berubah.
 
-## Storage, privacy, retention
+Log setiap container diputar di 5 file × 10 MB (`logging` di `docker-compose.yml`), supaya server yang jalan berbulan-bulan tidak kehabisan disk. Kalau butuh log yang lebih panjang, naikkan batas itu.
 
-`docuflow-data` contains document-derived data (OCR text, extracted tables, job results). Treat it as sensitive.
+## Penyimpanan dan retensi
 
-- Uploaded PDFs are staged only while queued/processing and removed afterwards.
-- Result cache and OCR cache: at most 24 h (v2.19, matches the browser history). Deleting a document from Riwayat removes its server cache entries immediately. Size backstop for both follows free disk (5 %, at least 512 MB / 256 MB). Job results: removed as soon as the browser has fetched them, otherwise 1 h after completion.
-- Expired sessions and job metadata are removed by a periodic cleanup.
-- Back up or delete the volume only under the company retention policy.
+Volume `docuflow-data` berisi data turunan dokumen (teks hasil OCR, tabel hasil ekstraksi, hasil job). Perlakukan sebagai data sensitif.
 
-## Network and security
+- PDF yang diunggah hanya disimpan selama mengantre dan diproses, lalu dihapus.
+- Cache hasil dan cache OCR disimpan paling lama 24 jam, sama dengan umur Riwayat di browser. Menghapus dokumen dari Riwayat langsung menghapus cache-nya di server. Ukuran kedua cache dibatasi 5% ruang disk (minimal 512 MB dan 256 MB).
+- Hasil job dihapus begitu browser mengambilnya, atau 1 jam setelah selesai.
+- Sesi dan data job yang kedaluwarsa dibersihkan secara berkala.
+- Backup atau penghapusan volume mengikuti kebijakan retensi kantor.
 
-- Only the Nginx port is published, bound to `127.0.0.1` by default; the backend is reachable only inside the Compose network.
-- Terminate TLS at the company reverse proxy/gateway and restrict access to company networks/VPN. The app has no login by design.
-- Production mode disables FastAPI's `/docs`. CORS allows only the configured origin. Write endpoints require the per-session CSRF token.
-- Do not expose the service on a public interface without company access control.
-- Nginx sends a **Content-Security-Policy** (v2.32): the page loads scripts, styles, workers and API calls only from its own origin, with no inline scripts and no `eval` (PDF.js runs with `isEvalSupported: false`). The same policy is repeated in the three header blocks of `nginx.conf`. If a company proxy injects its own scripts, or a later change needs another source, extend the policy in all three places, or rename it to `Content-Security-Policy-Report-Only` to test without blocking. The company reverse proxy should pass these headers through unchanged.
-- Spreadsheet exports cannot carry formulas: a cell that starts with `=`, `+`, `-` or `@` is written as text in XLSX, CSV and the clipboard copy (formula injection). Numbers longer than 15 digits (NIK, NPWP, account numbers) stay text so Excel does not round their last digits.
-- Uploads are staged under random names (`docuflow-upload-<uuid>`); the user's file name never becomes a path.
-- Dependency audit at v2.32: `pip-audit -r backend/requirements.lock` and `npm audit` report no known vulnerabilities (opentelemetry-api raised to 1.45.2 for a ReDoS advisory). Repeat both before each upgrade.
+## Jaringan dan keamanan
 
-## Verification
+- Hanya port Nginx yang dibuka, dan default-nya terikat ke `127.0.0.1`. Backend hanya bisa dijangkau dari dalam jaringan Compose.
+- Pasang TLS di reverse proxy atau gateway kantor, dan batasi akses ke jaringan kantor atau VPN. Aplikasi ini memang dirancang tanpa login.
+- Mode production mematikan halaman `/docs` FastAPI. CORS hanya mengizinkan origin yang dikonfigurasi, dan endpoint yang mengubah data membutuhkan token CSRF per sesi.
+- Jangan membuka layanan ini di interface publik tanpa kontrol akses dari kantor.
+- Nginx mengirim header Content-Security-Policy: halaman hanya memuat skrip, style, worker, dan request API dari origin-nya sendiri, tanpa skrip inline dan tanpa `eval` (PDF.js dijalankan dengan `isEvalSupported: false`). Kebijakan yang sama ditulis di tiga blok header di `nginx.conf`. Kalau proxy kantor menyisipkan skrip sendiri, atau perubahan nanti butuh sumber lain, tambahkan di ketiga tempat itu. Untuk mencoba tanpa memblokir, ganti nama header-nya menjadi `Content-Security-Policy-Report-Only`. Reverse proxy kantor sebaiknya meneruskan header ini apa adanya.
+- Nginx tidak menampilkan versinya di halaman error dan header (`server_tokens off`).
+- Ekspor spreadsheet tidak bisa membawa rumus. Sel yang diawali `=`, `+`, `-`, atau `@` ditulis sebagai teks di XLSX, CSV, dan salinan clipboard. Angka lebih dari 15 digit (NIK, NPWP, nomor rekening) juga tetap teks supaya Excel tidak membulatkan digit terakhirnya.
+- File upload disimpan dengan nama acak (`docuflow-upload-<uuid>`). Nama file dari pengguna tidak pernah dipakai sebagai path.
+- Audit dependency terakhir (16 Desember 2026): `pip-audit -r backend/requirements.lock` dan `npm audit` tidak menemukan kerentanan. Sebelumnya opentelemetry-api sudah dinaikkan ke 1.45.2 karena kerentanan ReDoS. Ulangi kedua perintah ini sebelum setiap upgrade.
 
-From the repository root:
+## Verifikasi
+
+Dari folder repo:
 
 ```sh
 python -m pip install -r backend/requirements-dev.txt -c backend/requirements.lock
-python -m pytest tests -q
+python tools/fetch_ocr_models.py   # model OCR untuk tes scan (sekali saja; folder models/ tidak masuk Git)
+python -m pytest -q
 node --test tests/*.mjs
 npm run build
 docker compose build
 ```
 
-Then in the browser, through the real company URL: upload a digital PDF, a scanned PDF, a Word (.docx) file and a PNG/JPG image, watch progress, compare tables with the source pages, export Excel (sheet "Tampilan" + "Data") and CSV. A non-empty table is not proof of accuracy; check representative company documents before handing the tool to auditors.
+Setelah itu, buka aplikasi lewat alamat kantor yang sebenarnya. Unggah PDF digital, PDF scan, file Word (.docx), dan gambar PNG/JPG, perhatikan progresnya, bandingkan tabel dengan halaman aslinya, lalu ekspor ke Excel (sheet "Tampilan" dan "Data") dan CSV. Tabel yang terisi belum tentu benar. Cek beberapa dokumen kantor yang mewakili sebelum aplikasi dipakai auditor.
 
-## Troubleshooting
+## Masalah yang umum
 
-| Symptom | Check |
+| Gejala | Yang perlu dicek |
 | --- | --- |
-| Build stops at `[prefetch] ERROR: OCR engine not ready` | The build machine cannot reach the model host. Fill `docker/models/rapidocr/` from a working environment and rebuild. |
-| Build stops at `PDF.js bridge returned no pages` | `npm ci` failed to install `pdfjs-dist`/`@napi-rs/canvas` in the build stage; check the build log. |
-| Backend exits on startup | `DOCUFLOW_FRONTEND_ORIGIN` spelling/scheme. Production needs an explicit HTTPS origin (HTTP only for localhost). |
-| Page loads but every action fails with session errors | Site opened over plain HTTP with a Secure cookie. Use HTTPS, or for a short internal test set `DOCUFLOW_SESSION_COOKIE_SECURE=false`. |
-| HTTP 413 on upload | A cap was set: `MAX_UPLOAD_MB` in `.env`, or a `client_max_body_size` on the company reverse proxy in front of Nginx. |
-| HTTP 507 on upload | The server disk is nearly full (`df -h` on the Docker volume). |
-| "melebihi batas … halaman" | `MAX_PDF_PAGES` was set in `.env`; set `0` to remove the cap. |
-| "Word (.docx) belum tersedia" in the footer / HTTP 503 on a .docx | LibreOffice is missing. In Docker this cannot happen (the build checks it); on a laptop install LibreOffice or set `DOCUFLOW_SOFFICE_PATH`. |
-| HTTP 422 "gagal diubah ke PDF" | The Word file or image is damaged, password-protected, or an old `.doc`; open and save it again as `.docx`/PNG/JPG. |
-| Scans slow under load | `docker stats` and `/api/health` → `resources`. More CPU cores (and RAM) give more parallel pages automatically; check that Docker does not limit the container's CPUs/memory. |
-| "OCR gagal" on a scan right after start | Models load in the first minute (`/api/health` → `ocr.engine_state`: `loading`). Wait for `ready` and `docker compose ps` → `healthy`, then upload again. A page is retried once automatically before it is reported failed. If it persists: `docker compose logs backend \| grep "OCR halaman"` shows the exception type and traceback. |
-| Page shows "Halaman kosong" | A scan page without any print (e.g. the back of a sheet). By design; not counted as failed. |
-| Page shows "Halaman terputar" | The scan page lies on its side (90°). Rotate it in the PDF and upload again. Turning it automatically is deliberately not done (row positions and highlights would shift). |
-| Red "PERHATIAN: file PDF ini rusak/terpotong" | The PDF is truncated or damaged (interrupted download or e-mail attachment). Only the readable part is shown; get the original file. In Multi-document such a file fails with the same advice. |
-| HTTP 422 "Gambar terlalu besar" | Image above ≈ 179 megapixels (Pillow's safety limit), e.g. a 200 MP phone photo. Take the photo at a normal resolution. |
-| Backend restarts or jobs fail during heavy use | Memory. `docker stats`; raise the Docker/VM memory (see Sizing). |
-| Browser console: "Refused to … Content Security Policy" | Something loads from another origin (often a script injected by a proxy). See Network and security. |
+| Build berhenti di `[prefetch] ERROR: OCR engine not ready` | Mesin build tidak bisa mengakses host model. Isi `docker/models/rapidocr/` dari environment yang OCR-nya sudah jalan, lalu build ulang. |
+| Build berhenti di `PDF.js bridge returned no pages` | `npm ci` gagal memasang `pdfjs-dist` atau `@napi-rs/canvas` di tahap build. Lihat log build. |
+| Backend langsung berhenti saat start | Penulisan atau skema `DOCUFLOW_FRONTEND_ORIGIN`. Production butuh origin HTTPS yang jelas (HTTP hanya untuk localhost). |
+| Halaman terbuka tapi setiap aksi gagal dengan error sesi | Situs dibuka lewat HTTP biasa dengan cookie Secure. Pakai HTTPS, atau untuk uji singkat di jaringan internal isi `DOCUFLOW_SESSION_COOKIE_SECURE=false`. |
+| HTTP 413 saat upload | Ada batas ukuran: `MAX_UPLOAD_MB` di `.env`, atau `client_max_body_size` di reverse proxy kantor. |
+| HTTP 507 saat upload | Disk server hampir penuh (`df -h` di volume Docker). |
+| "melebihi batas … halaman" | `MAX_PDF_PAGES` diisi di `.env`. Isi `0` untuk menghapus batasnya. |
+| Footer menampilkan "Word (.docx) belum tersedia", atau HTTP 503 untuk file .docx | LibreOffice tidak ada. Di Docker ini tidak mungkin terjadi karena build mengeceknya. Di laptop, pasang LibreOffice atau isi `DOCUFLOW_SOFFICE_PATH`. |
+| HTTP 422 "gagal diubah ke PDF" | File Word atau gambarnya rusak, berpassword, atau format `.doc` lama. Buka dan simpan ulang sebagai `.docx`, PNG, atau JPG. |
+| Scan lambat saat ramai | Lihat `docker stats` dan `/api/health` bagian `resources`. Tambahan core dan RAM otomatis menambah halaman yang diproses bersamaan. Pastikan Docker tidak membatasi CPU atau memori container. |
+| "OCR gagal" di scan tepat setelah start | Model dimuat di menit pertama (`ocr.engine_state` masih `loading`). Tunggu sampai `ready` dan `docker compose ps` menunjukkan `healthy`, lalu unggah lagi. Setiap halaman dicoba ulang sekali sebelum dinyatakan gagal. Kalau masih terjadi, `docker compose logs backend \| grep "OCR halaman"` menampilkan jenis error dan traceback-nya. |
+| Halaman ditandai "Halaman kosong" | Halaman scan tanpa tulisan, misalnya sisi belakang kertas. Ini bukan kegagalan. |
+| Halaman ditandai "Halaman terputar" | Halaman scan dalam posisi tidur (90°). Putar halaman itu di PDF lalu unggah ulang. Aplikasi sengaja tidak memutarnya otomatis karena posisi baris dan sorotan sumber akan bergeser. |
+| Peringatan merah "PERHATIAN: file PDF ini rusak/terpotong" | PDF tidak lengkap, biasanya karena unduhan atau lampiran email terputus. Yang tampil hanya bagian yang masih terbaca; minta file aslinya. Di Multi-document, file seperti ini gagal dengan saran yang sama. |
+| HTTP 422 "Gambar terlalu besar" | Gambar di atas sekitar 179 megapiksel (batas keamanan Pillow), misalnya foto mode 200 MP. Foto ulang dengan resolusi biasa. |
+| Backend restart atau job gagal saat ramai | Kekurangan memori. Cek `docker stats` dan tambah memori Docker atau VM (lihat Kebutuhan server). |
+| Console browser: "Refused to … Content Security Policy" | Ada yang dimuat dari origin lain, sering kali skrip yang disisipkan proxy. Lihat bagian Jaringan dan keamanan. |
 
-## Temporary demo through Ngrok
+## Demo sementara lewat Ngrok
 
-Only while no company server exists:
+Hanya untuk masa sebelum server kantor tersedia:
 
 ```sh
 docker compose up --build -d
 ngrok http 8080
 ```
 
-Share the HTTPS URL only with approved testers, use only documents approved for the demo, and stop both Ngrok and `docker compose down` afterwards. Anyone with the URL can upload; apply Ngrok access restrictions.
+Bagikan URL HTTPS dari Ngrok hanya ke penguji yang disetujui, pakai hanya dokumen yang boleh dipakai untuk demo, dan matikan Ngrok serta `docker compose down` setelah selesai. Siapa pun yang tahu URL-nya bisa mengunggah dokumen, jadi aktifkan pembatasan akses di Ngrok.
 
-## Handover checklist for IT
+## Daftar serah terima untuk IT
 
-- Server size (CPU/RAM/disk), DNS name, TLS termination, firewall/VPN scope.
-- Build location (with model access or offline bundle) and image transfer method.
-- Exact `DOCUFLOW_FRONTEND_ORIGIN`, bind address and port.
-- Retention, backup and deletion policy for the `docuflow-data` volume.
-- Smoke test through the real company URL: digital + scan upload, progress, Excel/CSV export, Word (.docx) and PNG/JPG upload, Riwayat. `/api/health` must show `ocr.engine_state: ready` and `formats.docx: true`.
-- Memory available to Docker (≥ 4 GB; see Sizing) and the reverse proxy's request-body limit and header handling.
-- Who receives problem reports: users send the file name and time; IT checks `docker compose logs backend --since <time>`.
-- Audit evidence and known limits: `docs/AUDIT_SERAH_TERIMA_v2.32.md`.
+- Ukuran server (CPU, RAM, disk), nama DNS, tempat TLS dipasang, serta cakupan firewall atau VPN.
+- Tempat image dibangun (dengan akses ke host model atau bundle offline) dan cara memindahkan image ke server.
+- Nilai `DOCUFLOW_FRONTEND_ORIGIN`, alamat bind, dan port.
+- Kebijakan retensi, backup, dan penghapusan volume `docuflow-data`.
+- Uji lewat alamat kantor: upload PDF digital dan scan, progres, ekspor Excel dan CSV, upload Word dan PNG/JPG, serta Riwayat. `/api/health` harus menunjukkan `version: "2.37.1"`, `ocr.engine_state: ready`, dan `formats.docx: true`.
+- Memori yang tersedia untuk Docker (minimal 4 GB, lihat Kebutuhan server), batas ukuran request di reverse proxy, dan penanganan header-nya.
+- Alur laporan masalah: pengguna mengirim nama file dan jamnya, lalu IT melihat `docker compose logs backend --since <jam>`. Karena log diputar di 5 × 10 MB per container, cek log tidak lama setelah laporan masuk.
+- Laporan audit dan batasan yang diketahui: `docs/AUDIT_SERAH_TERIMA_v2.32.md` (keandalan dan operasional) dan `docs/AUDIT_RILIS_v2.37.md` (akurasi header dan kolom, kolom Paraf pada scan miring). Setelah mesin ekstraksi diubah, ulangi audit header dengan `python tools/header_audit/make_layouts.py` lalu `python tools/header_audit/audit.py --detail`.
+- Versi rilis: kode yang diserahkan adalah tag Git `v2.37.1`, sama dengan angka di `/api/health`. Perubahan berikutnya mendapat tag baru dan `APP_VERSION` baru di `backend/api/routes/health.py`.
+- Uji penerimaan sebelum rilis dinyatakan final: tim audit mencoba dokumennya sendiri (invoice digital, invoice scan, timesheet dengan kolom Paraf, file Word) dan mencocokkan setiap tabel dengan halaman aslinya. Catat nama file, halaman, dan hasilnya di luar repo karena dokumennya rahasia. Batasan yang perlu disepakati: tabel tanpa garis kolom yang di-scan miring 2–3° bisa tergabung kolomnya, jadi kertas harus di-scan lurus; judul bertingkat pada scan pudar bisa menambah satu kolom kosong; OCR kadang salah membaca satu huruf. Rinciannya ada di `docs/AUDIT_RILIS_v2.37.md`.

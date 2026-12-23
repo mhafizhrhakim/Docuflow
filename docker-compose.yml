@@ -51,6 +51,13 @@ services:
       timeout: 5s
       start_period: 60s
       retries: 5
+    # Docker keeps container logs without a size limit by default; rotate them
+    # so a server that runs for months does not fill its disk (5 x 10 MB).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   frontend:
     build:
@@ -63,6 +70,13 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
+    # Docker keeps container logs without a size limit by default; rotate them
+    # so a server that runs for months does not fill its disk (5 x 10 MB).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 volumes:
   # Contains document-derived data (OCR text, extraction results). Back up or

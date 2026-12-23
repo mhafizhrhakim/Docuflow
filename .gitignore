@@ -51,6 +51,10 @@ benchmark-results/
 !/tools/multitable_benchmark/
 !/tools/tsr_eval/
 !/tools/repo_safety_check.py
+# The Docker build runs this script (Dockerfile COPY); a fresh clone needs it.
+!/tools/fetch_ocr_models.py
+# Header/column audit of v2.37 (generated layouts go to its out/ folder, ignored).
+!/tools/header_audit/
 
 # Environment / secrets
 .env
@@ -130,5 +134,7 @@ tests_local/
 
 # v2.23: local OCR model files (tools/fetch_ocr_models.py); never committed
 /models/
+tools/header_audit/out/
 
+# Local launcher scripts (they hold the ngrok address); never committed
 *.bat

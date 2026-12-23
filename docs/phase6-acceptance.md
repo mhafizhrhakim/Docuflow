@@ -1,5 +1,7 @@
 # DocuFlow Phase 6 — Integrated OCR Correction Engine
 
+> Dokumen historis (fase 6). Sejak v2.36, `frontend/src/js/document-word-frequency.js` dan tesnya diganti `frontend/src/js/document-suggestions.js` dan `tests/frontend_document_suggestions_v2_36.test.mjs` (fitur Saran).
+
 ## Delivery contract
 
 Phase 6 is one integrated implementation. Backend evidence, candidate generation, local decision history, frontend approval workflow, PDF source navigation, and regression coverage ship together. There are no sub-phase patch packages.

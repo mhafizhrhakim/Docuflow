@@ -1,6 +1,6 @@
 {
   "name": "invoice-audit-workspace",
-  "version": "0.1.0",
+  "version": "2.37.1",
   "private": true,
   "description": "Local-first PDF document audit application",
   "scripts": {

@@ -47,6 +47,8 @@ _RENDER_DPI = 150
 _MIN_INK_EXCESS = 0.02
 _MIN_INK_PIXELS = 12
 _DARK_LEVEL = 100
+_RULE_LEVEL = 175
+_RULE_COVERAGE = 0.75
 _MAX_RENDER_PIXELS = 12_000_000
 
 
@@ -107,10 +109,17 @@ class _InkMeter:
             import pymupdf
         except Exception:
             return
+        # Room above the first row and below the last for the rules that
+        # bracket them (v2.37).
+        # On a tilted scan the far end of a wide table's rules is up to
+        # about 8 % of its width higher or lower (v2.37).
+        pad = 2 + 0.8 * median(box[3] - box[1] for box in boxes) + 0.08 * (
+            max(box[2] for box in boxes) - min(box[0] for box in boxes)
+        )
         x0 = min(box[0] for box in boxes) - 2
-        y0 = min(box[1] for box in boxes) - 2
+        y0 = min(box[1] for box in boxes) - pad
         x1 = max(box[2] for box in boxes) + 2
-        y1 = max(box[3] for box in boxes) + 2
+        y1 = max(box[3] for box in boxes) + pad
         scale = _RENDER_DPI / 72.0
         area = (x1 - x0) * (y1 - y0) * scale * scale
         if area > _MAX_RENDER_PIXELS:
@@ -127,28 +136,167 @@ class _InkMeter:
         except Exception:
             return
         self._dark = image < _DARK_LEVEL
+        # Printed rules on a scan are thin and soft (often lighter than ink
+        # after blur and JPEG), so they are found on a lighter threshold.
+        self._rule = image < _RULE_LEVEL
         self._origin = (x0, y0)
         self._scale = scale
+        self._rule_cache: dict[tuple[int, int], list[tuple[float, float]]] = {}
         self.ready = True
 
-    def measure(self, box: tuple[float, float, float, float]) -> tuple[float, int, int] | None:
-        if not self.ready:
-            return None
+    def _strip_rules(self, c0: int, c1: int) -> list[tuple[float, float]]:
+        """Printed row rules across pixel columns c0..c1, top to bottom.
+
+        Each rule is (pixel row at c0, slope in rows per column). A scan is
+        rarely level, and OCR's cell boxes do not follow the tilt: at 3° a
+        box at the right edge of a wide table can sit a whole row above the
+        cell it names (v2.37). The rules themselves show where rows are.
+        """
+        key = (c0, c1)
+        if key in self._rule_cache:
+            return self._rule_cache[key]
+        import numpy as np
+        mask = self._rule
+        c0, c1 = max(0, c0), min(mask.shape[1], c1)
+        width = c1 - c0
+        rules: list[tuple[float, float]] = []
+        if width >= 12:
+            region = mask[:, c0:c1]
+            height = region.shape[0]
+            columns = np.arange(width)
+            rows = np.arange(height)
+            found: list[tuple[int, float, float]] = []
+            for slope in np.linspace(-0.08, 0.08, 33):  # about ±4.5°
+                shifted = rows[:, None] + np.round(slope * columns)[None, :].astype(int)
+                inside = (shifted >= 0) & (shifted < height)
+                hits = np.zeros(shifted.shape, dtype=bool)
+                hits[inside] = region[shifted[inside], np.broadcast_to(columns, shifted.shape)[inside]]
+                counts = hits.sum(axis=1)
+                # A rule is thin: a few pixels above or below it the strip is
+                # clear. Inside grey shading neither side is, so shading is no
+                # rule; its edge is where the row's rule is anyway.
+                clear = counts < 0.5 * width
+                above = np.concatenate([np.zeros(4, dtype=bool), clear[:-4]]) if height > 4 else clear
+                below = np.concatenate([clear[4:], np.zeros(4, dtype=bool)]) if height > 4 else clear
+                for row in np.nonzero((counts >= _RULE_COVERAGE * width) & (above | below))[0]:
+                    found.append((int(counts[row]), float(row), float(slope)))
+            for _count, row, slope in sorted(found, reverse=True):
+                # One rule is found at several neighbouring rows and slopes.
+                if all(abs(row - other) > 3.0 for other, _slope in rules):
+                    rules.append((row, slope))
+            rules.sort()
+        self._rule_cache[key] = rules
+        return rules
+
+    def _pixels(self, box: tuple[float, float, float, float]) -> tuple[int, int, float, float]:
         x0, y0, x1, y1 = box
-        width, height = x1 - x0, y1 - y0
-        left = x0 + width * _SIDE_INSET
-        right = x1 - width * _SIDE_INSET
-        top = y0 + height * _BAND_TOP
-        bottom = y0 + height * _BAND_BOTTOM
+        width = x1 - x0
         ox, oy = self._origin
         s = self._scale
-        c0, c1 = int(round((left - ox) * s)), int(round((right - ox) * s))
-        r0, r1 = int(round((top - oy) * s)), int(round((bottom - oy) * s))
-        region = self._dark[max(0, r0):max(0, r1), max(0, c0):max(0, c1)]
-        if region.size == 0:
+        return (
+            int(round((x0 + width * _SIDE_INSET - ox) * s)),
+            int(round((x1 - width * _SIDE_INSET - ox) * s)),
+            (y0 - oy) * s,
+            (y1 - oy) * s,
+        )
+
+    def _bracket(self, rules: list[tuple[float, float]], top: float, bottom: float,
+                 near: float | None = None) -> tuple[float, float, float] | None:
+        """The two neighbouring rules around a row: by overlap with the box, or nearest a centre."""
+        height = bottom - top
+        best = None
+        best_score = None
+        for (top_row, top_slope), (bottom_row, bottom_slope) in zip(rules, rules[1:]):
+            gap = bottom_row - top_row
+            if gap < 0.5 * height or gap > 1.6 * height:
+                continue
+            if near is None:
+                score = min(bottom_row, bottom) - max(top_row, top)
+                if score < 0.5 * height:
+                    continue
+                score = -score
+            else:
+                score = abs((top_row + bottom_row) / 2.0 - near)
+                if score > 0.45 * gap:
+                    continue
+            if best_score is None or score < best_score:
+                best_score, best = score, (top_row, bottom_row, (top_slope + bottom_slope) / 2.0)
+        return best
+
+    def measure(self, box: tuple[float, float, float, float],
+                anchor: tuple[float, float, float, float] | None = None) -> tuple[float, int, int] | None:
+        """Ink share in the middle third of the cell.
+
+        ``anchor`` is the first cell of the same row. Where printed rules
+        bracket it, the row's true position there is known, and following
+        the rules' tilt gives its position at this cell (v2.37).
+        """
+        if not self.ready:
             return None
-        count = int(region.sum())
-        return count / region.size, count, int(region.size)
+        import numpy as np
+        c0, c1, box_top, box_bottom = self._pixels(box)
+        c0, c1 = max(0, c0), min(self._dark.shape[1], c1)
+        if c1 <= c0:
+            return None
+        band = None
+        rules = self._strip_rules(c0, c1)
+        anchor_rules: list[tuple[float, float]] = []
+        a0 = a1 = 0
+        if anchor is not None:
+            a0, a1, anchor_top, anchor_bottom = self._pixels(anchor)
+            a0, a1 = max(0, a0), min(self._dark.shape[1], a1)
+            anchor_rules = self._strip_rules(a0, a1) if a1 > a0 else []
+        # A table rule runs across the whole table at the page's tilt. A pen
+        # stroke in the cell can line up for a moment at another angle, and
+        # never reaches the row's first cell.
+        # The tilt is read from the wider of the two strips: over a narrow
+        # first column a few pixels of noise change the angle a lot.
+        wide, narrow = (rules, anchor_rules) if (c1 - c0) >= (a1 - a0) else (anchor_rules, rules)
+        reference = wide or narrow
+        dominant = float(np.median([slope for _row, slope in reference])) if reference else 0.0
+        if rules:
+            rules = [rule for rule in rules if abs(rule[1] - dominant) <= 0.012]
+            if anchor_rules:
+                rules = [
+                    (row, slope) for row, slope in rules
+                    if any(abs(row + dominant * (a0 - c0) - other) <= 6.0 for other, _s in anchor_rules)
+                ]
+        if anchor_rules and rules:
+            left = self._bracket(anchor_rules, anchor_top, anchor_bottom)
+            if left is not None:
+                slope = dominant
+                left_centre = (left[0] + left[1]) / 2.0 + slope * ((a0 + a1) / 2.0 - a0)
+                centre = left_centre + slope * (c0 - (a0 + a1) / 2.0)
+                band = self._bracket(rules, box_top, box_bottom, near=centre)
+                if band is None:
+                    # The rules here are broken or faint: the row is where the
+                    # tilt from its first cell puts it.
+                    gap = left[1] - left[0]
+                    band = (centre - gap / 2.0, centre + gap / 2.0, slope)
+        if band is None:
+            band = self._bracket(rules, box_top, box_bottom)
+        if band is None:
+            r0 = int(round(box_top + (box_bottom - box_top) * _BAND_TOP))
+            r1 = int(round(box_top + (box_bottom - box_top) * _BAND_BOTTOM))
+            region = self._dark[max(0, r0):max(0, r1), c0:c1]
+            if region.size == 0:
+                return None
+            count = int(region.sum())
+            return count / region.size, count, int(region.size)
+        top_row, bottom_row, slope = band
+        gap = bottom_row - top_row
+        columns = np.arange(c0, c1)
+        start = np.round(top_row + gap * _BAND_TOP + slope * (columns - c0)).astype(int)
+        stop = np.round(top_row + gap * _BAND_BOTTOM + slope * (columns - c0)).astype(int)
+        count = size = 0
+        for column, a, b in zip(columns, start, stop):
+            a, b = max(0, int(a)), min(self._dark.shape[0], int(b))
+            if b > a:
+                count += int(self._dark[a:b, column].sum())
+                size += b - a
+        if size == 0:
+            return None
+        return count / size, count, size
 
 
 def _issue_cells(issue: dict[str, Any]) -> list[tuple[int, int]]:
@@ -283,7 +431,7 @@ def mark_signature_cells(page: Any, table: dict[str, Any], *, ocr_page: bool) ->
             if column in columns or _clean(row[column]):
                 continue
             box = cell_box(row_index, column)
-            measured = meter.measure(box) if box else None
+            measured = meter.measure(box, cell_box(row_index, 0)) if box else None
             if measured is not None:
                 reference.append(measured[0])
         baseline = median(reference) if reference else 0.0
@@ -297,7 +445,7 @@ def mark_signature_cells(page: Any, table: dict[str, Any], *, ocr_page: bool) ->
                 continue
             text = _clean(row[column])
             box = cell_box(row_index, column)
-            measured = meter.measure(box) if box else None
+            measured = meter.measure(box, cell_box(row_index, 0)) if box else None
             inked = False
             if measured is not None:
                 share, count, size = measured

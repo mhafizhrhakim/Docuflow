@@ -9,11 +9,15 @@ from backend.runtime import job_queue
 from backend.runtime.resource_scheduler import scheduler
 router = APIRouter(tags=["health"])
 
+# Release shown to operators, so IT can see which version is running.
+APP_VERSION = "2.37.1"
+
 
 @router.get("/health")
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "version": APP_VERSION,
         "app_name": settings.app_name,
         "environment": settings.app_env,
         # Quick check that the running backend can really do OCR:

@@ -588,7 +588,7 @@
       </main>
     </div>
 
-    <!-- Panduan singkat (v2.19). Same content as docs/PANDUAN_PENGGUNA.md; keep both in sync. -->
+    <!-- Ringkasan dari docs/PANDUAN_PENGGUNA.md. Kalau salah satunya diubah, sesuaikan yang lain. -->
     <dialog id="guide-dialog" class="guide-dialog" aria-labelledby="guide-title">
       <div class="guide-dialog-header">
         <h2 id="guide-title">Panduan singkat DocuFlow</h2>
@@ -598,84 +598,85 @@
         </div>
       </div>
       <div class="guide-dialog-body">
-        <p>DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx), dan gambar PNG/JPG supaya bisa dicek dan dipakai di Excel. Hasilnya adalah bantuan baca, bukan pengganti pemeriksaan: angka penting tetap dicocokkan dengan dokumen asli.</p>
+        <p>DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx), dan gambar PNG/JPG supaya bisa dicek dan dipakai di Excel. Hasilnya membantu membaca dokumen, tetapi angka penting tetap harus dicocokkan dengan dokumen aslinya.</p>
         <div class="guide-columns">
           <section>
-            <h3>1. Tiga cara kerja</h3>
+            <h3>1. Mode kerja dan format file</h3>
             <ul>
-              <li><b>Single PDF</b>: satu dokumen; halaman digital dan scan ditampilkan terpisah.</li>
-              <li><b>Multi-document</b>: beberapa dokumen sekaligus, satu kartu per dokumen.</li>
-              <li><b>Riwayat</b>: buka lagi hasil 24 jam terakhir tanpa ekstraksi ulang.</li>
-              <li><b>Format</b>: PDF, Word (.docx), PNG, JPG. Word dan gambar otomatis diubah ke PDF dulu (beberapa detik), lalu diproses seperti PDF. Dari Google Docs: <i>File → Download → Microsoft Word (.docx)</i> atau PDF.</li>
+              <li><b>Single PDF</b>: satu dokumen. Halaman digital dan scan ditampilkan terpisah.</li>
+              <li><b>Multi-document</b>: beberapa dokumen sekaligus, masing-masing dalam satu kartu.</li>
+              <li><b>Digital / Scan</b>: hanya halaman digital (paling cepat, tanpa OCR) atau hanya halaman scan.</li>
+              <li><b>Riwayat</b>: membuka lagi hasil 24 jam terakhir tanpa ekstraksi ulang.</li>
+              <li>File yang bisa dibuka: PDF, Word (.docx), PNG, dan JPG. Word dan gambar diubah dulu ke PDF dalam beberapa detik. Dokumen Google Docs diunduh dulu lewat <i>File &gt; Download &gt; Microsoft Word (.docx)</i> atau PDF.</li>
             </ul>
             <h3>2. Arti tanda kuning</h3>
             <ul>
-              <li><span class="guide-swatch guide-swatch-row"></span><b>Baris kuning</b>: baris ini wajib dicocokkan dengan PDF.</li>
-              <li><span class="guide-swatch guide-swatch-cell"></span><b>Sel bergaris oranye</b>: sel ini yang diragukan, misalnya angka yang dibaca ulang, sel kosong di kolom angka, atau hasil OCR yang kurang yakin.</li>
-              <li><b>Klik baris tabel</b>: lokasi baris itu disorot di pratinjau PDF, tanpa mengubah zoom.</li>
-              <li><b>Kolom Paraf / TTD / Signature</b>: <b>✓</b> kalau ada coretan paraf atau tanda tangan, kosong kalau tidak ada. Arahkan kursor ke sel untuk melihat bacaan OCR aslinya. Kolom <i>Diketahui oleh</i> / <i>Disetujui oleh</i> tidak diubah.</li>
-              <li>Kuning bukan berarti salah, tetapi harus dicek sebelum dipakai.</li>
+              <li><span class="guide-swatch guide-swatch-row"></span><b>Baris kuning</b>: baris ini harus dicocokkan dengan PDF.</li>
+              <li><span class="guide-swatch guide-swatch-cell"></span><b>Sel bergaris oranye</b>: sel yang diragukan, misalnya angka yang dibaca ulang, sel kosong di kolom angka, atau hasil OCR yang kurang meyakinkan.</li>
+              <li>Tanda kuning tidak berarti datanya salah, tetapi harus dicek sebelum dipakai.</li>
+              <li>Klik sebuah baris untuk melihat letaknya di pratinjau PDF. Zoom tidak berubah.</li>
+              <li><b>Kolom Paraf / TTD / Signature</b>: ✓ kalau ada coretan paraf atau tanda tangan, kosong kalau tidak ada. Bacaan OCR aslinya muncul saat kursor diarahkan ke sel. Kolom <i>Diketahui oleh</i> dan <i>Disetujui oleh</i> tidak diubah.</li>
             </ul>
-            <h3>3. Koreksi dan nama tabel</h3>
+            <h3>3. Koreksi, nama tabel, dan Saran</h3>
             <ul>
-              <li><b>Ubah sel atau header</b>: klik dua kali, ketik, lalu Enter (Esc membatalkan).</li>
-              <li><b>Ganti nama tabel</b>: tombol ✎ di judul tabel, lalu Enter. Kosongkan untuk kembali ke nama otomatis.</li>
-              <li><b>Nama otomatis</b>: judul yang tercetak di atas tabel (<i>dari dokumen</i>). Kalau tidak ada, dibentuk dari nama kolom (<i>dari nama kolom</i>). Sistem tidak pernah mengarang nama.</li>
-              <li><b>Saran (n)</b> di atas tabel scan: kata yang kemungkinan salah baca OCR, diambil dari teks yang berulang di dokumen yang sama. Contoh: 40 baris menulis <i>Ordered from catalog</i>, satu baris terbaca <i>Ordered trom catalog</i>, maka disarankan <i>trom → from</i>.</li>
-              <li>Kata yang disarankan bergaris bawah ungu titik-titik di sel. Klik kata itu untuk <i>Ganti</i>, <i>Ganti semua</i>, atau <i>Abaikan</i>. Di daftar Saran, <i>Lihat</i> membuka sel berikutnya dan menyorot sumbernya di PDF.</li>
-              <li>Angka tidak pernah disarankan: selisih angka bisa jadi temuan audit, jadi tetap dicek manual. Tidak ada yang berubah sebelum kamu pilih Ganti. Penggantian yang kamu setujui diingat untuk dokumen berikutnya di kolom yang sama.</li>
-              <li>Koreksi dan nama ikut ke ekspor dan ke Riwayat.</li>
+              <li><b>Mengubah sel atau header</b>: klik dua kali, ketik, lalu Enter. Esc untuk batal.</li>
+              <li><b>Mengganti nama tabel</b>: klik ✎ di judul tabel, lalu Enter. Kosongkan untuk kembali ke nama otomatis.</li>
+              <li><b>Nama otomatis</b> diambil dari judul yang tercetak di atas tabel (<i>dari dokumen</i>). Kalau tidak ada judul, namanya disusun dari nama kolom (<i>dari nama kolom</i>).</li>
+              <li><b>Saran (n)</b> di atas tabel scan: kata yang kemungkinan salah baca, dicari dari teks yang berulang di dokumen yang sama. Contoh: 40 baris bertuliskan <i>Ordered from catalog</i> dan satu baris terbaca <i>Ordered trom catalog</i>, maka disarankan mengganti <i>trom</i> dengan <i>from</i>.</li>
+              <li>Kata yang disarankan bergaris bawah ungu putus-putus. Klik kata itu untuk <i>Ganti</i>, <i>Ganti semua</i>, atau <i>Abaikan</i>. Di daftar Saran, <i>Lihat</i> membuka sel berikutnya dan menyorot asalnya di PDF.</li>
+              <li>Angka tidak pernah disarankan karena selisih angka bisa menjadi temuan audit. Tidak ada kata yang diganti sebelum <i>Ganti</i> dipilih. Penggantian yang disetujui diingat untuk dokumen berikutnya di kolom yang sama.</li>
+              <li>Koreksi dan nama tabel ikut tersimpan di ekspor dan Riwayat.</li>
             </ul>
           </section>
           <section>
-            <h3>4. Ekspor</h3>
+            <h3>4. Salin dan ekspor</h3>
             <ul>
-              <li><b>Salin ▾</b>: <i>Semua tabel di halaman ini</i> atau <i>Baris terpilih</i> (centang barisnya dulu), lalu tempel langsung ke Excel.</li>
-              <li><b>Ekspor ▾</b> di atas tabel: halaman yang sedang dibuka (CSV, atau Excel yang mirip dokumen plus sheet data), atau <i>Excel baris terpilih</i>.</li>
-              <li><b>⤢ Perbesar</b>: buka tabel hasil ekstraksi sebagai popup di separuh layar, tabel digital di kiri dan tabel scan di kanan (di Multi-document: di sisi kartunya). Pratinjau PDF halaman itu ikut terbuka di separuh lainnya (tabel scan di kanan, PDF-nya di kiri, dan sebaliknya) supaya mudah dicocokkan. Tutup dengan ✕, ⤡ Kecilkan, atau Esc.</li>
-              <li><b>Ekspor dokumen</b> (Single PDF / Riwayat): Excel dengan Daftar Isi dan satu sheet per halaman; CSV satu file per halaman (ZIP).</li>
-              <li><b>Ekspor hasil gabungan</b> (Multi-document): satu sheet per dokumen, dinamai sesuai nama file.</li>
+              <li><b>Salin ▾</b>: <i>Semua tabel di halaman ini</i> atau <i>Baris terpilih</i> (centang barisnya dulu), lalu tempel langsung di Excel.</li>
+              <li><b>Ekspor ▾</b> di atas tabel: halaman yang sedang dibuka, sebagai CSV, Excel yang mirip dokumen (ditambah sheet data), atau <i>Excel baris terpilih</i>.</li>
+              <li><b>Ekspor dokumen</b> (Single PDF dan Riwayat): Excel dengan Daftar Isi dan satu sheet per halaman, atau CSV per halaman dalam ZIP.</li>
+              <li><b>Ekspor hasil gabungan</b> (Multi-document): satu sheet per dokumen, dinamai sesuai nama filenya.</li>
+              <li><b>⤢ Perbesar</b>: membuka tabel dalam popup setengah layar, berdampingan dengan halaman PDF-nya. Tutup dengan ✕, ⤡ Kecilkan, atau Esc.</li>
             </ul>
             <h3>5. Pratinjau dan keyboard</h3>
-            <p>Klik pratinjau atau tabel untuk memilih panel (bergaris biru). Tombol keyboard bekerja di panel itu, sama seperti Adobe Acrobat. Saat mengetik di kotak Cari atau mengubah sel, tombol ini tidak aktif.</p>
+            <p>Klik pratinjau atau tabel untuk memilih panel (bergaris biru). Tombol keyboard bekerja di panel itu seperti di Adobe Acrobat, kecuali saat sedang mengetik di kotak Cari atau mengubah sel.</p>
             <dl class="guide-keys">
               <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>halaman sebelumnya / berikutnya (juga Page Up / Page Down)</dd>
-              <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>halaman pertama / terakhir kelompok itu</dd>
+              <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>halaman pertama / terakhir di kelompok itu</dd>
               <dt><kbd>Ctrl</kbd> + <kbd>=</kbd> / <kbd>−</kbd></dt><dd>perbesar / perkecil (25%–800%)</dd>
-              <dt><kbd>Ctrl</kbd> + <kbd>0</kbd></dt><dd>pas lebar panel (100%)</dd>
-              <dt><kbd>Esc</kbd></dt><dd>tutup menu atau popup ⤢ Perbesar</dd>
+              <dt><kbd>Ctrl</kbd> + <kbd>0</kbd></dt><dd>kembali pas selebar panel (100%)</dd>
+              <dt><kbd>Esc</kbd></dt><dd>menutup menu atau popup ⤢ Perbesar</dd>
             </dl>
             <ul>
-              <li><b>Mouse</b>: tarik pratinjau untuk menggeser; <kbd>Ctrl</kbd> + scroll untuk zoom di titik kursor.</li>
-              <li><b>Touchpad</b>: cubit (pinch) untuk zoom, geser dua jari untuk menggeser.</li>
+              <li><b>Mouse</b>: tarik pratinjau untuk menggeser, <kbd>Ctrl</kbd> + scroll untuk zoom di posisi kursor.</li>
+              <li><b>Touchpad</b>: cubit untuk zoom, geser dua jari untuk menggeser.</li>
             </ul>
             <h3>6. Riwayat</h3>
             <ul>
-              <li>Setiap ekstraksi yang berhasil otomatis tersimpan, lalu terhapus 24 jam setelah diekstrak.</li>
-              <li><b>Buka</b> menampilkan hasil di layar asalnya: dokumen dari Single PDF atau Digital / Scan terbuka di Single PDF (digital kiri, scan kanan), dokumen dari Multi-document terbuka sebagai kartu. Tidak ada ekstraksi ulang; perubahan sel ikut tersimpan ke riwayatnya.</li>
-              <li>Hanya ada di browser dan PC ini. Kalau satu akun Windows dipakai bersama, hapus dokumen rahasia setelah selesai.</li>
-              <li><b>Hapus</b> membuang dokumen dari browser sekaligus dari cache server.</li>
+              <li>Setiap ekstraksi yang berhasil tersimpan otomatis dan terhapus 24 jam setelah diekstrak.</li>
+              <li><b>Buka</b> menampilkan hasil di layar asalnya: Single PDF (digital di kiri, scan di kanan) atau kartu Multi-document. Dokumen tidak diekstrak ulang, dan perubahan sel ikut tersimpan.</li>
+              <li>Riwayat hanya ada di browser dan komputer ini. Kalau satu akun Windows dipakai bergantian, hapus dokumen rahasia setelah selesai.</li>
+              <li><b>Hapus</b> membuang dokumen dari browser sekaligus dari cache di server.</li>
             </ul>
-            <h3>7. Batasan, selalu cek manual</h3>
+            <h3>7. Batasan yang perlu dicek manual</h3>
             <ul>
-              <li><b>Tulisan tangan</b> tidak dibaca. Paraf/tanda tangan di kolom Paraf/TTD hanya ditandai ✓ atau kosong.</li>
-              <li><b>Angka tertutup stempel</b> atau coretan bisa tidak terbaca (biasanya ditandai kuning).</li>
-              <li><b>Tabel tanpa garis yang barisnya diawali teks biasa</b> (bukan nomor/kode) hanya terdeteksi kalau header-nya bergaris bawah atau berlatar warna. Kalau header-nya polos juga, tidak bisa dibedakan dari teks biasa.</li>
-              <li><b>Scan buram atau miring parah</b> bisa menghasilkan typo (O dan 0, 1 dan l).</li>
-              <li><b>PDF atau Word berpassword</b> tidak bisa dibuka; format Word lama (.doc) belum didukung, simpan ulang sebagai .docx.</li>
-              <li><b>Foto HP yang miring perspektif</b> (difoto dari samping), gelap, atau kertasnya melengkung bisa berantakan.</li>
-              <li><b>Word dengan font khusus</b> bisa sedikit bergeser tata letaknya setelah diubah ke PDF; isi tabel tetap terbaca.</li>
+              <li><b>Tulisan tangan</b> tidak dibaca. Di kolom Paraf/TTD hanya ditandai ✓ atau kosong.</li>
+              <li><b>Angka yang tertutup stempel</b> atau coretan bisa tidak terbaca. Biasanya barisnya ditandai kuning.</li>
+              <li><b>Tabel tanpa garis yang barisnya diawali teks biasa</b> (bukan nomor atau kode) hanya terdeteksi kalau header-nya bergaris bawah atau berwarna latar.</li>
+              <li><b>Scan yang buram atau miring</b> bisa menghasilkan salah ketik, misalnya O dan 0, atau 1 dan l.</li>
+              <li><b>PDF atau Word berpassword</b> tidak bisa dibuka. Word lama (.doc) belum didukung, simpan ulang sebagai .docx.</li>
+              <li><b>Foto HP</b> yang diambil dari samping, gelap, atau kertasnya melengkung bisa berantakan.</li>
+              <li><b>Word dengan font khusus</b> bisa sedikit bergeser tata letaknya, tetapi isi tabelnya tetap terbaca.</li>
             </ul>
             <h3>8. Tips scan dan foto</h3>
-            <p>Scan berwarna (color) 200–300 DPI dengan kertas lurus; stempel biru/merah pada scan berwarna bisa dihapus otomatis. Usahakan stempel tidak menutupi angka. Foto HP: kertas di permukaan rata, difoto tegak lurus dari atas, terang, tanpa bayangan, seluruh tabel masuk.</p>
-            <h3>9. Arti pesan halaman</h3>
+            <p>Scan berwarna 200–300 DPI dengan kertas lurus, miring tidak lebih dari 1°. Pada tabel tanpa garis kolom, scan yang miring 2–3° bisa membuat kolom tergabung tanpa tanda kuning. Scan berwarna juga membuat stempel biru atau merah bisa dihapus otomatis. Untuk foto HP: kertas di permukaan rata, difoto tegak lurus dari atas, terang tanpa bayangan, dan seluruh tabel masuk.</p>
+            <h3>9. Arti pesan di halaman</h3>
             <ul>
               <li><b>Halaman kosong</b>: halaman scan tanpa tulisan, misalnya sisi belakang kertas. Bukan kegagalan.</li>
-              <li><b>Halaman terputar</b>: halaman scan terbaca dalam posisi tidur. Putar halaman itu di PDF (Rotate di Adobe Reader atau Microsoft Edge), simpan, lalu upload lagi.</li>
+              <li><b>Halaman terputar</b>: halaman scan dalam posisi tidur. Putar halaman itu di PDF (Rotate di Adobe Reader atau Microsoft Edge), simpan, lalu unggah lagi.</li>
               <li><b>Tidak ada teks yang terbaca</b>: cetakan terlalu pudar atau terlalu gelap. Scan ulang berwarna 200–300 DPI.</li>
-              <li><b>PERHATIAN: file PDF rusak/terpotong</b>: file belum terunduh lengkap. Yang tampil hanya bagian yang masih terbaca; unduh ulang file aslinya sebelum dipakai untuk audit.</li>
-              <li><b>Gambar terlalu besar</b>: foto di atas ±180 megapiksel. Foto ulang dengan resolusi kamera biasa.</li>
-              <li>Kalau muncul <b>OCR gagal</b>, upload ulang sekali. Kalau tetap gagal, laporkan ke IT beserta nama file dan jamnya.</li>
+              <li><b>PERHATIAN: file PDF rusak/terpotong</b>: file belum terunduh lengkap. Yang tampil hanya bagian yang masih terbaca. Unduh ulang file aslinya sebelum dipakai untuk audit.</li>
+              <li><b>Gambar terlalu besar</b>: foto di atas sekitar 180 megapiksel. Foto ulang dengan resolusi kamera biasa.</li>
+              <li><b>OCR gagal</b>: unggah ulang sekali. Kalau masih gagal, laporkan ke IT dengan nama file dan jamnya.</li>
             </ul>
           </section>
         </div>

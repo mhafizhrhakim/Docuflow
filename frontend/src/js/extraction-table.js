@@ -582,7 +582,7 @@ export function sourceBoxForCell(tableData, rowIndex, columnIndex) {
 /**
  * v2.34: a single click on a data row shows where it came from in the PDF
  * preview (the zoom stays as it is). Double-click still edits the cell.
- * "Tanda berikutnya" asks the same through a docuflow:locate event.
+ * Saran → Lihat asks the same through a docuflow:locate event (v2.36).
  */
 function attachSourceLocator(tbody, tableData, pageNumber, onLocateSource) {
   if (typeof onLocateSource !== "function" || typeof tbody.addEventListener !== "function") return;
