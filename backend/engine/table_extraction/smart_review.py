@@ -29,6 +29,7 @@ _CATEGORY_BY_CODE = {
     "source_region_requires_review": "geometry",
     "row_alignment_uncertain": "row_alignment",
     "source_row_order_mismatch": "row_alignment",
+    "region_read_twice": "geometry",
     "possible_sequence_gap": "sequence_gap",
     "parent_child_link_conflict": "structural_ambiguity",
     "parent_identifier_not_read": "structural_ambiguity",

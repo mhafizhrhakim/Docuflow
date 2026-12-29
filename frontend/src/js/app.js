@@ -4,6 +4,8 @@ import { createSinglePdfWorkflow } from "./single-pdf.js";
 import { createMultiDocumentWorkflow } from "./multi-document.js";
 import { createHistoryWorkflow } from "./history-view.js";
 import { createSnipWorkflow } from "./snip-workflow.js";
+import { createFileDrop } from "./drop-files.js";
+import { attachFullScreenButton } from "./full-screen.js";
 import "./workspace-keys.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -133,19 +135,40 @@ pageFilterInputs.forEach((input) => {
 
 chooseButton.addEventListener("click", () => fileInput.click());
 replaceButton.addEventListener("click", () => fileInput.click());
-fileInput.addEventListener("change", async () => {
-  const files = [...(fileInput.files ?? [])];
+
+/** Open documents in the tab that is active, picked or dropped. */
+async function openFiles(files, { append = false } = {}) {
   if (currentMode === "history") {
     // Picking a PDF from Riwayat starts a new extraction in Single PDF.
     await setMode("single");
   }
   if (currentMode === "multi") {
-    void multiWorkflow.handleFiles(files);
+    void multiWorkflow.handleFiles(files, { append });
   } else if (currentMode === "snip") {
     void snipWorkflow.addFiles(files);
   } else {
     void singleWorkflow.handleFiles(files);
   }
+}
+
+fileInput.addEventListener("change", () => {
+  const files = [...(fileInput.files ?? [])];
+  // Picking the same file again (after dropping another one) must count too.
+  fileInput.value = "";
+  void openFiles(files);
+});
+
+// v2.42: documents can be dropped anywhere on the page, in every tab.
+createFileDrop({
+  context: () => ({
+    mode: currentMode,
+    open: currentMode === "multi" ? multiWorkflow.getOpenState()
+      : currentMode === "snip" ? null : singleWorkflow.getOpenState(),
+  }),
+  onOpen: async (files, choice) => {
+    if (choice === "multi") await setMode("multi");
+    await openFiles(choice === "first" ? files.slice(0, 1) : files, { append: choice === "append" });
+  },
 });
 
 // v2.34: an open "Salin" / "Ekspor" menu closes on a click elsewhere or Esc.
@@ -162,6 +185,8 @@ document.addEventListener("keydown", (event) => {
   open[0].querySelector("summary")?.focus({ preventScroll: true });
   event.preventDefault();
 }, true);
+
+attachFullScreenButton($("#full-screen-button"));
 
 const guideDialog = $("#guide-dialog");
 $("#guide-button")?.addEventListener("click", () => {

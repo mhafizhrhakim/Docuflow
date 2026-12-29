@@ -84,7 +84,7 @@ async def export_layout_xlsx(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Data ekspor bukan JSON yang valid.") from exc
     source, pages, filename = _validate(payload)
-    content = build_layout_workbook({"pages": pages}, source_name=source)
+    content = build_layout_workbook({"pages": pages}, source_name=source, checks=clean_checks(payload.get("checks")))
     return Response(
         content=content,
         media_type=_XLSX,
@@ -97,6 +97,20 @@ async def export_layout_xlsx(
 
 _MAX_SHEETS = 1000
 _MAX_BLOCKS = 5000
+
+
+def _row_refs(value: Any, length: int) -> list[list[Any] | None]:
+    """v2.42: the (table key, table row) of each block row, for the Hitung formula columns."""
+    if not isinstance(value, list):
+        return []
+    refs: list[list[Any] | None] = []
+    for item in value[:length]:
+        if (isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str)
+                and isinstance(item[1], int) and not isinstance(item[1], bool) and 0 <= item[1] < 1_000_000):
+            refs.append([item[0][:80], item[1]])
+        else:
+            refs.append(None)
+    return refs if any(refs) else []
 
 
 def _validate_book(payload: Any) -> tuple[str, dict[str, Any], str]:
@@ -123,6 +137,7 @@ def _validate_book(payload: Any) -> tuple[str, dict[str, Any], str]:
                 "subtitle": str(block.get("subtitle") or "")[:300],
                 "header": header,
                 "rows": rows,
+                "row_refs": _row_refs(block.get("row_refs"), len(rows)),
             })
         block_count += len(blocks)
         clean_sheets.append({

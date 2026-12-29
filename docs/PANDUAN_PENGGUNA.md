@@ -14,12 +14,24 @@ DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx)
 - **Riwayat**: membuka lagi hasil 24 jam terakhir tanpa ekstraksi ulang.
 - File yang bisa dibuka: PDF, Word (.docx), PNG, dan JPG. Word dan gambar diubah dulu ke PDF dalam beberapa detik, lalu diproses seperti PDF biasa. Untuk dokumen Google Docs, unduh dulu lewat *File > Download > Microsoft Word (.docx)* atau PDF, lalu unggah filenya.
 
+### Membuka file dengan ditarik
+
+Selain lewat tombol **＋ Pilih dokumen**, file bisa ditarik dari folder (atau dari lampiran email yang sudah disimpan) lalu dilepas di mana saja di halaman DocuFlow. File dibuka di tab yang sedang aktif:
+
+- **Single PDF** dan **Digital / Scan** membuka satu dokumen. Kalau yang dilepas beberapa file, aplikasi menawarkan membuka semuanya di Multi-document, atau file pertama saja.
+- **Multi-document** membuka semuanya. Kalau sudah ada dokumen yang terbuka, pilih *Tambahkan* atau *Ganti semua*.
+- **Snip** menambahkan dokumennya ke sesi yang sedang berjalan.
+- **Riwayat** memulai ekstraksi baru di Single PDF.
+
+Kalau masih ada dokumen yang terbuka, aplikasi bertanya dulu sebelum menggantinya. Hasil dokumen yang ditutup tetap ada di Riwayat. File dengan format lain dan folder dilewati, dengan pesan yang menyebut namanya.
+
 ## 2. Arti tanda kuning
 
 - **Baris berlatar kuning**: baris ini harus dicocokkan dengan PDF.
 - **Sel bergaris oranye**: sel yang diragukan, misalnya angka yang dibaca ulang, sel kosong di kolom angka, atau hasil OCR yang kurang meyakinkan.
 - Tanda kuning tidak berarti datanya salah, tetapi harus dicek sebelum dipakai.
 - Klik sebuah baris untuk melihat letaknya di pratinjau PDF. Zoom tidak berubah.
+- **Baris "↑ lanjutan barang terakhir hal. N"** di atas barang pertama berisi sisa deskripsi barang dari halaman sebelumnya. Di layar teksnya tetap di halaman tempat ia tercetak supaya bisa dicocokkan dengan PDF. Di *Ekspor dokumen* teks itu disambung ke barangnya.
 - **Kolom Paraf, TTD, Tanda tangan, atau Signature** berisi ✓ kalau ada coretan paraf atau tanda tangan di sel itu, dan kosong kalau tidak ada. Bacaan OCR aslinya (misalnya "WM") muncul saat kursor diarahkan ke sel. Kolom *Diketahui oleh* dan *Disetujui oleh* tidak diubah karena kadang berisi nama.
 
 ## 3. Koreksi, nama tabel, dan Saran
@@ -41,6 +53,46 @@ Kalau kolom atau baris tabel tidak pas dengan dokumen, perbaiki susunannya langs
 - **Header**: jadikan baris ini header, jadikan header kembali baris data, atau tambah baris header kosong.
 - **Rapikan isi**: *Pisahkan isi kolom…* memecah satu kolom menjadi dua, misalnya "2 sets" menjadi "2" dan "sets". Pilih titik pisahnya, lihat contohnya, beri nama kolom kalau perlu, lalu klik *Pisahkan kolom*. *Gabung dengan kolom kanan* menyatukan dua kolom. *Geser sel ke kanan/kiri* memindahkan isi sel yang masuk ke kolom sebelahnya.
 - **Tabel**: *Ambil ulang tabel ini dari PDF* (lihat di bawah), atau hapus tabel yang sebenarnya bukan tabel.
+
+### Menggabungkan beberapa sel jadi satu
+
+Dipakai kalau satu isi di dokumen terpecah ke beberapa sel, misalnya nama barang yang terbaca jadi tiga baris.
+
+1. Tarik mouse dari sel awal ke sel akhir, ke samping, ke bawah, atau keduanya. Bisa juga klik sel awal lalu tahan Shift dan klik sel akhir.
+2. Muncul bar kecil di dekat sel yang terpilih. Klik **Gabungkan 3 sel** (angkanya mengikuti jumlah sel yang dipilih).
+
+Isinya disatukan di sel pertama. Sel yang bersebelahan disambung dengan spasi, dan sel di bawahnya menjadi baris teks baru di sel itu. Tidak ada isi yang dibuang, termasuk isi yang sama. Baris yang jadi kosong ikut hilang. Kalau di baris itu kolom lain masih berisi, misalnya Qty, barisnya tetap ada.
+
+Kalau sel yang dipilih berisi dua angka atau lebih, DocuFlow bertanya dulu, karena angka yang disatukan jadi teks dan tidak ikut dijumlah.
+
+Ctrl+Z mengurungkan. *Pisahkan baris* di menu klik kanan memecah lagi sel yang berisi beberapa baris teks. Bar yang sama juga menampilkan jumlah angka di sel yang terpilih, dan tombol **Salin** (atau Ctrl+C) menyalin sel itu saja.
+
+Di header, memilih beberapa sel lalu **Gabung header** membuat satu judul di atas beberapa kolom, misalnya "Harga" di atas "Satuan" dan "Total". **Pisahkan** mengembalikannya.
+
+### Atur garis tabel di PDF
+
+Dipakai kalau kolom atau baris hasilnya tidak pas dengan dokumen: dua kolom tergabung, satu kolom terpecah, satu barang terpisah jadi beberapa baris, atau header-nya bertingkat.
+
+1. Klik **▦ Atur garis** di judul tabel (atau klik kanan tabelnya → *Atur garis tabel di PDF*). Garis tabel muncul di atas PDF, persis seperti susunan hasil sekarang.
+2. Geser garis yang salah. Tabel di panel langsung ikut berubah, dan sel yang isinya berubah diberi warna biru.
+3. Klik **＋ Garis kolom** atau **＋ Garis baris**, lalu klik di tabel pada PDF untuk memecah kolom atau baris. Untuk menyatukan, klik garisnya lalu tekan Delete (atau klik ✕).
+4. Klik **Selesai**. Semuanya tercatat sebagai satu perubahan, jadi bisa diurungkan dengan Ctrl+Z.
+
+**Header.** Garis kuning tebal adalah batas header: semua di atasnya jadi header, semua di bawahnya jadi data. Tarik ke bawah kalau header-nya lebih dari satu baris, atau ke tepi atas kalau tabelnya tanpa header.
+
+**Header bertingkat.** Di area header, setiap ruas garis bisa diklik sendiri. Klik ruas di antara dua judul untuk menyatukannya, misalnya "Harga" di atas "Satuan" dan "Total". Ruas yang mati terlihat putus-putus, dan klik lagi memisahkannya. DocuFlow menebak susunan awalnya dari garis yang tercetak di dokumen. Di Excel, sheet yang mirip dokumen memakai header bertingkat yang sama, sedangkan sheet *Data* memakai satu baris judul seperti "Harga › Satuan".
+
+**Tabel terpotong.** Tarik tepi kotaknya untuk memasukkan baris yang terlewat. Yang tertinggal di luar kotak disebut di atas pratinjau, jadi tidak ada yang hilang diam-diam.
+
+Yang perlu diingat:
+
+- Isi yang sudah diketik atau dikoreksi tetap dipakai.
+- Garis memisahkan kata, tidak memotong kata. Kalau dua isi terbaca sebagai satu kata, perbaiki dengan mengetik di selnya.
+- Kalau satu sel jadi berisi dua angka, muncul peringatan, karena sel itu tidak ikut dijumlah.
+- Pindah halaman menyimpan susunan yang sudah diubah. *Batal* membuangnya.
+- Paling nyaman sambil membuka **⤢ Perbesar**: PDF dan tabelnya terlihat berdampingan.
+
+### Urungkan dan kembali ke hasil asli
 
 Setelah tabel diubah, muncul label *Diubah manual* di judul tabel, dan sel yang diubah diberi segitiga biru kecil di pojok kanan atas. Klik *↶ Urungkan* atau tekan Ctrl+Z untuk membatalkan langkah terakhir, *↷ Ulangi* atau Ctrl+Y untuk mengulanginya, dan *Kembalikan ke hasil asli* untuk membuang semua perubahan di tabel itu. Susunan baru ikut ke Salin, ekspor, dan Riwayat.
 
@@ -124,9 +176,28 @@ Tombol **🧮 Hitung** ada di atas tabel halaman digital dan scan (Single PDF, D
 
 - **Satu kolom**: klik judul kolomnya. Kolom itu mendapat label berikutnya (A, B, C, dan seterusnya) dan berwarna.
 - **Satu sel**: klik selnya, misalnya angka Subtotal.
+- **Jumlah rentang**: tarik dari sel awal ke sel akhir (lihat *Menjumlah dari sel ini sampai sel itu* di bawah).
 - **Beberapa sel jadi satu label**: tahan Ctrl lalu klik sel-selnya satu per satu. Selama masih memilih, Ctrl + klik lagi sel yang sama untuk mengeluarkannya.
+- **Total yang tercetak di bawah tabel** juga bisa diklik dan dipakai seperti sel biasa.
 - Di tab Snip, kolom Text snip berarti satu nilai per dokumen, jadi Total dari 10 penawaran bisa dijumlah atau dicocokkan.
 - Label bisa diambil dari tabel mana saja dan halaman mana saja di dokumen yang sama. Daftar label ada di panel Hitung; klik label untuk memasukkannya ke rumus, ✕ untuk menghapusnya.
+
+### Menjumlah dari sel ini sampai sel itu
+
+1. Dengan Hitung aktif, tarik mouse dari sel awal ke sel akhir. Jumlahnya langsung terlihat di dekat kursor, misalnya *Σ 6 angka, jumlah 499.48*. Cara lain: klik sel awal, lalu tahan Shift dan klik sel akhir. Shift + klik sekali lagi menggeser ujungnya.
+2. Rentang itu masuk ke rumus sebagai `Σ(A)`, dan kotak **cocokkan dengan** langsung aktif. Klik angka yang seharusnya sama, misalnya Total yang tercetak. Kalau yang diklik judul kolom, kolom itu ikut dijumlah, jadi yang dicocokkan total dengan total. Bisa juga menarik rentang lain, atau mengetik angkanya.
+3. Klik **Simpan cek** atau tekan Enter.
+
+- Rentang boleh berlanjut ke halaman berikutnya kalau tabelnya bersambung: klik sel awal, pindah halaman, lalu Shift + klik sel akhir.
+- Untuk menambah angka dari tempat lain ke jumlah yang sama, tahan Ctrl lalu tarik sel-selnya. Sel yang terpilih dua kali tetap dihitung sekali.
+- Kalau yang dibutuhkan jumlah dari beberapa rentang, tekan tombol + setelah rentang pertama; rumusnya dilanjutkan di sisi kiri.
+- Sel berisi teks di dalam rentang tidak dianggap 0. Cek ditandai *tidak bisa dicek* sampai centang sel itu dihilangkan di **Angka**.
+
+### Tabel yang bersambung ke halaman berikutnya
+
+Kalau DocuFlow membaca tabel itu sebagai satu tabel bersambung (judul tabelnya menyebut *tabel bersambung hal. 1–2*), cukup klik judul kolomnya sekali di halaman mana saja. Labelnya langsung berisi kolom itu dari semua halaman, misalnya *Kolom Amount · Tabel 1 · hal. 1–2*, dan pesan di panel menyebut jumlah barisnya. Cek per baris dan Σ menghitung semua baris dari semua halaman itu; nomor barisnya berlanjut (baris pertama di halaman 2 menjadi Baris 6 kalau halaman 1 berisi 5 baris), dan di **Angka** daftarnya dikelompokkan per halaman.
+
+Kalau sambungannya tidak terbaca, sambung sendiri: beri label kolomnya di halaman pertama, buka halaman berikutnya, lalu tahan Ctrl dan klik judul kolom yang sama. Kolom itu masuk ke label yang judul kolomnya sama. Ctrl + klik lagi judul kolom itu untuk melepasnya. Kalau setelah disambung jumlah barisnya tidak sama dengan label lain di cek yang sama, pesan di cek itu menyebut label mana yang belum mencakup halaman mana.
 
 Selama Hitung aktif, klik di tabel dipakai untuk memberi label, jadi isi sel tidak bisa diubah. Matikan Hitung dulu kalau mau mengoreksi sel.
 
@@ -170,17 +241,23 @@ Cek ikut tersimpan bersama dokumennya: di Riwayat untuk Single PDF, dan di sesi 
 
 ### Sheet Pengecekan di Excel
 
-Saat **Ekspor dokumen → Excel** (atau **⇩ Ekspor Excel** di tab Snip), semua cek masuk ke sheet **Pengecekan**. Angka yang dipakai ditulis di sheet itu, dan kolom *Hitungan*, *Dokumen*, *Cek*, dan *Selisih* berisi rumus Excel asli (misalnya `=B9*C9`, `=SUMPRODUCT(...)`, `=IF(ABS(...)<=1,"✓","✗")`), jadi reviewer bisa menelusuri dan menghitung ulang di Excel. Untuk Σ ada kolom *Ikut*: ubah menjadi 0 untuk mengeluarkan angka dari jumlah. Cocok-tidaknya teks ditulis sesuai hasil DocuFlow, karena "mirip" tidak punya rumus Excel.
+Saat **Ekspor dokumen → Excel**, **Ekspor ▾ → Excel (.xlsx)** di atas tabel, atau **⇩ Ekspor Excel** di tab Snip, semua cek masuk ke sheet **Pengecekan**. Angka yang dipakai ditulis di sheet itu, dan kolom *Hitungan*, *Dokumen*, *Cek*, dan *Selisih* berisi rumus Excel asli (misalnya `=B9*C9`, `=SUMPRODUCT(...)`, `=IF(ROUND(ABS(...),8)<=1,"✓","✗")`), jadi reviewer bisa menelusuri dan menghitung ulang di Excel. Untuk Σ ada kolom *Ikut*: ubah menjadi 0 untuk mengeluarkan angka dari jumlah. Cocok-tidaknya teks ditulis sesuai hasil DocuFlow, karena "mirip" tidak punya rumus Excel.
+
+Cek per baris dengan angka juga ditulis langsung di samping tabelnya (sheet *Data* pada ekspor per halaman, sheet halaman pada Ekspor dokumen): kolom *A × B* berisi rumus hitungannya (misalnya `=C2*D2`), *Cek* berisi `=IF(ROUND(ABS(E2-F2),8)<=1,"✓","✗")`, dan *Selisih* berisi `=E2-F2`. Judul kolom yang dipakai diberi labelnya, misalnya *Qty (A)*. Angka di kolom berlabel ditulis sebagai angka yang dibaca Hitung, jadi rumusnya sama hasilnya di Excel berbahasa apa pun. Untuk tabel bersambung, Ekspor dokumen menulis semua barisnya dalam satu tabel; ekspor per halaman hanya berisi baris halaman itu, sedangkan sheet Pengecekan tetap berisi semua baris. Baris yang centangnya dihilangkan di DocuFlow ditulis *tidak ikut*.
+
+Di menu ekspor Excel ada centang **Sertakan hasil Hitung** (hanya muncul kalau dokumen punya cek, dan aktif dari awal). Hilangkan centangnya kalau mau data polos tanpa sheet Pengecekan dan tanpa kolom rumus. Ekspor dari daftar Riwayat selalu menyertakan cek yang tersimpan.
 
 Hitung belum ada di Multi-document. Untuk mengecek salah satu dokumennya, buka dokumen itu di Single PDF.
 
 ## 6. Salin dan ekspor
 
 - **Salin ▾**: pilih *Semua tabel di halaman ini* atau *Baris terpilih* (centang barisnya dulu), lalu tempel langsung di Excel.
-- **Ekspor ▾** di atas tabel: hanya halaman yang sedang dibuka. Pilihannya CSV, Excel yang mirip dokumen (ditambah sheet data), atau *Excel baris terpilih*.
+- **Ekspor ▾** di atas tabel: hanya halaman yang sedang dibuka. Pilihannya CSV, Excel yang mirip dokumen (ditambah sheet data), atau *Excel baris terpilih*. Kalau dokumen punya cek Hitung, Excel-nya ikut berisi hasil Hitung (lihat bagian 5).
 - **Ekspor dokumen** (Single PDF dan Riwayat): Excel dengan sheet *Daftar Isi* dan satu sheet per halaman. Untuk CSV, setiap halaman menjadi satu file yang dikemas dalam ZIP.
 - **Ekspor hasil gabungan** (Multi-document): satu sheet per dokumen, dinamai sesuai nama filenya.
 - **⤢ Perbesar** membuka tabel dalam popup selebar setengah layar, berdampingan dengan halaman PDF-nya. Tabel digital terbuka di kiri dan tabel scan di kanan; di Multi-document, tabel terbuka di sisi kartunya. Di layar yang lebarnya di bawah 1100 px hanya tabelnya yang terbuka. Tutup dengan ✕, ⤡ Kecilkan, atau Esc.
+- **Zoom tabel** ada di kanan bawah panel tabel, seperti di Excel: **−** dan **+** mengubah ukurannya, klik angka persennya untuk kembali ke 100%, dan **Pas** menampilkan semua kolom sekaligus. Ctrl + scroll di atas tabel juga bisa. Di popup ⤢ Perbesar, tabel yang terlalu lebar otomatis dikecilkan sampai semua kolomnya terlihat (paling kecil 70%; klik *Pas* kalau masih harus digeser). Zoom hanya mengubah tampilan, tidak mengubah hasil salin dan ekspor.
+- **Layar penuh** di kanan atas memakai seluruh layar tanpa bar browser. Ikon yang sama ada di popup ⤢ Perbesar; kalau dipakai bersama, PDF dan tabel masing-masing mendapat setengah layar. Klik lagi atau tahan Esc untuk keluar. Browser bisa keluar sendiri dari layar penuh saat jendela pilih file dibuka.
 
 ## 7. Pratinjau dan keyboard
 
@@ -192,7 +269,7 @@ Klik pratinjau atau tabel untuk memilih panel. Panel yang aktif diberi garis bir
 | Home / End | halaman pertama / terakhir di kelompok itu (digital, scan, atau dokumen) |
 | Ctrl + = / Ctrl + − | perbesar / perkecil pratinjau (25%–800%) |
 | Ctrl + 0 | kembali pas selebar panel (100%) |
-| Esc | menutup menu atau popup ⤢ Perbesar |
+| Esc | menutup menu atau popup ⤢ Perbesar; di layar penuh, tahan untuk keluar |
 
 - **Mouse**: tarik pratinjau untuk menggeser, Ctrl + scroll untuk zoom di posisi kursor.
 - **Touchpad**: cubit untuk zoom di posisi jari, geser dua jari untuk menggeser.
@@ -211,7 +288,10 @@ Klik pratinjau atau tabel untuk memilih panel. Panel yang aktif diberi garis bir
 - **Tulisan tangan** tidak dibaca. Di kolom Paraf/TTD, aplikasi hanya menandai ada (✓) atau tidaknya coretan.
 - **Teks yang tertutup stempel atau coretan** bisa tidak terbaca. Stempel biru atau merah pada scan berwarna dihapus sebelum dibaca, tetapi pada scan hitam-putih atau grayscale stempel menyatu dengan teks. Baris yang terkena stempel atau coretan selalu ditandai kuning, dan nomor barangnya tetap muncul walaupun isinya tidak terbaca.
 - **Tabel tanpa garis yang barisnya diawali teks biasa** (bukan nomor atau kode) hanya terdeteksi kalau header-nya bergaris bawah atau berwarna latar. Kalau header-nya juga polos, tabel seperti itu tidak bisa dibedakan dari teks biasa yang kebetulan sejajar.
+- **Sisa deskripsi yang hanya satu baris di awal halaman** kadang tidak bisa dibedakan dari judul kelompok (misalnya "DECK STORES"). Kalau tidak ada petunjuk lain di dokumennya, barisnya tetap ditampilkan di tempatnya sebagai baris sendiri. Pindahkan sendiri isinya kalau memang milik barang di halaman sebelumnya. Sebaliknya, judul kelompok yang tercetak di baris paling bawah halaman bisa terbaca sebagai baris terakhir deskripsi barang di atasnya.
+- **Barang yang angkanya tercetak di tengah deskripsi dan terpotong pergantian halaman** bisa kehilangan baris deskripsi yang ada di halaman sebelumnya.
 - **Scan yang buram atau miring** bisa menghasilkan salah ketik, misalnya huruf O tertukar dengan angka 0, atau angka 1 dengan huruf l.
+- **Angka pendek di scan** (misalnya "1" yang berdiri sendiri) kadang tidak terbaca atau menempel ke angka di sebelahnya. Biasanya sel itu ditandai kuning, tetapi tetap cocokkan jumlah barang dan totalnya dengan dokumen.
 - **Tanda baca di deskripsi panjang** pada scan yang jelek (100 DPI, buram, atau JPEG yang sangat terkompresi) bisa salah baca tanpa tanda kuning, misalnya koma terbaca titik, spasi hilang, atau tanda inci (") terbaca derajat (°). Qty, harga, jumlah, dan kode tetap dicek silang, tetapi tanda baca tidak bisa dicek otomatis.
 - **PDF atau Word berpassword** tidak bisa dibuka. Format Word lama (.doc) belum didukung, jadi simpan ulang sebagai .docx.
 - **Foto HP** yang diambil dari samping, gelap, atau kertasnya melengkung bisa berantakan hasilnya.
@@ -220,7 +300,7 @@ Klik pratinjau atau tabel untuk memilih panel. Panel yang aktif diberi garis bir
 ## 10. Tips scan dan foto
 
 - Scan dalam mode **berwarna**, 200–300 DPI.
-- Letakkan kertas lurus di pemindai, miringnya tidak lebih dari 1°. Pada tabel yang tidak punya garis kolom, scan yang miring 2–3° bisa membuat dua kolom tergabung tanpa tanda kuning. Tabel bergaris hampir tidak terpengaruh.
+- Letakkan kertas lurus di pemindai, miringnya tidak lebih dari 1°. Pada tabel yang tidak punya garis kolom, scan yang miring 2–3° masih bisa salah di sebagian selnya, dan tidak semuanya bertanda kuning. Tabel bergaris hampir tidak terpengaruh.
 - Dengan scan berwarna, stempel biru atau merah bisa dihapus otomatis sehingga teks di bawahnya tetap terbaca. Kalau bisa, usahakan stempel tidak menutupi tabel.
 - Di bawah 150 DPI, pada scan yang buram, atau pada JPEG yang sangat terkompresi, huruf dan tanda baca di deskripsi mulai sering salah baca.
 - Untuk foto HP: taruh kertas di permukaan rata, foto tegak lurus dari atas di tempat terang tanpa bayangan, dan pastikan seluruh tabel masuk ke dalam foto.

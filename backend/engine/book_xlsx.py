@@ -24,7 +24,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from backend.engine.hitung_xlsx import SHEET_NAME as CHECK_SHEET, write_pengecekan
+from backend.engine.hitung_xlsx import SHEET_NAME as CHECK_SHEET, add_row_formulas, write_pengecekan
 from backend.engine.layout_xlsx import (
     neutralize_formulas,
     BORDER,
@@ -67,8 +67,13 @@ def _text(value: Any) -> str:
     return str(value if value is not None else "").replace("\r", "").strip()
 
 
-def _write_sheet(ws, sheet: dict[str, Any]) -> list[tuple[str, int, int]]:
-    """Write one sheet; return (block title, first row, data rows) for the contents."""
+def _write_sheet(
+    ws, sheet: dict[str, Any], spots: list[dict[str, Any]] | None = None,
+) -> list[tuple[str, int, int]]:
+    """Write one sheet; return (block title, first row, data rows) for the contents.
+
+    ``spots`` collects where each block with ``row_refs`` went, for the 🧮
+    Hitung formula columns (v2.42)."""
     blocks = [block for block in sheet.get("blocks") or [] if isinstance(block, dict)]
     ws["A1"] = _text(sheet.get("heading")) or ws.title
     ws["A1"].font = HEADING_FONT
@@ -109,6 +114,8 @@ def _write_sheet(ws, sheet: dict[str, Any]) -> list[tuple[str, int, int]]:
             cell = ws.cell(row=row, column=column + 1, value=header[column] if column < len(header) else "")
             cell.font, cell.fill, cell.border = HEADER_FONT, HEADER_FILL, BORDER
             cell.alignment = Alignment(wrap_text=True, vertical="center")
+        if spots is not None and block.get("row_refs"):
+            spots.append({"header_row": row, "first_row": row + 1, "width": width, "refs": block["row_refs"]})
         row += 1
 
         conventions = {
@@ -159,9 +166,12 @@ def build_book_workbook(book: dict[str, Any], *, source_name: str = "dokumen") -
     contents = wb.active
     contents.title = CONTENTS_NAME
     placements: list[tuple[str, list[tuple[str, int, int]]]] = []
+    spots: list[tuple[Any, list[dict[str, Any]]]] = []
     for sheet, name in zip(sheets, names):
         ws = wb.create_sheet(name)
-        placements.append((name, _write_sheet(ws, sheet)))
+        sheet_spots: list[dict[str, Any]] = []
+        placements.append((name, _write_sheet(ws, sheet, sheet_spots)))
+        spots.append((ws, sheet_spots))
     # v2.41: the Hitung checks, with real formulas (written after the
     # formula neutralizer has run over the document values).
     checks = [check for check in book.get("checks") or [] if isinstance(check, dict)]
@@ -235,6 +245,10 @@ def build_book_workbook(book: dict[str, Any], *, source_name: str = "dokumen") -
     neutralize_formulas(wb)
     if check_sheet is not None:
         write_pengecekan(check_sheet, checks, source_name=source_name)
+        # v2.42: per-row checks also as formula columns next to their table.
+        for ws, sheet_spots in spots:
+            for spot in sheet_spots:
+                add_row_formulas(ws, spot, checks)
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

@@ -316,7 +316,7 @@ export async function inspectPdfDocument(file, { signal, ocr = true, onProgress,
 const LAYOUT_EXPORT_FIELDS = [
   "headers", "header_rows", "header_cells", "rows", "cell_source_bboxes", "header_source_bboxes",
   "row_source_bboxes", "source_bbox", "table_index", "source_page", "column_count", "layout_type", "table_role",
-  "column_source_bounds",
+  "column_source_bounds", "hitung_key",
 ];
 
 /** Keep only what the layout export needs; word evidence and review data stay in the browser. */
@@ -347,7 +347,7 @@ export function compactTablesForLayoutExport(tables) {
  * plus filter/SUM-ready "Data" sheets. Tables are sent as currently held by the
  * page, so approved OCR corrections are included. Resolves to a Blob.
  */
-export async function exportLayoutWorkbook({ sourceName, pages, filename } = {}) {
+export async function exportLayoutWorkbook({ sourceName, pages, filename, checks = [] } = {}) {
   const response = await apiFetch(`${API_BASE_URL}/documents/export/xlsx`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -360,6 +360,8 @@ export async function exportLayoutWorkbook({ sourceName, pages, filename } = {})
         document_info_boxes: (Array.isArray(page?.document_info_boxes) ? page.document_info_boxes : [])
           .map((box) => ({ kind: "ruled_info_box", source_bbox: box.source_bbox, rows: box.rows, cells: box.cells })),
       })),
+      // v2.42: 🧮 Hitung checks → sheet "Pengecekan" and formula columns.
+      checks: Array.isArray(checks) ? checks : [],
     }),
   });
   if (!response.ok) throw new Error(getErrorMessage(await readResponse(response), response.status));

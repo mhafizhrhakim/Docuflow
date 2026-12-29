@@ -601,8 +601,6 @@ def _line_reads_as_item(line: dict[str, Any], after_x: float) -> bool:
 
 def _attach_pre_row_context(page: Any, table: dict[str, Any], visual_lines: list[dict[str, Any]]) -> None:
     """Keep source text between a table header and its first item as context."""
-    if table.get("context_rows"):
-        return
     header_box = table.get("header_source_bbox")
     row_boxes = table.get("row_source_bboxes") or []
     first_row = next((box for box in row_boxes if isinstance(box, (list, tuple)) and len(box) == 4), None)
@@ -610,8 +608,30 @@ def _attach_pre_row_context(page: Any, table: dict[str, Any], visual_lines: list
     if not (isinstance(header_box, (list, tuple)) and len(header_box) == 4 and first_row and table_box and len(table_box) == 4):
         return
     y0, y1 = float(header_box[3]), float(first_row[1])
-    if not 0 < y1 - y0 <= 90:
+    found_earlier = [
+        context for context in table.get("context_rows") or []
+        if isinstance(context, dict) and context.get("above_first_item")
+        and isinstance(context.get("source_bbox"), (list, tuple)) and len(context["source_bbox"]) == 4
+    ]
+    if found_earlier:
+        _note_item_spacing(table, found_earlier, row_boxes, bool(getattr(page, "ocr_word_count", 0)))
+    # v2.42: context found between or below the items says nothing about the
+    # text above the first one.
+    if any(
+        not (isinstance(context, dict) and isinstance(context.get("source_bbox"), (list, tuple))
+             and len(context["source_bbox"]) == 4 and float(context["source_bbox"][1]) >= y1)
+        for context in table.get("context_rows") or []
+    ):
         return
+    if not 0 < y1 - y0:
+        return
+    if y1 - y0 > 90:
+        # A long description goes on from the previous page line after line. A
+        # larger distance without that is another part of the page.
+        ys = [float(line.get("y", 0.0)) for line in visual_lines if y0 < float(line.get("y", 0.0)) < y1]
+        steps = [below - above for above, below in zip(ys, ys[1:])]
+        if len(ys) < 4 or max(steps) > max(3.0, float(median(steps))) * 2.3 or ys[0] - y0 > 30 or y1 - ys[-1] > 30:
+            return
     header_boxes = [
         [float(value) for value in box]
         for box in (table.get("header_source_bboxes") or [])
@@ -628,11 +648,14 @@ def _attach_pre_row_context(page: Any, table: dict[str, Any], visual_lines: list
         )
         return covered >= 0.6 * max(1.0, x1 - x0)
 
+    # A centred label can stand right of where the text of its column starts,
+    # so the rows show how far the table reaches to the left (v2.42).
+    table_left = min(float(box[0]) for box in [table_box, *row_boxes] if isinstance(box, (list, tuple)) and len(box) == 4)
     contexts = []
     for line in visual_lines:
         if not y0 < float(line.get("y", 0)) < y1:
             continue
-        runs = [run for run in line.get("runs", []) if float(run.get("x1", 0)) >= float(table_box[0]) and float(run.get("x0", 0)) <= float(table_box[2])]
+        runs = [run for run in line.get("runs", []) if float(run.get("x1", 0)) >= table_left and float(run.get("x0", 0)) <= float(table_box[2])]
         if header_boxes and runs and all(inside_header(run) for run in runs):
             continue
         text = " ".join(str(run.get("text", "")).strip() for run in runs).strip()
@@ -643,9 +666,42 @@ def _attach_pre_row_context(page: Any, table: dict[str, Any], visual_lines: list
                 "text": text,
                 "source_bbox": [round(value, 2) for value in box],
                 "column_index": _infer_context_column_index(table, box),
+                "above_first_item": True,
             })
     if contexts:
-        table["context_rows"] = _merge_adjacent_section_context_rows(contexts)
+        _note_item_spacing(table, contexts, row_boxes, bool(getattr(page, "ocr_word_count", 0)))
+        table["context_rows"] = _merge_adjacent_section_context_rows(contexts) + list(table.get("context_rows") or [])
+
+
+def _note_item_spacing(
+    table: dict[str, Any], contexts: list[dict[str, Any]], row_boxes: list[Any], on_scan: bool,
+) -> None:
+    """How the text above the first item is spaced, compared with the items (v2.42).
+
+    The last line of a description from the previous page stands as far from
+    the first item as the end of any item from the next one. The document pass
+    uses this together with the number of items that take several lines.
+    """
+    boxes = [box for box in row_boxes if isinstance(box, (list, tuple)) and len(box) == 4]
+    if not str(table.get("detection_strategy") or "").startswith("geometry") or len(boxes) != len(row_boxes):
+        return
+    line_height = float(median(float(context["source_bbox"][3]) - float(context["source_bbox"][1]) for context in contexts))
+    gaps = [float(below[1]) - float(above[3]) for above, below in zip(boxes, boxes[1:])]
+    distance = float(boxes[0][1]) - float(contexts[-1]["source_bbox"][3])
+    # The first item on a page of its own shows no usual distance.
+    usual = float(median(gaps)) if gaps else line_height * 0.25
+    headings = [
+        min(float(box[1]) - float(context["source_bbox"][3]) for box in below)
+        for context in table.get("context_rows") or []
+        if isinstance(context, dict) and context.get("section_between_items") and context.get("source_bbox")
+        and (below := [box for box in boxes if float(box[1]) >= float(context["source_bbox"][3]) - 3.0])
+    ]
+    if headings and abs(distance - float(median(headings))) < abs(distance - usual):
+        return
+    # Word boxes of a scan vary by a point or two in height.
+    if distance <= usual + max(2.5 if on_scan else 1.5, line_height * 0.15):
+        for context in contexts:
+            context["keeps_item_spacing"] = True
 
 
 def _attach_repeated_numeric_parent_context(
@@ -832,6 +888,10 @@ def _attach_parent_item_context(page: Any, table: dict[str, Any], visual_lines: 
     assumed.
     """
     rows = table.get("rows") or []
+    if table.get("items_from_open_grid"):
+        # v2.42: the lines around these items were already told apart while
+        # the rows were built; text above the first item is not its parent.
+        return
     if table.get("row_recovery_strategy") == "ocr_repeated_numeric_lanes":
         _attach_repeated_numeric_parent_context(page, table, visual_lines)
         return

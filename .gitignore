@@ -55,6 +55,8 @@ benchmark-results/
 !/tools/fetch_ocr_models.py
 # Header/column audit of v2.37 (generated layouts go to its out/ folder, ignored).
 !/tools/header_audit/
+# Item audit of v2.42: rows without a line between them (its out/ is ignored too).
+!/tools/item_audit/
 
 # Environment / secrets
 .env
@@ -135,6 +137,7 @@ tests_local/
 # v2.23: local OCR model files (tools/fetch_ocr_models.py); never committed
 /models/
 tools/header_audit/out/
+tools/item_audit/out/
 
 # Local launcher scripts (they hold the ngrok address); never committed
 *.bat

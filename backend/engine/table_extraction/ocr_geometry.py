@@ -563,14 +563,42 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
         except Exception:
             return False
 
+    def _is_text_under_label(line: dict[str, Any], labels: list[dict[str, Any]]) -> bool:
+        """A single phrase below the labels that is table text, not a sub-label.
+
+        v2.42: a table without rules can open with the rest of a description
+        from the previous page. "(USD)" or "Price" stands centred under its
+        label or shares one of its edges; a text line starts where the text of
+        its column starts, or runs well past the label.
+        """
+        own = [run for run in line.get("runs") or [] if str(run.get("text", "")).strip()]
+        if len(own) != 1:
+            return False
+        x0, x1 = float(own[0]["x0"]), float(own[0]["x1"])
+
+        def offset(label: dict[str, Any]) -> float:
+            left, right = float(label["x0"]), float(label["x1"])
+            return min(abs(x0 - left), abs(x1 - right), abs((x0 + x1) - (left + right)) / 2.0)
+
+        label = min(labels, key=offset)
+        width = max(1.0, float(label["x1"]) - float(label["x0"]))
+        text = str(own[0]["text"]).strip()
+        long_text = len(text.split()) >= 3 and x1 - x0 > 1.4 * width and not text.startswith("(")
+        return offset(label) > 8.0 or long_text
+
     def _merge_stacked_header_labels(
         header: dict[str, Any],
         lines: list[dict[str, Any]],
         *,
         page_width: float,
         ocr_page: bool = False,
+        ruled_off: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[list[str], list[float], list[float]]:
-        """Attach nearby second-line header fragments using observed x positions."""
+        """Attach nearby second-line header fragments using observed x positions.
+
+        ``ruled_off`` tells whether a printed rule separates a line from the
+        header above it.
+        """
         runs = header["runs"]
         centers = [(float(run["x0"]) + float(run["x1"])) / 2 for run in runs]
         starts = [float(run["x0"]) for run in runs]
@@ -598,6 +626,20 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                 # v2.31: the first item row printed close under the labels
                 # ("70.00 1441745 ... 12.00 CAN TUNA") is data, not a second
                 # header line; "Delivered (12.00 CAN)" was the result.
+                continue
+            if (
+                delta > 0 and ruled_off is not None and len(runs) >= 3
+                and len(line.get("runs") or []) == 1 and ruled_off(line)
+            ):
+                # v2.42: one short text below the rule that closes the header
+                # is the table's first line: the rest of a description from
+                # the previous page or a section heading.
+                continue
+            if delta > 0 and len(runs) >= 3 and _is_text_under_label(line, runs):
+                continue
+            if delta < 0 and any(":" in str(run.get("text", "")) for run in line.get("runs") or []):
+                # v2.42: "DEPARTMENT :  (24) DECK STORES" right above the
+                # table is a label with its value; no part of it names a column.
                 continue
             for source_run in line["runs"]:
                 stacked_runs = (
@@ -1296,6 +1338,16 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
         header = dict(header)
         header["observed_data_lanes"] = lanes
 
+        def lane_nearer_to_neighbour(group: dict[str, Any], neighbour: dict[str, Any]) -> bool:
+            lane_x = lanes[group["lane"]]
+            left, right = lane_spans.get(lane_x, (lane_x, lane_x))
+
+            def distance(x0: float, x1: float) -> float:
+                return max(0.0, left - x1, x0 - right)
+
+            own = distance(float(group["words"][0]["x0"]), max(float(word.get("x1", word["x0"])) for word in group["words"]))
+            return distance(float(neighbour.get("x0", 0.0)), float(neighbour.get("x1", 0.0))) < own - 2.0
+
         rebuilt: list[dict[str, Any]] = []
         changed = False
         for run in header_runs:
@@ -1437,6 +1489,16 @@ def build_ocr_geometry(helpers: Mapping[str, Callable[..., Any]]) -> dict[str, C
                         continue
                 joined.append({"lane": entry["lane"], "words": list(entry["words"])})
             groups = joined
+            # v2.42: "N.W. KG" beside "QTY". The quantities end closer to
+            # "QTY" than to "N.W.", so their lane is not a second column under
+            # this label. The outer words then stay with the rest of it.
+            position = next(index for index, item in enumerate(header_runs) if item is run)
+            if len(groups) >= 2 and position > 0 and lane_nearer_to_neighbour(groups[0], header_runs[position - 1]):
+                groups[1]["words"] = groups[0]["words"] + groups[1]["words"]
+                groups = groups[1:]
+            if len(groups) >= 2 and position + 1 < len(header_runs) and lane_nearer_to_neighbour(groups[-1], header_runs[position + 1]):
+                groups[-2]["words"] = groups[-2]["words"] + groups[-1]["words"]
+                groups = groups[:-1]
             if len(groups) < 2:
                 rebuilt.append(run)
                 continue

@@ -370,6 +370,11 @@ def check_text_crossing_ruled_columns(table: dict[str, Any]) -> int:
                 text = _clean(word.get("text") if isinstance(word, dict) else "")
                 if not (isinstance(wbox, (list, tuple)) and len(wbox) == 4 and text and text in value):
                     continue
+                # v2.42: a word whose middle lies above or below the cell was
+                # printed in the next line; it only touches this row's box.
+                middle = (float(wbox[1]) + float(wbox[3])) / 2.0
+                if not float(box[1]) - 2.0 <= middle <= float(box[3]) + 2.0:
+                    continue
                 # Only rules between two columns count; the table's outer edge
                 # is often not ruled and long text may run past it.
                 over_left = float(box[0]) - float(wbox[0]) if c > 0 else 0.0

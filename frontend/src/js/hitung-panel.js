@@ -16,6 +16,13 @@
  *   setMarks(marks)     boxes on the PDF
  *   locate(location)    show a place in the PDF
  *   load() / save(state)
+ * Optional (v2.42, a column label over several pages):
+ *   linkedColumns(ref)  the same column in every part of a continued table
+ *   describeColumns(refs), orderOf(ref), headerOf(ref), pageOf(ref)
+ * Optional (v2.42, the sum of a range of cells):
+ *   rangeBetween(a, b)  refs of the block between two cells, or null
+ *   tidyRanges(refs)    overlapping blocks joined
+ *   readRange(ref), describeRange(refs)
  */
 
 import {
@@ -27,10 +34,12 @@ import {
   labelColor,
   labelsIn,
   normalizeNumber,
+  pageRange,
   parse,
   readItem,
   runCheck,
 } from "./hitung-formula.js";
+import { followCellDrag } from "./cell-drag.js";
 
 const KEYPAD = [["+", "+"], ["-", "−"], ["*", "×"], ["/", "÷"], ["(", "("], [")", ")"], ["Σ", "Σ"], ["%", "%"]];
 const STATUS = {
@@ -88,9 +97,13 @@ const prepare = (tokens) => tokens.map((token) => (numberish(token) ? normalizeN
 
 function sameRef(a, b) {
   if (!a || !b) return false;
-  const pick = ({ kind, source, table, field, doc, row, column }) => JSON.stringify([kind, source, table, field, doc, row, column]);
+  const pick = ({ kind, source, table, field, doc, row, column, rowEnd, columnEnd, docEnd, fieldEnd, summary }) => JSON.stringify(
+    [kind, source, table, field, doc, row, column, rowEnd, columnEnd, docEnd, fieldEnd, summary],
+  );
   return pick(a) === pick(b);
 }
+
+const sameRefs = (a, b) => a.length === b.length && a.every((ref, index) => sameRef(ref, b[index]));
 
 /** Σ(…) slices of a token list, in the order the evaluator numbers them. */
 function sumSlices(tokens) {
@@ -122,6 +135,14 @@ export function createHitungPanel(adapter) {
   let active = false;
   let draft = { left: [], right: [], side: "left" };
   let group = null;
+  let lastColumn = null;
+  // v2.42: what the last click on a cell put into the formula ({ ref, letter,
+  // created, side, start, tokens }), for Shift + click; the range label used
+  // last, for Ctrl + drag; and whether the right side became active by itself.
+  let lastPick = null;
+  let lastRange = null;
+  let autoSide = false;
+  let rangeTip = null;
   let focusId = null;
   const open = new Set();
   let message = "";
@@ -157,8 +178,25 @@ export function createHitungPanel(adapter) {
     const entry = label(letter);
     if (!entry) return null;
     if (entry.type === "column") {
-      const column = adapter.readColumn(entry.refs[0]);
-      return column ? { kind: "vector", items: column.items } : { kind: "vector", items: [] };
+      if (entry.refs.length === 1) {
+        const column = adapter.readColumn(entry.refs[0]);
+        return column ? { kind: "vector", items: column.items } : { kind: "vector", items: [] };
+      }
+      // v2.42: one column over several pages. Rows are numbered on through
+      // the parts ("Baris 6" is the first row on page 2 of an 5 + 3 table).
+      let number = 0;
+      const items = entry.refs.flatMap((ref, part) => (adapter.readColumn(ref)?.items ?? []).map((item) => {
+        number += 1;
+        return { ...item, part, rowLabel: String(item.rowLabel ?? "").replace(/^Baris \d+/, `Baris ${number}`) };
+      }));
+      return { kind: "vector", items };
+    }
+    if (entry.type === "range") {
+      // Blocks added with Ctrl + drag may overlap: every cell counts once.
+      const seen = new Set();
+      const items = entry.refs.flatMap((ref, part) => (adapter.readRange?.(ref)?.items ?? []).map((item) => ({ ...item, part })))
+        .filter((item) => !seen.has(item.key) && seen.add(item.key));
+      return { kind: "vector", items };
     }
     if (entry.type === "cell") {
       const item = adapter.readCell(entry.refs[0]);
@@ -173,12 +211,92 @@ export function createHitungPanel(adapter) {
     return LETTERS.find((letter) => !label(letter)) ?? null;
   }
 
+  function columnName(refs) {
+    return refs.length > 1 && adapter.describeColumns ? adapter.describeColumns(refs) : adapter.describe(refs[0]);
+  }
+
   function addLabel(type, refs) {
     const letter = nextLetter();
     if (!letter) { say("Label sudah 26 (A sampai Z). Hapus label yang tidak dipakai dulu."); return null; }
-    const name = type === "group" ? `${refs.length} sel` : adapter.describe(refs[0]);
+    const name = type === "group" ? `${refs.length} sel` : type === "column" ? columnName(refs)
+      : type === "range" ? adapter.describeRange(refs) : adapter.describe(refs[0]);
     state.labels.push({ letter, type, refs, name });
     return letter;
+  }
+
+  /** Pages of a label's values: [1, 2] for a column over two pages. */
+  function labelPages(entry) {
+    if (!entry || !adapter.pageOf) return [];
+    return [...new Set(entry.refs.map((ref) => adapter.pageOf(ref)).filter(Boolean))].sort((a, b) => a - b);
+  }
+
+  function sortParts(refs) {
+    if (!adapter.orderOf) return refs;
+    return refs
+      .map((ref, index) => ({ ref, index, order: adapter.orderOf(ref) }))
+      .sort((a, b) => (a.order[0] - b.order[0]) || (a.order[1] - b.order[1]) || (a.index - b.index))
+      .map((entry) => entry.ref);
+  }
+
+  /** The row set of a label changed: unticked rows of checks using it no longer point at the same rows. */
+  function resetExclusions(letter) {
+    let cleared = false;
+    state.checks.forEach((check) => {
+      if (check.excluded?.length && [...check.left, ...check.right].includes(letter)) {
+        check.excluded = [];
+        cleared = true;
+      }
+    });
+    return cleared ? " Centang yang tadi dihilangkan di cek yang memakai label ini dikembalikan." : "";
+  }
+
+  function partsText(entry) {
+    const pages = labelPages(entry);
+    const rows = resolve(entry.letter)?.items?.length ?? 0;
+    return pages.length > 1 ? `${rows} baris dari halaman ${pageRange(pages)}` : `${rows} baris${pages.length ? ` dari halaman ${pages[0]}` : ""}`;
+  }
+
+  const sameHeader = (a, b) => {
+    const key = (text) => String(text ?? "").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    return Boolean(adapter.headerOf) && key(adapter.headerOf(a)) !== "" && key(adapter.headerOf(a)) === key(adapter.headerOf(b));
+  };
+
+  /**
+   * Ctrl + click on a column header (v2.42). A column that is part of a label
+   * over several pages is taken out of it; any other column is joined to the
+   * column label it continues (same header, another table; else the column
+   * label used last). Returns false when there is nothing to join to.
+   */
+  function joinColumn(ref) {
+    if (ref?.source !== "table") return false;
+    const owner = state.labels.find((entry) => entry.type === "column" && entry.refs.some((item) => sameRef(item, ref)));
+    if (owner && owner.refs.length > 1) {
+      owner.refs = owner.refs.filter((item) => !sameRef(item, ref));
+      owner.name = columnName(owner.refs);
+      lastColumn = owner.letter;
+      const page = adapter.pageOf?.(ref);
+      const cleared = resetExclusions(owner.letter);
+      save();
+      say(`Kolom ${adapter.headerOf?.(ref) || "ini"}${page ? ` di halaman ${page}` : ""} dilepas dari label ${owner.letter}. ${owner.letter} sekarang berisi ${partsText(owner)}.${cleared}`);
+      update();
+      return true;
+    }
+    if (owner) return false;
+    const candidates = state.labels.filter((entry) => entry.type === "column"
+      && entry.refs.every((item) => item.source === "table") && !entry.refs.some((item) => item.table === ref.table));
+    const byHeader = candidates.filter((entry) => sameHeader(entry.refs[0], ref));
+    const target = byHeader.find((entry) => entry.letter === lastColumn) ?? byHeader[byHeader.length - 1]
+      ?? candidates.find((entry) => entry.letter === lastColumn) ?? null;
+    if (!target) return false;
+    target.refs = sortParts([...target.refs, ref]);
+    target.name = columnName(target.refs);
+    lastColumn = target.letter;
+    const page = adapter.pageOf?.(ref);
+    const cleared = resetExclusions(target.letter);
+    save();
+    say(`Kolom ${adapter.headerOf?.(ref) || "ini"}${page ? ` di halaman ${page}` : ""} disambung ke label ${target.letter}. Sekarang ${target.letter} berisi ${partsText(target)}. Ctrl + klik judul kolomnya lagi untuk melepas sambungan.${cleared}`);
+    update();
+    return true;
   }
 
   function usedBy(letter) {
@@ -199,12 +317,30 @@ export function createHitungPanel(adapter) {
   /** A click on a cell or column header while Hitung is on. */
   function onPick(ref, { add = false } = {}) {
     if (!ref) return;
+    lastPick = null;
     if (ref.kind === "column") {
       group = null;
-      const existing = state.labels.find((entry) => entry.type === "column" && sameRef(entry.refs[0], ref));
-      const letter = existing?.letter ?? addLabel("column", [ref]);
-      if (letter) insert(letter);
-      if (!existing && letter) save();
+      if (add && joinColumn(ref)) return;
+      const existing = state.labels.find((entry) => entry.type === "column" && entry.refs.some((item) => sameRef(item, ref)));
+      if (existing) {
+        lastColumn = existing.letter;
+        insertColumn(existing.letter);
+        update();
+        return;
+      }
+      // v2.42: a table continued on other pages brings the same column of
+      // those pages along (parts already in another label stay there).
+      const taken = (item) => state.labels.some((entry) => entry.type === "column" && entry.refs.some((other) => sameRef(other, item)));
+      const linked = (adapter.linkedColumns?.(ref) ?? [ref]).filter((item) => sameRef(item, ref) || !taken(item));
+      const letter = addLabel("column", linked.length ? linked : [ref]);
+      if (letter) {
+        lastColumn = letter;
+        insertColumn(letter);
+        save();
+        if (linked.length > 1) {
+          say(`Tabel ini bersambung, jadi label ${letter} langsung berisi ${partsText(label(letter))}. Ctrl + klik judul kolom di salah satu halaman untuk melepasnya.`);
+        }
+      }
       update();
       return;
     }
@@ -239,20 +375,165 @@ export function createHitungPanel(adapter) {
     const existing = state.labels.find((entry) => entry.type === "cell" && sameRef(entry.refs[0], ref))
       ?? state.labels.find((entry) => entry.type === "group" && entry.refs.some((item) => sameRef(item, ref)));
     const letter = existing?.letter ?? addLabel("cell", [ref]);
-    if (letter) insert(letter);
+    if (letter) {
+      insert(letter);
+      lastPick = { ref, letter, created: !existing, side: draft.side, start: draft[draft.side].length - 1, tokens: [letter] };
+    }
     if (!existing && letter) save();
     update();
+  }
+
+  // ---- a range of cells (v2.42) ---------------------------------------------------
+
+  /**
+   * A block of cells, dragged over or given with Shift + click, becomes one
+   * label and goes into the formula as its total: Σ(A). With Ctrl held it is
+   * added to the range used last, so one total can cover several places.
+   */
+  function pickRange(refs, { add = false } = {}) {
+    group = null;
+    const target = add && label(lastRange)?.type === "range" ? label(lastRange) : null;
+    if (target) {
+      const joined = [...target.refs, ...refs.filter((ref) => !target.refs.some((other) => sameRef(other, ref)))];
+      target.refs = adapter.tidyRanges?.(joined) ?? joined;
+      target.name = adapter.describeRange(target.refs);
+      const cleared = resetExclusions(target.letter);
+      lastPick = null;
+      save();
+      say(`Rentang ditambahkan ke label ${target.letter}. Sekarang ${target.letter} berisi ${rangeText(target.refs)}.${cleared}`);
+      update();
+      return;
+    }
+    const existing = state.labels.find((entry) => entry.type === "range" && sameRefs(entry.refs, refs));
+    const letter = existing?.letter ?? addLabel("range", refs);
+    if (letter) {
+      lastRange = letter;
+      insertTotal(letter, { created: !existing });
+      if (!existing) save();
+    }
+    update();
+  }
+
+  /** Shift + click: from the cell clicked before up to this one. */
+  function pickUntil(ref) {
+    const from = lastPick;
+    const refs = adapter.rangeBetween?.(from.ref, ref);
+    if (!refs) {
+      say("Rentang hanya bisa di tabel yang sama, atau di tabel yang bersambung ke halaman lain. Untuk menambah angka dari tabel lain ke jumlah yang sama, tahan Ctrl lalu tarik selnya.");
+      return;
+    }
+    takeBack(from);
+    pickRange(refs);
+    // Another Shift + click moves the end; the start stays.
+    if (lastPick) lastPick.ref = from.ref;
+  }
+
+  /** Take out what a click added, as long as it is still the last thing there. */
+  function takeBack(pick) {
+    const tokens = draft[pick.side];
+    if (tokens.slice(pick.start).join(" ") !== pick.tokens.join(" ")) return;
+    tokens.splice(pick.start);
+    draft.side = pick.side;
+    const used = draft.left.includes(pick.letter) || draft.right.includes(pick.letter) || usedBy(pick.letter).length > 0;
+    if (pick.created && !used) state.labels = state.labels.filter((entry) => entry.letter !== pick.letter);
+  }
+
+  /** "6 angka, jumlah 499.48", for a range that is being dragged or was made. */
+  function rangeText(refs) {
+    const seen = new Set();
+    const items = refs.flatMap((ref) => adapter.readRange(ref)?.items ?? [])
+      .filter((item) => !seen.has(item.key) && seen.add(item.key)).map(readItem).filter((item) => !item.empty);
+    const numbers = items.filter((item) => item.number !== null);
+    const total = Math.round(numbers.reduce((sum, item) => sum + item.number, 0) * 1e9) / 1e9;
+    const other = items.length - numbers.length;
+    return `${numbers.length} angka, jumlah ${formatNumber(total, Math.max(0, ...numbers.map((item) => item.decimals)))}${other ? ` · ${other} bukan angka` : ""}`;
+  }
+
+  /** Press on a cell while Hitung is on: a drag to another cell makes a range. */
+  function followRange(event) {
+    const start = adapter.refAt(event.target);
+    if (event.button !== 0 || event.pointerType === "touch" || event.shiftKey || !adapter.rangeBetween) return;
+    if (start?.kind !== "cell" || Number.isInteger(start.summary)) return;
+    let refs = null;
+    const clear = () => {
+      document.querySelectorAll(".is-hitung-range").forEach((cell) => cell.classList.remove("is-hitung-range"));
+      rangeTip?.remove();
+      rangeTip = null;
+    };
+    followCellDrag(event, {
+      cellAt: (target) => {
+        const ref = target ? adapter.refAt(target) : null;
+        return ref?.kind === "cell" && !Number.isInteger(ref.summary) ? ref : null;
+      },
+      same: sameRef,
+      onMove: (ref, element) => {
+        const next = adapter.rangeBetween(start, ref);
+        if (!next) return;
+        refs = next;
+        clear();
+        refs.flatMap((part) => adapter.cellsFor(part)).forEach((cell) => cell.classList.add("is-hitung-range"));
+        rangeTip = el("div", "hitung-range-tip", `Σ ${rangeText(refs)}`);
+        document.body.append(rangeTip);
+        const box = element.getBoundingClientRect();
+        const below = box.bottom + 6 + rangeTip.offsetHeight <= window.innerHeight;
+        rangeTip.style.top = `${Math.round(below ? box.bottom + 6 : box.top - rangeTip.offsetHeight - 6)}px`;
+        rangeTip.style.left = `${Math.round(Math.max(8, Math.min(box.left, window.innerWidth - rangeTip.offsetWidth - 8)))}px`;
+      },
+      onEnd: () => {
+        clear();
+        // Back on the cell it started from: that is a click.
+        const [only] = refs ?? [];
+        if (!active || !refs || (refs.length === 1 && (only.source === "table"
+          ? only.row === only.rowEnd && only.column === only.columnEnd : only.doc === only.docEnd && only.field === only.fieldEnd))) return;
+        pickRange(refs, { add: event.ctrlKey || event.metaKey });
+        refocus();
+      },
+      onCancel: clear,
+    });
   }
 
   // ---- the draft formula ----------------------------------------------------------
 
   function insert(token) {
+    // After a total the matching side is active by itself. An operator can
+    // only mean that the left side goes on: Σ(A) + …
+    if (autoSide && draft.side === "right" && !draft.right.length && ["+", "-", "*", "/", "%", ")"].includes(token)) draft.side = "left";
+    autoSide = false;
     const tokens = draft[draft.side];
     if (token === "Σ") { tokens.push("Σ", "("); return; }
     tokens.push(token);
   }
 
+  /** A range goes in as Σ(A); then the side to match it with is next. */
+  function insertTotal(letter, { created = false } = {}) {
+    const tokens = draft[draft.side];
+    const open = tokens[tokens.length - 1] === "(" && tokens[tokens.length - 2] === "Σ";
+    const added = open ? [letter, ")"] : ["Σ", "(", letter, ")"];
+    lastPick = { ref: null, letter, created, side: draft.side, start: tokens.length, tokens: added };
+    tokens.push(...added);
+    autoSide = draft.side === "left" && !draft.right.length && tokens.length === 4;
+    if (autoSide) draft.side = "right";
+  }
+
+  /** Is this side one total, like Σ(A) or Σ(A) × 11%? */
+  function isTotal(tokens) {
+    const tree = safeTree(tokens);
+    return Boolean(tree) && sumSlices(tokens).length > 0 && !labelsOutsideSums(tree).length;
+  }
+
+  /** A column to match a total with is a total too. */
+  function insertColumn(letter) {
+    if (draft.side === "right" && !draft.right.length && isTotal(draft.left)) {
+      draft.right.push("Σ", "(", letter, ")");
+      autoSide = false;
+    } else insert(letter);
+  }
+
   function backspace() {
+    // Nothing on the right yet: go on deleting on the left.
+    if (draft.side === "right" && !draft.right.length) draft.side = "left";
+    autoSide = false;
+    lastPick = null;
     const tokens = draft[draft.side];
     const last = tokens[tokens.length - 1];
     if (last && numberish(last) && last.length > 1) tokens[tokens.length - 1] = last.slice(0, -1);
@@ -305,6 +586,8 @@ export function createHitungPanel(adapter) {
     const id = `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     state.checks.push({ id, left: check.left, right: check.right, excluded: [] });
     draft = { left: [], right: [], side: "left" };
+    lastPick = null;
+    autoSide = false;
     focusId = id;
     save();
     update();
@@ -313,7 +596,62 @@ export function createHitungPanel(adapter) {
 
   // ---- results ----------------------------------------------------------------------
 
-  const result = (check) => runCheck(check, resolve, { kinds: kinds() });
+  function checkLetters(check) {
+    return [...new Set([...labelsIn(safeTree(check.left)), ...labelsIn(safeTree(check.right))])];
+  }
+
+  /** Pages the values of a check come from, when that is more than one page. */
+  function checkPages(check) {
+    const pages = [...new Set(checkLetters(check).flatMap((letter) => labelPages(label(letter))))].sort((a, b) => a - b);
+    return pages.length > 1 ? pages : [];
+  }
+
+  /** "Jumlah baris berbeda": say which label misses a page, and how to add it. */
+  function lengthHint(check) {
+    const parts = checkLetters(check).map(label).filter((entry) => entry?.type === "column")
+      .map((entry) => ({ entry, pages: labelPages(entry) }));
+    if (parts.length < 2) return "";
+    const widest = parts.reduce((best, part) => (part.pages.length > best.pages.length ? part : best), parts[0]);
+    const short = parts.filter((part) => part.pages.length < widest.pages.length);
+    if (!short.length) return "";
+    const missing = widest.pages.filter((page) => !short[0].pages.includes(page));
+    return ` Label ${widest.entry.letter} berisi halaman ${pageRange(widest.pages)}, label ${short.map((part) => part.entry.letter).join(", ")} hanya halaman ${pageRange(short[0].pages)}. Ctrl + klik judul kolom ${short[0].entry.letter} di halaman ${pageRange(missing)} untuk menyambungnya.`;
+  }
+
+  function result(check) {
+    const res = runCheck(check, resolve, { kinds: kinds() });
+    if (res.status === "error" && /^Jumlah baris berbeda/.test(res.error ?? "")) res.error += lengthHint(check);
+    return res;
+  }
+
+  function summaryOf(check, res) {
+    const pages = res.status === "error" ? [] : checkPages(check);
+    return `${describeResult(res)}${pages.length ? ` · halaman ${pageRange(pages)}` : ""}`;
+  }
+
+  /** Items of the first column label of a check: what its rows are. */
+  function anchorItems(check) {
+    const letter = [...labelsIn(safeTree(check.right)), ...labelsIn(safeTree(check.left))]
+      .find((candidate) => resolve(candidate)?.kind === "vector");
+    return letter ? resolve(letter).items : [];
+  }
+
+  /** A "Halaman 2 · 3 baris" row before each page's values, when they come from several pages. */
+  function pageGroups(pages) {
+    const known = pages.filter(Boolean);
+    if (new Set(known).size < 2) return null;
+    const counts = new Map();
+    known.forEach((page) => counts.set(page, (counts.get(page) ?? 0) + 1));
+    return (index, columns) => {
+      const page = pages[index];
+      if (!page || (index > 0 && pages[index - 1] === page)) return null;
+      const tr = el("tr", "hitung-used-group");
+      const td = el("td", "", `Halaman ${page} · ${counts.get(page)} baris`);
+      td.colSpan = columns;
+      tr.append(td);
+      return tr;
+    };
+  }
 
   function focusCheck() {
     const pending = draftCheck();
@@ -359,7 +697,7 @@ export function createHitungPanel(adapter) {
     }
     row.append(el("span", "hitung-spacer"));
     const clear = btn("Hapus", "button button-small", "Kosongkan rumus");
-    clear.addEventListener("click", () => { draft = { left: [], right: [], side: "left" }; update(); });
+    clear.addEventListener("click", () => { draft = { left: [], right: [], side: "left" }; lastPick = null; autoSide = false; update(); });
     const keep = btn("Simpan cek", "button button-small button-primary", "Enter");
     keep.addEventListener("click", saveDraft);
     row.append(clear, keep);
@@ -377,7 +715,7 @@ export function createHitungPanel(adapter) {
     back.addEventListener("click", () => { backspace(); update(); refocus(); });
     pad.append(back);
     keys.append(pad, el("p", "hitung-hint",
-      "Klik judul kolom atau sel untuk memberi label. Ctrl + klik beberapa sel = satu label. Kolom dengan kolom dihitung per baris, Σ menjumlah satu kolom. Esc untuk keluar."));
+      "Klik judul kolom atau sel untuk memberi label; tabel yang bersambung ke halaman lain ikut otomatis. Tarik dari sel awal ke sel akhir, atau klik lalu Shift + klik = jumlah rentang. Ctrl + klik beberapa sel = satu label; Ctrl + klik judul kolom di halaman lain = sambung atau lepas. Kolom dengan kolom dihitung per baris, Σ menjumlah satu kolom. Esc untuk keluar."));
     box.append(row, keys);
 
     if (focus?.draft) box.append(previewLine(focus.result));
@@ -453,7 +791,8 @@ export function createHitungPanel(adapter) {
 
   function previewLine(res) {
     const line = el("p", `hitung-preview is-${res.status}`);
-    line.append(el("span", "hitung-status-dot", STATUS[res.status]?.icon ?? "?"), el("span", "", describeResult(res)));
+    // A sum with nothing to compare it to reads "= 499.48", with one sign.
+    line.append(el("span", "hitung-status-dot", STATUS[res.status]?.icon ?? "?"), el("span", "", describeResult(res).replace(/^= /, "")));
     return line;
   }
 
@@ -492,7 +831,7 @@ export function createHitungPanel(adapter) {
       const expr = el("span", "hitung-item-expr");
       expr.append(renderTokens(check.left));
       if (check.right.length) expr.append(el("span", "hitung-op", " = "), renderTokens(check.right));
-      head.append(expr, el("span", "hitung-item-summary", describeResult(res)), el("span", "hitung-spacer"));
+      head.append(expr, el("span", "hitung-item-summary", summaryOf(check, res)), el("span", "hitung-spacer"));
       const look = btn("Lihat", "button button-small", "Tandai di tabel dan PDF");
       look.addEventListener("click", () => { focusId = check.id; draft = { left: [], right: [], side: "left" }; update(); reveal(res); });
       const numbers = btn(open.has(check.id) ? "Sembunyikan angka" : "Angka", "button button-small", "Angka yang dipakai");
@@ -527,7 +866,10 @@ export function createHitungPanel(adapter) {
       const table = el("table", "hitung-used");
       const tbody = el("tbody");
       let total = 0;
-      note.used.forEach((entry) => {
+      const groupRow = pageGroups(note.used.map((entry) => entry.item?.page ?? null));
+      note.used.forEach((entry, index) => {
+        const heading = groupRow?.(index, 4);
+        if (heading) tbody.append(heading);
         const tr = el("tr", entry.excluded ? "is-excluded" : entry.skip ? "is-skip" : entry.err ? "is-error" : "");
         const tick = el("input");
         tick.type = "checkbox";
@@ -561,7 +903,11 @@ export function createHitungPanel(adapter) {
         .forEach((value) => headRow.append(el("th", "", value)));
       thead.append(headRow);
       const tbody = el("tbody");
-      res.rows.forEach((row) => {
+      const anchors = anchorItems(check);
+      const groupRow = pageGroups(res.rows.map((_, index) => anchors[index]?.page ?? null));
+      res.rows.forEach((row, index) => {
+        const heading = groupRow?.(index, headRow.children.length);
+        if (heading) tbody.append(heading);
         const tr = el("tr", `is-${row.status}${row.excluded ? " is-excluded" : ""}`);
         if (res.mode === "rows") {
           const td = el("td");
@@ -603,7 +949,8 @@ export function createHitungPanel(adapter) {
   /** Show the first difference (or the first value) of a check in the PDF. */
   function reveal(res) {
     const target = res.rows?.find((row) => row.status === "bad" || row.status === "error")?.location
-      ?? res.rows?.find((row) => row.location)?.location;
+      ?? res.rows?.find((row) => row.location)?.location
+      ?? res.notes?.flatMap((note) => note.used ?? []).find((entry) => entry.item?.location)?.item.location;
     if (target) adapter.locate(target);
   }
 
@@ -680,15 +1027,15 @@ export function createHitungPanel(adapter) {
   function labelMarks(entry, color) {
     const value = resolve(entry.letter);
     const items = value?.kind === "vector" ? value.items : value?.item ? [value.item] : [];
-    if (entry.type !== "column") {
+    if (entry.type !== "column" && entry.type !== "range") {
       return items.filter((item) => item?.location?.bbox).map((item, index) => ({ ...item.location, label: index === 0 ? entry.letter : "", color }));
     }
-    // A column: one box per page around its cells.
+    // A column: one box per page around its cells. A range: one per block.
     const pages = new Map();
     items.forEach((item) => {
       const location = item?.location;
       if (!location?.bbox) return;
-      const key = `${location.docKey ?? ""}:${location.pageNumber}`;
+      const key = `${location.docKey ?? ""}:${location.pageNumber}:${entry.type === "range" ? item.part : ""}`;
       const box = pages.get(key);
       if (!box) pages.set(key, { ...location, bbox: [...location.bbox] });
       else {
@@ -696,7 +1043,9 @@ export function createHitungPanel(adapter) {
           Math.max(box.bbox[2], location.bbox[2]), Math.max(box.bbox[3], location.bbox[3])];
       }
     });
-    return [...pages.values()].map((location) => ({ ...location, label: entry.letter, color }));
+    const spread = labelPages(entry);
+    const tag = spread.length > 1 ? `${entry.letter} · hal. ${pageRange(spread)}` : entry.letter;
+    return [...pages.values()].map((location) => ({ ...location, label: tag, color }));
   }
 
   /** Per-row checks: rows coloured, plus the "Hitungan" and "Cek" columns of the mockup. */
@@ -785,7 +1134,8 @@ export function createHitungPanel(adapter) {
     if (!ref) return;
     event.preventDefault();
     event.stopPropagation();
-    onPick(ref, { add: event.ctrlKey || event.metaKey });
+    if (event.shiftKey && ref.kind === "cell" && lastPick?.ref && !Number.isInteger(ref.summary)) pickUntil(ref);
+    else onPick(ref, { add: event.ctrlKey || event.metaKey });
     refocus();
   }
 
@@ -795,6 +1145,7 @@ export function createHitungPanel(adapter) {
     if (!adapter.refAt(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
+    if (event.type === "pointerdown") followRange(event);
   }
 
   const bound = new WeakSet();
@@ -854,6 +1205,9 @@ export function createHitungPanel(adapter) {
       state = normalizeState(saved);
       draft = { left: [], right: [], side: "left" };
       group = null;
+      lastPick = null;
+      lastRange = null;
+      autoSide = false;
       focusId = null;
       removed = null;
       open.clear();
@@ -862,6 +1216,10 @@ export function createHitungPanel(adapter) {
     },
     refresh() { if (active) update(); },
     count: () => state.checks.length,
+    /** v2.42: formulas of the per-row checks ("A × B"), for the export menu. */
+    rowCheckTitles: () => state.checks
+      .filter((check) => { const res = result(check); return res.mode === "rows" && res.compare === "number"; })
+      .map((check) => displayTokens(check.left)),
     onChange(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     /** Checks for the Excel sheet "Pengecekan". */
     exportChecks: () => exportChecks(),
@@ -889,8 +1247,26 @@ export function createHitungPanel(adapter) {
       const vectors = outside.filter((letter) => resolve(letter)?.kind === "vector");
       const scalars = outside.filter((letter) => resolve(letter)?.kind === "scalar");
       const textual = leftTree?.type === "label" && rightTree?.type === "label";
+      // v2.42: rows of several pages say which page they are on, and each
+      // row says which table cells it used, so the export can put the
+      // formula next to those cells.
+      const spread = checkPages(check).length > 1;
+      const onPage = (text, item) => (spread && item?.page ? `${text} · hal. ${item.page}` : text);
+      const cellsOf = (index) => {
+        const cells = {};
+        for (const letter of vectors) {
+          const ref = resolve(letter).items[index]?.cellRef;
+          if (ref?.source !== "table" || !Number.isInteger(ref.row) || !Number.isInteger(ref.column)) return null;
+          // A block several columns wide has no single place in a table row.
+          if (label(letter)?.refs.some((part) => part.columnEnd > part.column)) return null;
+          cells[letter] = { table: ref.table, row: ref.row, column: ref.column };
+        }
+        return vectors.length ? cells : null;
+      };
+      const anchors = anchorItems(check);
       const rows = res.mode === "rows" ? res.rows.map((row, index) => ({
-        label: row.rowLabel,
+        label: onPage(row.rowLabel, anchors[index]),
+        cells: cellsOf(index),
         values: Object.fromEntries(vectors.map((letter) => [letter, cellValue(resolve(letter).items[index])])),
         status: row.status,
         excluded: Boolean(row.excluded),
@@ -905,7 +1281,7 @@ export function createHitungPanel(adapter) {
           tokens: slice,
           labels: inside,
           items: Array.from({ length }, (_, i) => ({
-            label: note.used[i]?.item?.rowLabel ?? `Nilai ${i + 1}`,
+            label: onPage(note.used[i]?.item?.rowLabel ?? `Nilai ${i + 1}`, note.used[i]?.item),
             excluded: Boolean(note.used[i]?.excluded),
             values: Object.fromEntries(inside.map((letter) => {
               const value = resolve(letter);
@@ -922,7 +1298,7 @@ export function createHitungPanel(adapter) {
         mode: res.mode ?? "total",
         compare: textual ? (res.compare ?? "text") : (check.right.length ? "number" : "calc"),
         status: res.status,
-        summary: describeResult(res),
+        summary: summaryOf(check, res),
         labels: letters.map((letter) => ({ letter, name: label(letter)?.name ?? "", kind: kindMap[letter] ?? null })),
         scalars: Object.fromEntries(scalars.map((letter) => [letter, { ...cellValue(resolve(letter).item), label: resolve(letter).item?.rowLabel ?? "" }])),
         rows,

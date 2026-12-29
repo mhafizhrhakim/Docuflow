@@ -1,6 +1,15 @@
 from types import SimpleNamespace
 
+import pytest
+
 from backend.engine import rapid_table_fallback
+
+
+@pytest.fixture(autouse=True)
+def _engine_not_marked_unavailable(monkeypatch):
+    # An earlier test that ran real OCR without the optional ``rapid_table``
+    # package leaves the module marked as unavailable for the whole process.
+    monkeypatch.setattr(rapid_table_fallback, "_RAPID_TABLE_UNAVAILABLE", False)
 
 
 def test_rapid_table_fallback_reuses_ocr_words_and_returns_source_geometry(monkeypatch):

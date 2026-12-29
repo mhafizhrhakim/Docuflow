@@ -13,6 +13,7 @@ from typing import Any
 
 from ..table_geometry import _bbox_overlap_ratio, _horizontal_source_overlap_ratio
 from .header_resolver import _normalize_header_label
+from .open_rows import is_rule_like
 from .text_utils import _clean_cell, _is_numeric_token
 
 
@@ -359,6 +360,7 @@ def _append_source_continuations_to_rows(
     visual_lines: list[dict[str, Any]],
     *,
     excluded_source_bboxes: list[list[float]] | None = None,
+    total_source_bboxes: list[list[float]] | None = None,
 ) -> None:
     """Attach source continuations to their parent row and physical column.
 
@@ -366,6 +368,10 @@ def _append_source_continuations_to_rows(
     horizontal overlap with the source header columns, so descriptions and
     other multiline cells are not blindly appended to a fixed column index.
     """
+    if table.get("items_from_open_grid"):
+        # v2.42: every text line inside this grid was already given to its
+        # item, its footer or its context while the rows were built.
+        return
     rows = table.get("rows") or []
     row_boxes = _table_row_boxes(table)
     columns = _header_column_bounds(table)
@@ -441,7 +447,14 @@ def _append_source_continuations_to_rows(
         if position + 1 < len(valid_rows):
             upper = float(valid_rows[position + 1][1][1]) - 1.0
         else:
-            upper = continuation_bottom
+            # v2.42: the totals close the list. Whatever is printed below them
+            # ("CHECKED AND COMPLETE") is not text of the last item.
+            upper = min([continuation_bottom, *(
+                float(box[1]) for box in total_source_bboxes or [] if float(box[1]) > lower
+            )])
+            if table.get("items_end_above") is not None:
+                # A note printed across the columns closes it as well.
+                upper = min(upper, float(table["items_end_above"]))
         if upper <= lower:
             continue
 
@@ -459,6 +472,10 @@ def _append_source_continuations_to_rows(
             line_text_for_filter = " ".join(
                 _clean_cell(run.get("text", "")) for run in runs if isinstance(run, dict)
             ).strip()
+            if is_rule_like(line_text_for_filter):
+                # v2.42: a signature line or divider drawn with characters
+                # ("____", "----") is not text of the item above it.
+                continue
             # Suppress generic running page furniture. This is syntax-based,
             # not tied to a supplier, language phrase, page index, or position.
             if re.search(r"\b(?:page|pg\.?)\s*[:#]?\s*\d+\s*(?:[/|–—-]\s*\d+)?\b", line_text_for_filter, re.I):

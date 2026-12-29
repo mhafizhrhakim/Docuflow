@@ -493,3 +493,11 @@ export function describeResult(result) {
   const diff = row.status === "bad" ? ` · selisih ${formatNumber(Math.abs(row.diff))}` : row.diff ? ` · beda ${formatNumber(Math.abs(row.diff))} (pembulatan)` : "";
   return `${formatNumber(row.left)} ${sign} ${formatNumber(row.right)}${diff}`;
 }
+
+/** "1–3" for 1, 2, 3; "1, 3" when a page is missing in between. */
+export function pageRange(pages) {
+  const sorted = [...new Set(pages.map(Number).filter(Number.isFinite))].sort((a, b) => a - b);
+  if (!sorted.length) return "";
+  const contiguous = sorted.every((page, index) => index === 0 || page === sorted[index - 1] + 1);
+  return sorted.length === 1 ? String(sorted[0]) : contiguous ? `${sorted[0]}–${sorted[sorted.length - 1]}` : sorted.join(", ");
+}

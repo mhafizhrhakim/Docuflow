@@ -12,6 +12,9 @@ import re
 from statistics import median
 from typing import Any, Callable, Mapping
 
+from .open_rows import is_carry_note, is_end_note, number_like
+
+_RUN_TEXT = re.compile(r"\S")
 # "Type: Freight", "Section: Engine room": a short label, a colon, a value.
 _SECTION_LABEL_LINE = re.compile(r"^\s*([A-Za-zÀ-ž][A-Za-zÀ-ž .\-/]{0,30}?)\s*:\s*\S")
 
@@ -284,6 +287,747 @@ def _is_full_item_row(cells: list[str]) -> bool:
         return False
 
 
+def _typical_line_pitch(lines: list[dict[str, Any]], header_y: float) -> float:
+    """Usual distance between two text lines below the header."""
+    ys = sorted(float(line.get("y", 0.0)) for line in lines if float(line.get("y", 0.0)) > header_y + 1.0)
+    steps = [b - a for a, b in zip(ys, ys[1:]) if 3.0 <= b - a <= 40.0]
+    if not steps:
+        return 12.0
+    steps.sort()
+    # Item gaps, headings and totals only widen the spacing.
+    return float(median(steps[: max(1, math.ceil(len(steps) * 0.6))]))
+
+
+def _columns_of_line(
+    line: dict[str, Any], boundaries: list[float], x_slope: float, header_y: float,
+) -> tuple[set[int], bool, float]:
+    """(columns the runs start in, printed across several columns, left edge).
+
+    Like ``_shift_line_x``: the drift of a tilted scan is taken off, so the
+    positions are those of the header's own height.
+    """
+    shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+    columns: set[int] = set()
+    across = False
+    left = float("inf")
+    for run in line.get("runs") or []:
+        if not _RUN_TEXT.search(str(run.get("text") or "")):
+            continue
+        x0, x1 = float(run.get("x0", 0.0)) - shift, float(run.get("x1", 0.0)) - shift
+        columns.add(bisect_right(boundaries, x0 + 0.5))
+        across = across or sum(x0 + 2.0 < boundary < x1 - 2.0 for boundary in boundaries) >= 2
+        left = min(left, x0)
+    return columns, across, left
+
+
+def _left_of_line(line: dict[str, Any], x_slope: float, header_y: float) -> float:
+    """Left edge of a line in the header's frame."""
+    shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+    return min((float(run.get("x0", 0.0)) for run in line.get("runs") or []), default=0.0) - shift
+
+
+def _has_text_at(line: dict[str, Any], left: float, x_slope: float, header_y: float) -> bool:
+    """A run with words starts at ``left``, where the wrapped lines of the items start."""
+    shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+    return any(
+        abs(float(run.get("x0", 0.0)) - shift - left) <= 6.0
+        and sum(character.isalpha() for character in str(run.get("text") or "")) >= 3
+        for run in line.get("runs") or []
+    )
+
+
+def _fills_an_item_row(cells: list[list[dict[str, Any]]]) -> bool:
+    """Most columns filled, one of them past the first with a number."""
+    filled = [cell for cell in cells if cell]
+    if len(filled) < max(3, math.ceil(len(cells) * 0.6)):
+        return False
+    return any(
+        number_like(" ".join(str(run.get("text", "")) for run in cell)) for cell in cells[1:] if cell
+    )
+
+
+def _typical_word_space(lines: list[dict[str, Any]]) -> float:
+    """Median space between two words of one run, 0 when there is none."""
+    gaps = [
+        float(right["x0"]) - float(left["x1"])
+        for line in lines for run in line.get("runs") or [] if isinstance(run, dict)
+        for left, right in zip(run.get("words") or [], (run.get("words") or [])[1:])
+        if all(word.get(key) is not None for word in (left, right) for key in ("x0", "x1"))
+    ]
+    return float(median([gap for gap in gaps if gap > 0.0] or [0.0]))
+
+
+_LEADING_CODE = re.compile(r"\(?\d{1,4}[.)]|(?=\S*\d)[A-Za-z0-9][A-Za-z0-9/.-]{2,}")
+
+
+def _lines_with_numbers_apart(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cut runs where a number stands clearly apart from the text after it (v2.42).
+
+    A narrow number column puts "10" close to its description ("9" still
+    stood alone) and a full amount close to the remark beside it. The grouping
+    into runs then joins the two, but the space between them is still wider
+    than between two words. ``lines`` is not changed.
+    """
+    word_space = _typical_word_space(lines)
+    if word_space <= 0.0:
+        return lines
+    apart = max(word_space * 1.6, word_space + 1.5)
+    result: list[dict[str, Any]] = []
+    for line in lines:
+        runs: list[dict[str, Any]] = []
+        for run in line.get("runs") or []:
+            words = [
+                word for word in run.get("words") or []
+                if str(word.get("text", "")).strip() and all(word.get(key) is not None for key in ("x0", "y0", "x1", "y1"))
+            ]
+            pieces = [words[:1]]
+            for left, right in zip(words, words[1:]):
+                text = str(left["text"]).strip()
+                number = _NUMERIC_VALUE.fullmatch(text) or left is words[0] and _LEADING_CODE.fullmatch(text)
+                if number and float(right["x0"]) - float(left["x1"]) >= apart:
+                    pieces.append([right])
+                else:
+                    pieces[-1].append(right)
+            runs.extend([run] if len(pieces) < 2 else [_run_of_words(run, piece) for piece in pieces])
+        result.append({**line, "runs": runs} if len(runs) != len(line.get("runs") or []) else line)
+    return result
+
+
+def _run_of_words(run: dict[str, Any], words: list[dict[str, Any]]) -> dict[str, Any]:
+    """A part of a run, with everything else the run says about itself."""
+    return {
+        **run,
+        "text": " ".join(str(word["text"]).strip() for word in words),
+        "x0": min(float(word["x0"]) for word in words), "y0": min(float(word["y0"]) for word in words),
+        "x1": max(float(word["x1"]) for word in words), "y1": max(float(word["y1"]) for word in words),
+        "words": words,
+    }
+
+
+def _boxed_words(run: dict[str, Any]) -> list[dict[str, Any]]:
+    return sorted(
+        (word for word in run.get("words") or []
+         if str(word.get("text", "")).strip() and all(word.get(key) is not None for key in ("x0", "y0", "x1", "y1"))),
+        key=lambda word: float(word["x0"]),
+    )
+
+
+def _lines_with_row_numbers_apart(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cut the row number off the text OCR read together with it (v2.42).
+
+    "1. Rope 12 mm", "2. Welding wire", ... at the same place in three or more
+    lines: the numbers count up, so they are a column of their own, whatever
+    the space beside them looks like. ``lines`` is not changed.
+    """
+    numbered: list[tuple[int, int, float]] = []
+    for index, line in enumerate(lines):
+        first = min(line.get("runs") or [], key=lambda run: float(run.get("x0", 0.0)), default=None)
+        words = _boxed_words(first) if isinstance(first, dict) else []
+        match = _ROW_NUMBER.fullmatch(str(words[0]["text"]).strip()) if len(words) >= 2 else None
+        if match and re.search(r"[A-Za-zÀ-ž]{2,}", " ".join(str(word["text"]) for word in words[1:])):
+            numbered.append((index, int(match.group(1)), float(words[0]["x0"])))
+    counted: set[int] = set()
+    start = 0
+    for position in range(1, len(numbered) + 1):
+        if position < len(numbered):
+            (_a, number, x0), (_b, following, next_x0) = numbered[position - 1], numbered[position]
+            if following == number + 1 and abs(next_x0 - x0) <= 6.0:
+                continue
+        if position - start >= 3:
+            counted.update(index for index, _number, _x0 in numbered[start:position])
+        start = position
+    result = list(lines)
+    for index in counted:
+        runs = sorted(lines[index]["runs"], key=lambda run: float(run.get("x0", 0.0)))
+        words = _boxed_words(runs[0])
+        result[index] = {**lines[index], "runs": [_run_of_words(runs[0], words[:1]), _run_of_words(runs[0], words[1:]), *runs[1:]]}
+    return result
+
+
+def _split_header_run_over_two_columns(
+    header: dict[str, Any], lines: list[dict[str, Any]], x_slope: float,
+) -> dict[str, Any]:
+    """Split "Satuan Harga Satuan" when the items print one column more (v2.42).
+
+    Two short labels side by side can end up in one run. The items show it:
+    they hold one phrase more than there are labels, and only cutting this run
+    gives every phrase a label of its own, right above it. The cut must be a
+    space wider than between words, or lie behind the label of the row numbers.
+    """
+    runs = sorted((run for run in header.get("runs") or [] if isinstance(run, dict)), key=lambda run: float(run["x0"]))
+    header_y = float(header.get("y", 0.0))
+    below = [line for line in lines if header_y + 4.0 < float(line.get("y", 0.0)) <= header_y + 320.0]
+    word_space = _typical_word_space([header, *below])
+    if len(runs) < 2 or word_space <= 0.0:
+        return header
+    items: list[tuple[list[tuple[float, float]], str]] = []
+    for line in below:
+        shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+        own = sorted((run for run in line.get("runs") or [] if str(run.get("text", "")).strip()), key=lambda run: float(run["x0"]))
+        if len(own) == len(runs) + 1:
+            items.append(([(float(run["x0"]) - shift, float(run["x1"]) - shift) for run in own], str(own[0]["text"]).strip()))
+    if len(items) < 2:
+        return header
+    numbers = [int(match.group(1)) for _spans, first in items if (match := _ROW_NUMBER.fullmatch(first))]
+    counted = len(numbers) >= max(2, 0.8 * len(items)) and all(b > a for a, b in zip(numbers, numbers[1:]))
+    best: tuple[float, int, int] | None = None
+    for index, run in enumerate(runs):
+        words = _boxed_words(run)
+        gaps = [float(right["x0"]) - float(left["x1"]) for left, right in zip(words, words[1:])]
+        for cut, gap in enumerate(gaps, start=1):
+            if gap < max(gaps) * 0.9 or not (gap >= word_space * 1.5 or index == 0 and cut == 1 and counted):
+                continue
+            labels = [(float(other["x0"]), float(other["x1"])) for other in runs]
+            labels[index:index + 1] = [
+                (float(words[0]["x0"]), float(words[cut - 1]["x1"])), (float(words[cut]["x0"]), float(words[-1]["x1"])),
+            ]
+            fitting = 0
+            distance = 0.0
+            for spans, _first in items:
+                columns = _columns_by_order(spans, labels)
+                if columns != list(range(len(labels))):
+                    continue
+                apart = [max(0.0, labels[column][0] - x1, x0 - labels[column][1]) for column, (x0, x1) in enumerate(spans)]
+                if apart[index] <= 3.0 and apart[index + 1] <= 3.0:
+                    fitting += 1
+                    distance += sum(apart)
+            if fitting >= max(2, 0.8 * len(items)) and (best is None or distance < best[0]):
+                best = distance, index, cut
+    if best is None:
+        return header
+    _distance, index, cut = best
+    words = _boxed_words(runs[index])
+    runs[index:index + 1] = [_run_of_words(runs[index], words[:cut]), _run_of_words(runs[index], words[cut:])]
+    return {**header, "runs": runs}
+
+
+def _next_numbered_item_below(
+    lines: list[dict[str, Any]], item: dict[str, Any], items: list[dict[str, Any]], y: float,
+    boundaries: list[float], x_slope: float, header_y: float,
+) -> bool:
+    """Whether the list goes on below ``y`` with the item that follows ``item``.
+
+    v2.42: after a long description comes a blank space and a heading ("DECK
+    STORES"), and only then item 11. The next row number at the place of the
+    others, with its values beside it, proves that it is the same list, as
+    long as only text of one column stands in between.
+    """
+    def number_of(line: dict[str, Any]) -> tuple[int, float] | None:
+        first = min(line.get("runs") or [], key=lambda run: float(run.get("x0", 0.0)), default=None)
+        match = re.fullmatch(r"\(?(\d{1,4})[.)]?", str(first.get("text", "")).strip()) if first else None
+        if match is None:
+            return None
+        center = (float(first["x0"]) + float(first["x1"])) / 2.0
+        return int(match.group(1)), center - x_slope * (float(line.get("y", 0.0)) - header_y)
+
+    known = [found for row in items if (found := number_of(row["line"])) is not None]
+    last = number_of(item["line"])
+    if last is None or len(known) < max(1, 0.6 * len(items)):
+        return False
+    place = float(median([center for _number, center in known]))
+    filled = min(len(row["line"].get("runs") or []) for row in items)
+    for line in lines:
+        line_y = float(line.get("y", 0.0))
+        if line_y <= float(item["y"]) + 2.5:
+            continue
+        columns, across, _left = _columns_of_line(line, boundaries, x_slope, header_y)
+        found = number_of(line)
+        if (
+            found is not None and found[0] == last[0] + 1 and abs(found[1] - place) <= 6.0
+            and len(columns) >= 3 and len(line.get("runs") or []) >= min(filled, 4) - 1
+        ):
+            return line_y >= y - 1.0
+        if across or len(columns) > 2 or line_y > float(item["y"]) + 420.0:
+            return False
+    return False
+
+
+_TOTAL_WORDS = re.compile(
+    r"(?:sub|grand|net|page)?\W*(?:total|jumlah|amount)\b(?:\W+[^\W\d_]+){0,2}\W*", re.IGNORECASE,
+)
+
+
+def _text_of(cell: list[dict[str, Any]]) -> str:
+    return " ".join(str(run.get("text", "")) for run in cell).strip()
+
+
+def _fills_the_same_columns(row: dict[str, Any], items: list[dict[str, Any]]) -> bool:
+    """A line that fills the columns every item of the list fills (v2.42).
+
+    The first column, which holds the row number, is left out: this is how an
+    item is recognised when OCR did not see its number. A total line, a second
+    price or a wrapped line leaves the description or most values empty.
+    """
+    if len(items) < 2:
+        return False
+    table = [item["cells"] for item in items]
+    cells = row["cells"]
+    if row.get("text_in_first_column"):
+        # The description starts left of its centred label, so the first two
+        # columns share it.
+        table = [[[], own[0] + own[1], *own[2:]] for own in table]
+        cells = [[], cells[0] + cells[1], *cells[2:]]
+    count = min(len(own) for own in table)
+    if len(cells) < count:
+        return False
+    usual = [column for column in range(1, count) if sum(bool(own[column]) for own in table) >= 0.7 * len(table)]
+    letters = [sum(character.isalpha() for own in table for character in _text_of(own[column])) for column in range(count)]
+    text_column = max(range(count), key=letters.__getitem__)
+    # A remark can still share the column of the amounts ("72.50 EX WORKS"):
+    # the separators are only moved into place once the items are known.
+    numbers = [
+        column for column in usual if column != text_column
+        and sum(number_like((_text_of(own[column]).split() or [""])[0]) for own in table) >= 0.7 * len(table)
+    ]
+    text = _text_of(cells[text_column])
+    if len(usual) < 3 or len(numbers) < 2 or sum(character.isalpha() for character in text) < 3:
+        return False
+    empty = sum(not cells[column] for column in usual)
+    if empty > (1 if len(usual) >= 4 else 0) or empty and _TOTAL_WORDS.fullmatch(text):
+        return False
+    read = [column for column in numbers if cells[column]]
+    return len(read) >= 2 and all(re.search(r"\d", _text_of(cells[column])) for column in read)
+
+
+def _text_lane_of_line(line: dict[str, Any], x_slope: float, header_y: float) -> tuple[float, float] | None:
+    """(left edge of the description, start of the next value) on an item's own line."""
+    shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+    runs = sorted(
+        (float(run.get("x0", 0.0)) - shift, sum(character.isalpha() for character in str(run.get("text") or "")))
+        for run in line.get("runs") or []
+    )
+    if len(runs) < 2:
+        return None
+    widest = max(range(len(runs)), key=lambda index: runs[index][1])
+    if runs[widest][1] < 4 or widest + 1 >= len(runs):
+        return None
+    return runs[widest][0], runs[widest + 1][0]
+
+
+def _in_text_lane(
+    line: dict[str, Any], lane: tuple[float, float] | None, x_slope: float, header_y: float,
+) -> bool:
+    """The line starts under a description and ends before the next value."""
+    if lane is None or not line.get("runs"):
+        return False
+    shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+    left = min(float(run.get("x0", 0.0)) for run in line["runs"]) - shift
+    right = max(float(run.get("x1", 0.0)) for run in line["runs"]) - shift
+    return lane[0] - 6.0 <= left <= lane[0] + 30.0 and right <= lane[1]
+
+
+def _phrase_beside_a_value(runs: list[dict[str, Any]], index: int, boundaries: list[float]) -> int | None:
+    """Column of a text whose last word reaches over a separator, or None.
+
+    v2.42: "... GASKET FLANGE 40" | "85.0". A long description ends past the
+    separator, which stands halfway between two header labels. Its last word
+    is one word space from the rest, and the column it reaches into has a
+    value of its own further right, so the text is one cell.
+    """
+    if index + 1 >= len(runs):
+        return None
+    run, value = runs[index], runs[index + 1]
+    words = sorted(
+        (word for word in run.get("words") or []
+         if str(word.get("text", "")).strip() and word.get("x0") is not None and word.get("x1") is not None),
+        key=lambda word: float(word["x0"]),
+    )
+    if len(words) < 2:
+        return None
+    columns = [bisect_right(boundaries, float(word["x0"]) + 0.5) for word in words]
+    if columns[-1] != columns[0] + 1:
+        return None
+    split = columns.index(columns[-1])
+    if sum(character.isalpha() for word in words[:split] for character in str(word["text"])) < 3:
+        return None
+    height = max(4.0, float(run.get("y1", 0.0)) - float(run.get("y0", 0.0)))
+    space = float(words[split]["x0"]) - float(words[split - 1]["x1"])
+    # OCR may read a quantity and its unit as one run ("4.0 PCS"); the first
+    # word is the value of the next column.
+    first = min(
+        (word for word in value.get("words") or [] if str(word.get("text", "")).strip() and word.get("x0") is not None and word.get("x1") is not None),
+        key=lambda word: float(word["x0"]), default=value,
+    )
+    value_center = (float(first.get("x0", 0.0)) + float(first.get("x1", 0.0))) / 2.0
+    if (
+        space > height * 0.5
+        or bisect_right(boundaries, value_center) != columns[-1]
+        or float(value.get("x0", 0.0)) - float(words[-1]["x1"]) < max(space * 2.0, height * 0.75)
+    ):
+        return None
+    return columns[0]
+
+
+def _lines_wrapped_below(
+    lines: list[dict[str, Any]], item_line: dict[str, Any], pitch: float, x_slope: float, header_y: float,
+) -> list[dict[str, Any]]:
+    """The lines under an item that go on with one of its cells.
+
+    They hold one run each, follow without a blank line, and all start where
+    a run of the item itself starts.
+    """
+    item_y = float(item_line.get("y", 0.0))
+    shift = x_slope * (item_y - header_y)
+    starts = [
+        float(run.get("x0", 0.0)) - shift for run in item_line.get("runs") or []
+        if sum(character.isalpha() for character in str(run.get("text") or "")) >= 3
+    ]
+    found: list[dict[str, Any]] = []
+    previous = item_y
+    for line in lines:
+        y = float(line.get("y", 0.0))
+        if y <= item_y + 2.5:
+            continue
+        runs = [run for run in line.get("runs") or [] if str(run.get("text") or "").strip()]
+        left = _left_of_line(line, x_slope, header_y)
+        if y - previous > pitch * 1.6 or len(runs) != 1 or not any(abs(left - start) <= 3.0 for start in starts):
+            break
+        found.append(line)
+        previous = y
+    return found
+
+
+def _wrapped_text_between(
+    lines: list[dict[str, Any]],
+    upper_y: float,
+    lower_y: float,
+    boundaries: list[float],
+    pitch: float,
+    x_slope: float,
+    header_y: float,
+    item_line: dict[str, Any] | None = None,
+) -> bool:
+    """True when one long wrapped cell fills the space between two lines.
+
+    v2.42: a fixed distance used to end the table, so an item after a very
+    long description was dropped together with everything below it. Lines that
+    follow each other without a break inside one or two columns are that
+    description. Notes and terms under a table run across the columns or
+    start after a blank space, and still end it. ``item_line`` is the item the
+    text would belong to: its own description shows where wrapped lines start
+    and how far they may run, which centred header labels do not.
+    """
+    lane = _text_lane_of_line(item_line, x_slope, header_y) if item_line else None
+    previous = upper_y
+    for line in lines:
+        y = float(line.get("y", 0.0))
+        if y <= upper_y + 1.0:
+            continue
+        if y >= lower_y - 1.0:
+            break
+        columns, across, _left = _columns_of_line(line, boundaries, x_slope, header_y)
+        if y - previous > pitch * 2.3:
+            return False
+        if (across or len(columns) > 2) and not _in_text_lane(line, lane, x_slope, header_y):
+            return False
+        previous = y
+    return previous > upper_y and lower_y - previous <= pitch * 2.3
+
+
+def _label_lines_close_items(
+    labelled: list[dict[str, Any]], lines: list[dict[str, Any]], anchor_ys: list[float],
+    last_row_end: float, rules: list[float], pitch: float,
+) -> int:
+    """Above 0 when "Label: ..." lines between the items end the item above them.
+
+    A section label opens the items below it (below 0). A line that is
+    separated from the next item by a rule or by more space than from the text
+    above it, or that ends the last item, belongs to the item above. 0 when
+    the lines are spaced evenly.
+    """
+    ys = sorted(float(line.get("y", 0.0)) for line in lines)
+    closing = opening = 0
+    for line in labelled:
+        y = float(line.get("y", 0.0))
+        following = next((anchor for anchor in anchor_ys if anchor > y + 2.5), None)
+        if following is None:
+            closing += y < last_row_end + pitch
+            continue
+        if any(y < rule < following for rule in rules):
+            closing += 1
+            continue
+        above = max((value for value in ys if value < y - 2.5), default=y)
+        below = min((value for value in ys if value > y + 2.5), default=y)
+        margin = max(1.0, pitch * 0.12)
+        closing += below - y > y - above + margin
+        opening += y - above > below - y + margin
+    return closing - opening
+
+
+def _headings_above_items(
+    lines: list[dict[str, Any]], anchor_ys: list[float], pitch: float,
+    text_of: Callable[[dict[str, Any]], tuple[int, str, list[dict[str, Any]]] | None],
+) -> list[list[dict[str, Any]]]:
+    """Short lines between two items that name the items below them (v2.42).
+
+    "DECK STORES" stands on its own line, after a blank space, and not farther
+    from the item below it than from the text above. It is an exception: a
+    list in which many items end with a detached line prints its items that
+    way, and where only the taller items show such a line their values stand
+    beside the middle of the text.
+    """
+    found: list[list[dict[str, Any]]] = []
+    detached = wrapping = centred = 0
+    for upper, lower in zip(anchor_ys, anchor_ys[1:]):
+        between = [line for line in lines if upper + 2.5 < float(line.get("y", 0.0)) < lower - 2.5]
+        wrapping += bool(between) and float(between[0].get("y", 0.0)) - upper <= pitch * 1.35
+        for size in (1, 2):
+            if len(between) < size:
+                break
+            block = between[-size:]
+            ys = [float(line.get("y", 0.0)) for line in block]
+            before = float(between[-size - 1].get("y", 0.0)) if len(between) > size else upper
+            if size == 2 and ys[1] - ys[0] > pitch * 1.35:
+                break
+            if ys[0] - before < max(pitch * 1.35, pitch + 2.0) or lower - ys[-1] > ys[0] - before + 0.5:
+                continue
+            detached += 1
+            centred += any(
+                lower + 2.5 < y <= lower + pitch * 1.35 and all(abs(y - anchor) > 2.5 for anchor in anchor_ys)
+                for y in (float(line.get("y", 0.0)) for line in lines)
+            )
+            sections = [text_of(line) for line in block]
+            if all(
+                section is not None and not re.search(r"\d", section[1]) and len(section[1].split()) <= 6
+                and not section[1].rstrip().endswith((":", ",", "-", "/", "&"))
+                and sum(character.isalpha() for character in section[1]) >= 3
+                for section in sections
+            ) and len({section[0] for section in sections}) == 1:
+                found.append(block)
+            break
+    pairs = len(anchor_ys) - 1
+    # In a list of one-line items nothing wraps; there the line is a heading
+    # when the item below it does not go on under its values either.
+    items_wrap = wrapping >= detached
+    return found if pairs >= 2 and detached <= max(1, pairs * 0.25) and (items_wrap or not centred) else []
+
+
+def _note_below_items(
+    lines: list[dict[str, Any]], anchor: dict[str, Any], boundaries: list[float], pitch: float, x_slope: float, header_y: float,
+) -> float | None:
+    """Height of the first line below the last item that no item can own (v2.42).
+
+    That is a note printed across the columns ("ALL GOODS ARE ..."): after a
+    blank space, or a little lower than a wrapped line and starting somewhere
+    else than the description. A line that merely runs on under the numbers
+    follows at the normal distance and at the same left edge.
+    """
+    anchor_y = float(anchor["y"])
+    lane = _text_lane_of_line(anchor["line"], x_slope, header_y)
+    above = anchor_y
+    for line in lines:
+        y = float(line.get("y", 0.0))
+        if y <= anchor_y + 2.5:
+            continue
+        _columns, across, left = _columns_of_line(line, boundaries, x_slope, header_y)
+        if across and (
+            y - above > pitch * 1.4 or lane is not None and y - above > pitch * 1.1 and abs(left - lane[0]) > 2.5
+        ):
+            return y
+        above = y
+    return None
+
+
+def _end_of_last_item(
+    lines: list[dict[str, Any]],
+    anchor_ys: list[float],
+    current_end: float,
+    boundaries: list[float],
+    pitch: float,
+    summary_candidates: Any,
+    x_slope: float,
+    header_y: float,
+    text_first_column: bool = False,
+    note_y: float | None = None,
+) -> float:
+    """Where the last item's wrapped text ends.
+
+    v2.42: the last row used to end a fixed distance below its first line. A
+    long last description is now followed as far as it goes on in its own
+    column without a blank line, when the other items wrap as well. It stops
+    at a total, at text printed across the columns and at a "carried forward"
+    note; those also end the row when they come sooner than before.
+    """
+    anchor_y = anchor_ys[-1]
+    if not boundaries:
+        return current_end
+
+    def wrapped_column(line: dict[str, Any]) -> int | None:
+        columns, across, _left = _columns_of_line(line, boundaries, x_slope, header_y)
+        if across or len(columns) != 1:
+            return None
+        column = next(iter(columns))
+        return column if column > 0 or text_first_column else None
+
+    wrapped_elsewhere: dict[int, int] = {}
+    for upper, lower in zip(anchor_ys, anchor_ys[1:]):
+        for line in lines:
+            if upper + 2.5 < float(line.get("y", 0.0)) < lower - 2.5:
+                column = wrapped_column(line)
+                if column is not None:
+                    wrapped_elsewhere[column] = wrapped_elsewhere.get(column, 0) + 1
+    text_column = max(wrapped_elsewhere, key=wrapped_elsewhere.get) if wrapped_elsewhere else None
+    if text_column is None:
+        # No other item wraps: the text under the last one belongs to it when
+        # it starts right below, exactly under its own description.
+        shift = x_slope * (anchor_y - header_y)
+        starts: dict[int, float] = {}
+        letters: dict[int, int] = {}
+        for line in lines:
+            if abs(float(line.get("y", 0.0)) - anchor_y) > 2.5:
+                continue
+            for run in line.get("runs") or []:
+                x0 = float(run.get("x0", 0.0)) - shift
+                column = bisect_right(boundaries, x0 + 0.5)
+                letters[column] = letters.get(column, 0) + sum(ch.isalpha() for ch in str(run.get("text") or ""))
+                starts[column] = min(starts.get(column, x0), x0)
+        own = max(letters, key=letters.get) if letters else 0
+        first = next((line for line in lines if float(line.get("y", 0.0)) > anchor_y + 2.5), None)
+        if (own > 0 or text_first_column) and letters.get(own, 0) >= 4 and first is not None:
+            _columns, _across, left = _columns_of_line(first, boundaries, x_slope, header_y)
+            if wrapped_column(first) == own and abs(left - starts[own]) <= 4.0:
+                text_column = own
+    totals = [
+        float(summary.get("_y", -10000.0)) for summary in summary_candidates or []
+        if isinstance(summary, dict) and summary.get("source_bbox")
+    ]
+    below = [line for line in lines if float(line.get("y", 0.0)) > anchor_y + 2.5]
+    if note_y is not None:
+        current_end = min(current_end, note_y - 1.0)
+    previous = anchor_y
+    end = current_end
+    for index, line in enumerate(below):
+        y = float(line.get("y", 0.0))
+        text = " ".join(str(run.get("text", "")) for run in line.get("runs") or []).strip()
+        _columns, across, _left = _columns_of_line(line, boundaries, x_slope, header_y)
+        if across or is_carry_note(text) or is_end_note(text) or any(abs(total - y) <= 3.0 for total in totals):
+            # Without vertical rules a wide wrapped line can run on under the
+            # numbers; it then follows at the normal line distance.
+            return min(end, y - 1.0) if previous > anchor_y or y - anchor_y > pitch * 1.4 else end
+        if text_column is None or wrapped_column(line) != text_column or y - previous > pitch * 1.6:
+            return end
+        if text.endswith(":"):
+            # "OFFER:" goes on in the next line; "Total hours :" waits for a
+            # value that is written beside it.
+            following = below[index + 1] if index + 1 < len(below) else None
+            if (
+                following is None or wrapped_column(following) != text_column
+                or float(following.get("y", 0.0)) - y > pitch * 1.6
+            ):
+                return end
+        end = max(end, y + pitch * 0.5)
+        previous = y
+    return end
+
+
+def _rest_of_description_table(
+    page: Any,
+    lines: list[dict[str, Any]],
+    headers: list[tuple[dict[str, Any], list[str]]],
+    *,
+    is_ocr_page: bool,
+    clean_cell: Callable[[Any], str],
+) -> tuple[dict[str, Any] | None, float | None]:
+    """The last lines of a description under a repeated table header (v2.42).
+
+    A long last description can run over to a sheet that prints the header
+    again but holds no item of its own. Those lines are returned as one row
+    with a single filled cell. On its own that proves nothing (a signature
+    block looks the same), so ``needs_previous_page`` asks the document pass
+    to keep the table only when the page before it ends with the same header
+    and a description that starts at the same place.
+    """
+    for header, labels in headers:
+        runs = [run for run in header.get("runs") or [] if isinstance(run, dict)]
+        if len(labels) < 4 or len(runs) != len(labels):
+            continue
+        if any(re.search(r"\d", label) or not re.search(r"[A-Za-zÀ-ž]", label) for label in labels):
+            continue
+        header_y = float(header["y"])
+        pitch = _typical_line_pitch(lines, header_y)
+        block: list[tuple[float, dict[str, Any], str]] = []
+        for line in lines:
+            y = float(line.get("y", 0.0))
+            if y <= header_y + 2.5:
+                continue
+            own = [run for run in line.get("runs") or [] if str(run.get("text") or "").strip()]
+            text = clean_cell(" ".join(str(run.get("text") or "") for run in own)).strip()
+            if len(own) != 1 or not text or is_carry_note(text) or is_end_note(text):
+                break
+            if not block and y - header_y > max(28.0, pitch * 3.0):
+                break
+            if block and (y - block[-1][0] > pitch * 1.6 or abs(float(own[0]["x0"]) - float(block[0][1]["x0"])) > 6.0):
+                break
+            # A note printed under three or more labels is not a description.
+            if sum(float(run["x0"]) < float(own[0]["x1"]) and float(run["x1"]) > float(own[0]["x0"]) for run in runs) >= 3:
+                break
+            block.append((y, own[0], text))
+        # A part number may stand on a line of its own ("508 316290"), but not
+        # without any words around it.
+        if not any(re.search(r"[A-Za-zÀ-ž]{2,}", text) for _y, _run, text in block):
+            continue
+        left = float(block[0][1]["x0"])
+        right = max(float(run["x1"]) for _y, run, _text in block)
+        table_left, table_right = float(runs[0]["x0"]), float(runs[-1]["x1"])
+        # Five labels in a row are hardly anything else than a table header; a
+        # shorter row of words has to be marked as one.
+        if len(labels) < 5 and not (
+            _printed_row_rules(page, table_left, table_right, left, header_y, block[0][0])
+            or _header_printed_mark(page, header, lines, is_ocr_page=is_ocr_page)
+        ):
+            continue
+        if right - left > (table_right - table_left) * 0.65 or left >= table_right or right <= table_left:
+            continue
+
+        def label_distance(index: int) -> float:
+            run = runs[index]
+            return max(0.0, float(run["x0"]) - right, left - float(run["x1"]))
+
+        column = min(range(len(runs)), key=lambda index: (label_distance(index), abs(float(runs[index]["x0"]) - left)))
+        box = [
+            round(left, 2), round(min(float(run["y0"]) for _y, run, _text in block), 2),
+            round(right, 2), round(max(float(run["y1"]) for _y, run, _text in block), 2),
+        ]
+        text = " ".join(text for _y, _run, text in block)
+        header_box = [
+            round(table_left, 2), round(min(float(run["y0"]) for run in runs), 2),
+            round(table_right, 2), round(max(float(run["y1"]) for run in runs), 2),
+        ]
+        table_box = [min(table_left, left), header_box[1], max(table_right, right), box[3]]
+        return {
+            "table_index": 1,
+            "table_role": "line_items",
+            "layout_type": "item_table",
+            "is_source_table": True,
+            "headers": list(labels),
+            "header_rows": [list(labels)],
+            "header_cells": [
+                {"row": 0, "column": index, "text": str(label), "rowspan": 1, "colspan": 1, "source_bbox": None}
+                for index, label in enumerate(labels)
+            ],
+            "header_detected": True,
+            "header_source": "detected_from_page_geometry",
+            "column_count": len(labels),
+            "row_count": 1,
+            "rows": [[text if index == column else "" for index in range(len(labels))]],
+            "rows_need_review": [False],
+            "row_review_reasons": [[]],
+            "context_rows": [],
+            "source_bbox": [round(value, 2) for value in table_box],
+            "header_source_bbox": header_box,
+            "header_source_bboxes": [header_box],
+            "row_source_bboxes": [box],
+            "cell_source_bboxes": [[box if index == column else None for index in range(len(labels))]],
+            "detection_strategy": "geometry_header_anchored",
+            "continues_previous_row": True,
+            "needs_previous_page": True,
+            "summary_items": [],
+            "metadata_items": [],
+            "detection_confidence": 0.62,
+        }, box[3]
+    return None, None
+
+
 def extract_geometry_table(
     page: Any,
     lines: list[dict[str, Any]],
@@ -320,6 +1064,9 @@ def extract_geometry_table(
     _split_run_on_observed_lanes = helpers['_split_run_on_observed_lanes']
     page_width = float(page.rect.width)
     is_ocr_page = bool(getattr(page, "ocr_word_count", 0))
+    lines = _lines_with_numbers_apart(lines)
+    if is_ocr_page:
+        lines = _lines_with_row_numbers_apart(lines)
 
     def line_starts_left_of_table(line: dict[str, Any], table_left: float, tolerance: float) -> bool:
         """True when a run of ``line`` lies entirely left of the table edge.
@@ -438,14 +1185,27 @@ def extract_geometry_table(
     # lines outside each header, context, or data-row region.
     line_y_positions = [float(line["y"]) for line in lines]
     ocr_x_slope = _estimate_ocr_column_x_slope(lines, page_width) if is_ocr_page else 0.0
+    bare_headers: list[tuple[dict[str, Any], list[str]]] = []
     for original_header in header_candidates:
         header = _split_header_runs_by_observed_lanes(
             original_header, lines, ocr_page=is_ocr_page
         )
         header = _split_header_runs_over_sub_labels(header, lines)
         header = _split_header_runs_on_right_aligned_lanes(header, lines)
+        header = _split_header_run_over_two_columns(header, lines, ocr_x_slope)
+
+        def below_header_rule(line: dict[str, Any], header: dict[str, Any] = header) -> bool:
+            runs = [run for run in header.get("runs") or [] if isinstance(run, dict)]
+            return _rule_runs_under_header(
+                page,
+                x_left=min(float(run.get("x0", 0.0)) for run in runs),
+                x_right=max(float(run.get("x1", 0.0)) for run in runs),
+                y_top=float(header["y"]), y_bottom=float(line["y"]),
+                is_ocr_page=is_ocr_page,
+            )
+
         headers, centers, column_starts = _merge_stacked_header_labels(
-            header, lines, page_width=page_width, ocr_page=is_ocr_page
+            header, lines, page_width=page_width, ocr_page=is_ocr_page, ruled_off=below_header_rule,
         )
         column_boundaries = _column_boundaries_from_header(header["runs"])
         if len(headers) < 2:
@@ -463,10 +1223,17 @@ def extract_geometry_table(
             max(2.0, float(median(header_heights)) * 0.55)
             if is_ocr_page else 13.0
         )
-        first_anchor_line = bisect_right(line_y_positions, header_y + anchor_clearance)
+        # v2.42: on some forms the first item is printed tight under the
+        # header, closer than the clearance that keeps second header lines
+        # out. Such a line is read as well, but it only counts as an item when
+        # it fills most columns with values of its own.
+        tight_clearance = min(anchor_clearance, max(2.0, float(median(header_heights)) * 0.55))
+        first_anchor_line = bisect_right(line_y_positions, header_y + tight_clearance)
+        line_pitch = _typical_line_pitch(lines, header_y)
         body_stop_y: float | None = None
         unread_identifier_rows: list[dict[str, Any]] = []
         number_only_rows: list[dict[str, Any]] = []
+        text_led_rows: list[dict[str, Any]] = []
 
         def is_row_without_read_identifier(cells: list[list[dict[str, Any]]]) -> bool:
             """A full item row whose small row number OCR did not read.
@@ -483,8 +1250,12 @@ def extract_geometry_table(
                 if cell and re.search(r"\d", " ".join(str(run.get("text", "")) for run in cell))
             ]
             last = next((cell for cell in reversed(cells) if cell), [])
-            return len(digit_cells) >= 2 and bool(
-                re.search(r"\d", " ".join(str(run.get("text", "")) for run in last))
+            # v2.42: the last column may hold words (country of origin,
+            # remarks). Whether such a line is an item is decided below,
+            # against the items whose number was read.
+            return len(digit_cells) >= 2 and (
+                bool(re.search(r"\d", " ".join(str(run.get("text", "")) for run in last)))
+                or sum(number_like(_text_of(cell)) for cell in digit_cells) >= 2
             )
         # Generic fallback for tables whose rows are not led by an item number
         # or code (bank lists, charge breakdowns, payment terms, key/value
@@ -493,6 +1264,7 @@ def extract_geometry_table(
         # identifier-led row exists, so identifier tables are unaffected.
         lane_anchors: list[dict[str, Any]] = []
         lane_anchor_open = True
+        lane_last_y = header_y
         min_lane_columns = max(2, int(math.ceil(len(headers) * 0.6)))
         header_pitch = max(header_heights) if header_heights else 8.0
         for line in lines[first_anchor_line:]:
@@ -504,11 +1276,20 @@ def extract_geometry_table(
             # unrelated footer/notes text is not scanned as table geometry.
             # v2.33: empty numbered rows count as rows for this gap too.
             last_row_y = None
-            if anchors:
-                last_row_y = float(anchors[-1]["y"])
+            last_item = anchors[-1] if anchors else None
+            if last_item is not None and unread_identifier_rows:
+                # v2.42: an item whose number OCR missed is an item as well.
+                last_item = max((last_item, unread_identifier_rows[-1]), key=lambda row: float(row["y"]))
+            if last_item is not None:
+                last_row_y = float(last_item["y"])
                 if number_only_rows:
                     last_row_y = max(last_row_y, float(number_only_rows[-1]["y"]))
-            if last_row_y is not None and y - last_row_y > 112.0:
+            far_below = last_row_y is not None and y - last_row_y > 112.0
+            if far_below and not _wrapped_text_between(
+                lines, last_row_y, y, column_boundaries, line_pitch, x_slope, header_y, last_item["line"],
+            ) and not _next_numbered_item_below(
+                lines, last_item, anchors, y, column_boundaries, x_slope, header_y,
+            ):
                 break
             # Stay within the page; later non-table sections are cut off by a
             # large vertical gap between row starts.
@@ -518,6 +1299,8 @@ def extract_geometry_table(
             cells = _line_column_cells(
                 aligned_line, aligned_column_starts, len(headers), column_boundaries
             )
+            if (far_below or y <= header_y + anchor_clearance) and not _fills_an_item_row(cells):
+                continue
             first_column_gap = (
                 max(0.0, aligned_column_starts[1] - aligned_column_starts[0])
                 if len(aligned_column_starts) > 1 else 0.0
@@ -541,20 +1324,44 @@ def extract_geometry_table(
                 and float(run["x1"]) >= anchor_column_left - 8
             ]
             if lane_anchor_open:
-                previous_y = (
-                    float(lane_anchors[-1]["y"]) if lane_anchors else header_y
-                )
                 populated = sum(bool(cell) for cell in cells)
+                row_left = min((float(run["x0"]) for cell in cells for run in cell), default=0.0)
+                # v2.42: over a wide text column the label is often centred,
+                # far to the right of where its text starts. Rows that fill
+                # the other columns may start there, all at the same place.
+                left_of_label = row_left < anchor_column_left - first_anchor_tolerance
                 lane_fit = (
                     bool(cells[0])
                     and populated >= min_lane_columns
-                    and all(
-                        float(run["x0"]) >= anchor_column_left - first_anchor_tolerance
-                        for cell in cells for run in cell
+                    and (
+                        not left_of_label
+                        or (len(headers) >= 4 and row_left >= anchor_column_left - first_column_gap)
                     )
                 )
-                if lane_fit and y - previous_y <= max(28.0, header_pitch * 3.0):
-                    lane_anchors.append({"y": y, "line": line, "cells": cells})
+                steady = y - lane_last_y <= max(28.0, header_pitch * 3.0)
+                if lane_fit and steady:
+                    after_long_text = bool(lane_anchors) and y - float(lane_anchors[-1]["y"]) > 112.0
+                    lane_anchors.append({
+                        "y": y, "line": line, "cells": cells, "after_long_text": after_long_text,
+                        "left_of_label": left_of_label, "left": row_left + x_shift,
+                    })
+                    lane_last_y = y
+                elif (
+                    lane_anchors and steady and len(headers) >= 4
+                    and _in_text_lane(
+                        line, _text_lane_of_line(lane_anchors[-1]["line"], x_slope, header_y), x_slope, header_y,
+                    )
+                ):
+                    # v2.42: a wrapped line of the item above; the next item
+                    # still belongs to the same table.
+                    lane_last_y = y
+                elif (
+                    not lane_anchors and steady and len(headers) >= 4 and len(line.get("runs") or []) == 1
+                    and sum(character.isalpha() for character in str(line["runs"][0].get("text") or "")) >= 3
+                ):
+                    # The rest of a description from the previous page, or a
+                    # heading, above the first item of this page.
+                    lane_last_y = y
                 else:
                     lane_anchor_open = False
             if (
@@ -577,7 +1384,18 @@ def extract_geometry_table(
                 break
             if not first_candidates:
                 if is_ocr_page and len(headers) >= 4 and not cells[0] and is_row_without_read_identifier(cells):
-                    unread_identifier_rows.append({"y": y, "line": line, "cells": cells, "missing_identifier": True})
+                    unread_identifier_rows.append({
+                        "y": y, "line": line, "cells": cells, "missing_identifier": True, "after_long_text": far_below,
+                    })
+                elif (
+                    is_ocr_page and len(headers) >= 4
+                    and sum(character.isalpha() for character in _text_of(cells[0])) >= 3
+                    and sum(bool(re.search(r"\d", _text_of(cell))) for cell in cells[1:]) >= (1 if _fills_an_item_row(cells) else 2)
+                ):
+                    text_led_rows.append({
+                        "y": y, "line": line, "cells": cells, "missing_identifier": True, "after_long_text": far_below,
+                        "text_in_first_column": True,
+                    })
                 continue
             populated_columns = sum(bool(cell) for cell in cells)
             # Avoid row-looking metadata that has an identifier but no spread
@@ -591,25 +1409,65 @@ def extract_geometry_table(
                 if _row_number_value(cells[0]) is not None and not other_text:
                     number_only_rows.append({"y": y, "line": line, "cells": cells, "number_only": True})
                 continue
-            anchors.append({"y": y, "line": line, "cells": cells})
+            anchors.append({"y": y, "line": line, "cells": cells, "after_long_text": far_below})
         anchors.sort(key=lambda item: item["y"])
         if len(anchors) >= 2 and number_only_rows:
             anchors = _with_number_only_rows(anchors, number_only_rows, lines, len(headers))
+        if len(anchors) >= 2 and text_led_rows:
+            # v2.42: the same when the description hangs over to the left of
+            # its centred label: the row then seems to open with text. It is
+            # an item with an unread number when that text starts exactly
+            # where the descriptions of the other items start.
+            lanes = [_text_lane_of_line(anchor["line"], x_slope, header_y) for anchor in anchors]
+            lefts = [lane[0] for lane in lanes if lane is not None]
+            if len(lefts) >= 0.6 * len(anchors):
+                lane_left = float(median(lefts))
+                unread_identifier_rows.extend(
+                    row for row in text_led_rows
+                    if abs(_left_of_line(row["line"], x_slope, header_y) - lane_left) <= 5.0
+                    and (_fills_an_item_row(row["cells"]) or _fills_the_same_columns(row, anchors))
+                )
+                unread_identifier_rows.sort(key=lambda row: float(row["y"]))
         if len(anchors) >= 2 and unread_identifier_rows:
             # Rows whose number OCR missed would otherwise be glued onto the
             # neighbouring item. Keep them as rows inside the numbered run,
             # flagged for review; they never start or extend a table alone.
             gaps = [right["y"] - left["y"] for left, right in zip(anchors, anchors[1:])]
             pitch = float(median(gaps))
-            low = float(anchors[0]["y"]) - pitch * 1.5
-            high = float(anchors[-1]["y"]) + pitch * 1.5
-            for row in unread_identifier_rows:
-                if not low <= float(row["y"]) <= high:
+            numbered = list(anchors)
+            first_y, last_y = float(anchors[0]["y"]), float(anchors[-1]["y"])
+            low, high = first_y - pitch * 1.5, last_y + pitch * 1.5
+            # From the numbered run outwards, so each accepted row carries the next.
+            above = [row for row in reversed(unread_identifier_rows) if float(row["y"]) < first_y]
+            for row in [row for row in unread_identifier_rows if float(row["y"]) >= first_y] + above:
+                y = float(row["y"])
+                nearest = min(abs(y - float(anchor["y"])) for anchor in anchors)
+                if _fills_the_same_columns(row, numbered):
+                    # v2.42: an item like the others. Items differ in height,
+                    # so it may stand close to its neighbour or, after a long
+                    # description, far below it.
+                    anchors.sort(key=lambda item: item["y"])
+                    if first_y <= y <= last_y:
+                        connected = True
+                    elif y > last_y:
+                        connected = _wrapped_text_between(
+                            lines, float(anchors[-1]["y"]), y, column_boundaries, line_pitch, x_slope, header_y, anchors[-1]["line"],
+                        )
+                    else:
+                        connected = _wrapped_text_between(
+                            lines, y, float(anchors[0]["y"]), column_boundaries, line_pitch, x_slope, header_y, row["line"],
+                        )
+                    if nearest >= line_pitch * 0.6 and (connected or low <= y <= high):
+                        anchors.append(row)
                     continue
-                if any(abs(float(row["y"]) - float(anchor["y"])) < pitch * 0.6 for anchor in anchors):
-                    continue
-                anchors.append(row)
+                last_cell = next((cell for cell in reversed(row["cells"]) if cell), [])
+                if low <= y <= high and nearest >= pitch * 0.6 and re.search(r"\d", _text_of(last_cell)):
+                    anchors.append(row)
             anchors.sort(key=lambda item: item["y"])
+        if any(anchor["left_of_label"] for anchor in lane_anchors):
+            edge = float(median([anchor["left"] for anchor in lane_anchors]))
+            if any(abs(anchor["left"] - edge) > 4.0 for anchor in lane_anchors):
+                lane_anchors = []
         if not anchors and len(lane_anchors) >= 2 and len(headers) >= 3:
             # Address panels and label/value prose align to lanes too. A real
             # data table carries at least one column whose values are
@@ -626,6 +1484,28 @@ def extract_geometry_table(
                 )
             if any(value_lane(column) for column in range(1, len(headers))):
                 anchors = lane_anchors
+        single_rows = [rows[0] for rows in (lane_anchors, unread_identifier_rows, text_led_rows) if len(rows) == 1]
+        if not anchors and len(headers) >= 4 and single_rows and (
+            # Five labels in a row are hardly anything else than a header.
+            len(headers) >= 5 and not any(re.search(r"\d", str(label)) for label in headers)
+            or _header_printed_mark(page, header, lines, is_ocr_page=is_ocr_page)
+        ):
+            # v2.42: an invoice or the last sheet of a list can hold a single
+            # item. One line that fills nearly every column under the header
+            # is a row. OCR may have missed its number; its text then stands
+            # right of the first label.
+            for row in single_rows:
+                filled, needed = sum(bool(cell) for cell in row["cells"]), 0.8 * len(headers)
+                if row.get("missing_identifier"):
+                    needed = 0.6 * len(headers)
+                    if row["cells"][0] and (
+                        row["cells"][1] or _left_of_line(line=row["line"], x_slope=x_slope, header_y=header_y)
+                        <= float(header["runs"][0]["x1"])
+                    ):
+                        continue
+                if filled >= needed and sum(number_like(_text_of(cell)) for cell in row["cells"][1:] if cell) >= 2:
+                    anchors = [row]
+                    break
         if not anchors and len(lane_anchors) >= 2:
             # Rows led by plain text ("Total SKU dipantau | 6 SKU") under a
             # header that carries its own printed mark (a rule under it or a
@@ -636,6 +1516,7 @@ def extract_geometry_table(
                 # continuation of the row above (v2.20).
                 anchors = [dict(row, text_led=True) for row in marked_rows]
         if not anchors:
+            bare_headers.append((header, headers))
             continue
 
         # Drop improbable anchor jumps. A gap can be larger than a normal item
@@ -645,7 +1526,7 @@ def extract_geometry_table(
         for anchor in anchors:
             if grouped_anchors:
                 gap = anchor["y"] - grouped_anchors[-1]["y"]
-                if gap > 112.0:
+                if gap > 112.0 and not anchor.get("after_long_text"):
                     break
             grouped_anchors.append(anchor)
         if not grouped_anchors:
@@ -691,7 +1572,9 @@ def extract_geometry_table(
         ))
 
     if not evaluated:
-        return None, None
+        return _rest_of_description_table(
+            page, lines, bare_headers, is_ocr_page=is_ocr_page, clean_cell=_clean_cell,
+        )
     evaluated.sort(key=lambda item: item[0], reverse=True)
     score, header, anchors, column_starts, headers, centers, header_y, x_slope = evaluated[0]
 
@@ -761,6 +1644,12 @@ def extract_geometry_table(
         line for line in lines
         if float(anchors[0]["y"]) - 2.5 <= float(line.get("y", 0.0)) <= float(anchors[-1]["y"]) + 2.5
     ]
+    if len(anchors) <= 2:
+        # v2.42: too few items to see the gutters between the columns. The
+        # wrapped lines under the last item start where its description does.
+        body_lines_for_gutters += _lines_wrapped_below(
+            lines, anchors[-1]["line"], _typical_line_pitch(lines, header_y), x_slope, header_y,
+        )
     gutter_strips: dict[int, tuple[float, float]] = {}
     column_boundaries = _boundaries_in_body_gutters(
         column_boundaries,
@@ -769,6 +1658,10 @@ def extract_geometry_table(
         lambda line_y: x_slope * (line_y - header_y),
         gutter_strips,
     )
+    if is_ocr_page:
+        column_boundaries = _boundaries_off_the_text(
+            column_boundaries, body_lines_for_gutters, lambda line_y: x_slope * (line_y - header_y),
+        )
     if gutter_strips and len(column_starts) == len(column_boundaries) + 1:
         # The column right of a moved separator starts where its body text
         # starts (the far side of the gutter), not under its centered label.
@@ -801,6 +1694,23 @@ def extract_geometry_table(
         else column_boundaries[0] if column_boundaries
         else float(header["runs"][0]["x1"])
     )
+    text_first_column = False
+    if (
+        len(headers) >= 4 and column_boundaries
+        and not any(anchor.get("text_led") or anchor.get("number_only") for anchor in anchors)
+    ):
+        # v2.42: a table that opens with its description column has no gutter
+        # for row numbers. Lines under a description wrap; they are not notes.
+        lanes = [_text_lane_of_line(anchor["line"], x_slope, header_y) for anchor in anchors]
+        starts_with_text = sum(
+            lane is not None and lane[0] <= min(
+                float(run.get("x0", 0.0)) for run in anchor["line"].get("runs") or []
+            ) - x_slope * (float(anchor["y"]) - header_y) + 1.0
+            for lane, anchor in zip(lanes, anchors)
+        )
+        text_first_column = starts_with_text >= 0.8 * len(anchors) and "left_of_label" in anchors[0]
+        if text_first_column:
+            first_lane_boundary = float("-inf")
     # Preserve a numbered category line between the header and first item as
     # source context, while keeping it out of the header and item cells.
     context_start = bisect_right(line_y_positions, header_y + 2.5)
@@ -808,6 +1718,51 @@ def extract_geometry_table(
     pre_first_row_context_line_ids: set[int] = set()
     pre_first_row_context_indexes: list[int] = []
     pre_first_row_context_column: int | None = None
+
+    # v2.42: a table that rules its rows but not its columns. The printed rule
+    # between two item numbers is where one item ends, also when the values
+    # stand beside the middle of a taller description.
+    row_rules: list[float] = []
+    printed_row_splits: dict[int, float] = {}
+    first_row_rule: float | None = None
+    single_ruled_item = False
+    if column_boundaries and not any(anchor.get("text_led") for anchor in anchors):
+        table_runs = [
+            run for line in [header, *(anchor["line"] for anchor in anchors)]
+            for run in line.get("runs") or [] if isinstance(run, dict)
+        ]
+        table_left = min(float(run.get("x0", 0.0)) for run in table_runs)
+        table_right = max(float(run.get("x1", 0.0)) for run in table_runs)
+        edges = [table_left, *column_boundaries, table_right]
+        widest = max(zip(edges, edges[1:]), key=lambda edge: edge[1] - edge[0])
+        row_rules = _printed_row_rules(
+            page, table_left, table_right, widest[0] + (widest[1] - widest[0]) * 0.3,
+            header_y, float(page.rect.height),
+        )
+        anchor_ys = [float(anchor["y"]) for anchor in anchors]
+        for index, (upper, lower) in enumerate(zip(anchor_ys, anchor_ys[1:])):
+            between = [y for y in row_rules if upper + 2.5 < y < lower - 2.5]
+            if between and between[-1] - between[0] <= 4.0:
+                printed_row_splits[index] = sum(between) / len(between)
+        # With two items there is only one place for a rule; a second rule
+        # under the last item shows that this table closes its rows.
+        needed = max(2, math.ceil(0.6 * (len(anchors) - 1)))
+        if len(anchors) == 2 and any(anchor_ys[-1] + 2.5 < y for y in row_rules):
+            needed = 1
+        above_first = [y for y in row_rules if header_y + 2.5 < y < anchor_ys[0] - 2.5]
+        # The only item of the page, ruled off from the text above it and
+        # closed by a rule: that text is the rest of the previous page's item.
+        single_ruled_item = (
+            len(anchors) == 1 and bool(above_first) and any(anchor_ys[0] + 2.5 < y for y in row_rules)
+            and any(header_y + 2.5 < y < above_first[-1] for y in line_y_positions)
+        )
+        if len(printed_row_splits) < needed and not single_ruled_item:
+            printed_row_splits = {}
+        else:
+            if above_first:
+                # Lines between this rule and the first number are its text.
+                first_row_rule = above_first[-1]
+                context_end = min(context_end, bisect_left(line_y_positions, first_row_rule))
 
     if is_ocr_page and context_end > context_start and len(headers) >= 3:
         # Scanned documents can place a multi-line category/specification block
@@ -998,6 +1953,10 @@ def extract_geometry_table(
                 "text": context_text,
                 "column_index": heading_column,
                 "section_heading_before_first_item": True,
+                # The document pass decides whether the previous page ends
+                # with an item that these lines finish (v2.42).
+                "above_first_item": True,
+                "line_count": len(heading_lines),
                 "source_bbox": [
                     round(min(float(run["x0"]) for run in selected_runs), 2),
                     round(min(float(run["y0"]) for run in selected_runs), 2),
@@ -1044,6 +2003,26 @@ def extract_geometry_table(
         if re.search(r"[A-Za-zÀ-ž]{3,}.*:\s*$", text):
             last_row_end = line_y - 1.0
             break
+    note_y: float | None = None
+    if not anchors[-1].get("number_only"):
+        note_y = _note_below_items(
+            lines, anchors[-1], column_boundaries, _typical_line_pitch(lines, header_y), x_slope, header_y,
+        )
+        last_row_end = _end_of_last_item(
+            lines, [float(anchor["y"]) for anchor in anchors], last_row_end, column_boundaries,
+            _typical_line_pitch(lines, header_y), summary_candidates, x_slope, header_y, text_first_column, note_y,
+        )
+    if printed_row_splits or single_ruled_item:
+        # The rule under the last item closes it, wherever its text stops.
+        closing = next((y for y in row_rules if y > float(anchors[-1]["y"]) + 2.5), None)
+        if closing is not None and (
+            closing < last_row_end
+            or _wrapped_text_between(
+                lines, float(anchors[-1]["y"]), closing, column_boundaries,
+                _typical_line_pitch(lines, header_y), x_slope, header_y, anchors[-1]["line"],
+            )
+        ):
+            last_row_end = closing
     if header.get("body_stop_y") is not None:
         # The next page block begins here (see line_starts_left_of_table).
         last_row_end = min(last_row_end, float(header["body_stop_y"]) - 2.5)
@@ -1095,7 +2074,7 @@ def extract_geometry_table(
         if len(columns) != 1:
             return None
         column = next(iter(columns))
-        if not 0 < column < len(headers):
+        if not (0 if text_first_column else 1) <= column < len(headers):
             return None
         text = _clean_cell(" ".join(
             _clean_cell(run.get("text", "")).strip() for run in runs
@@ -1116,6 +2095,7 @@ def extract_geometry_table(
     # evidence, so plain wrapped descriptions are never cut.
     pre_first_section_lines: list[tuple[int, str, list[dict[str, Any]]]] = []
     pre_first_section_line_ids: set[int] = set()
+    plain_text_before_label = False
     for line in lines[context_start:context_end]:
         y = float(line.get("y", 0.0))
         if not header_y + 2.5 < y < first_data_y - 2.5 or is_stacked_header_line(line):
@@ -1124,6 +2104,34 @@ def extract_geometry_table(
         if section is not None and section_label_key(section[1]):
             pre_first_section_lines.append(section)
             pre_first_section_line_ids.add(id(line))
+        elif section is not None and not pre_first_section_lines:
+            plain_text_before_label = True
+    if pre_first_section_lines:
+        # v2.42: "OFFER: ..." closing nearly every item is a line of those
+        # items. At the top of a page the same line ends the item that began
+        # on the page before; it does not head a section, and the lines that
+        # share its label are not cut out of their descriptions.
+        labels = {section_label_key(text) for _column, text, _runs in pre_first_section_lines}
+        below_first = [
+            (line, section_label_key(section[1]) in labels) for line in lines
+            if float(line.get("y", 0.0)) > first_data_y + 2.5 and (section := single_text_column_line(line)) is not None
+        ]
+        in_items = [labelled for line, labelled in below_first if float(line.get("y", 0.0)) < last_row_end]
+        repeats = sum(in_items)
+        closing = _label_lines_close_items(
+            [line for line, labelled in below_first if labelled],
+            lines, [float(anchor["y"]) for anchor in anchors], last_row_end, row_rules,
+            _typical_line_pitch(lines, header_y),
+        )
+        # Evenly spaced lines do not tell. Where the items wrap anyway and the
+        # list did not start on this page, they are wrapped lines as well.
+        goes_on = _row_number_value(anchors[0]["cells"][0]) != 1 and not all(in_items)
+        if (
+            plain_text_before_label or (repeats >= 3 and repeats >= 0.5 * len(anchors))
+            or closing > 0 or closing == 0 and goes_on
+        ):
+            pre_first_section_lines = []
+            pre_first_section_line_ids = set()
     section_label_keys = {
         key for _column, text, _runs in pre_first_section_lines
         if (key := section_label_key(text))
@@ -1168,22 +2176,30 @@ def extract_geometry_table(
     # item number than the midpoint rule allows, yet still part of its own
     # item. The midpoint (with its small tolerance) stays when no gap stands
     # out, e.g. rows evenly one line apart.
+    heading_blocks = [] if printed_row_splits else _headings_above_items(
+        lines, [float(anchor["y"]) for anchor in anchors], _typical_line_pitch(lines, header_y), single_text_column_line,
+    )
+    heading_line_ids = {id(line) for block in heading_blocks for line in block}
     ocr_row_splits: dict[int, float] = {}
+    items_with_more_lines = 0
     ocr_items_start_at_number = False
     digital_items_centered_on_number = False
     digital_first_row_start: float | None = None
     if len(anchors) >= 2:
         splits_at_next_number = 0
         clear_splits = 0
+        items_with_more_lines = 0
         for pair_index in range(len(anchors) - 1):
             upper_y = float(anchors[pair_index]["y"])
             lower_y = float(anchors[pair_index + 1]["y"])
             between = sorted(
                 float(line.get("y", 0.0)) for line in lines
                 if upper_y + 2.5 < float(line.get("y", 0.0)) < lower_y - 2.5
+                and id(line) not in heading_line_ids
             )
             if not between:
                 continue
+            items_with_more_lines += 1
             ladder = [upper_y] + between + [lower_y]
             gaps = sorted(
                 ((ladder[step + 1] - ladder[step], step) for step in range(len(ladder) - 1)),
@@ -1219,6 +2235,34 @@ def extract_geometry_table(
                 if last_y + 2.5 < float(line.get("y", 0.0)) < last_row_end
             ]
             ocr_items_start_at_number = not lines_above_first and bool(lines_below_last)
+            if not ocr_items_start_at_number and (items_with_more_lines or len(lines_below_last) >= 2):
+                # v2.42: every number has the first words of its description
+                # beside it and the other lines of the item below it. Values
+                # centred beside a taller text would leave some numbers
+                # between two lines and show the blank edge of each item.
+                # Text above the first number then finishes the last item of
+                # the previous page.
+                wrapped = [
+                    line for line in lines
+                    if first_y + 2.5 < float(line.get("y", 0.0)) < last_row_end and id(line) not in heading_line_ids
+                    and all(abs(float(line.get("y", 0.0)) - float(anchor["y"])) > 2.5 for anchor in anchors)
+                    and single_text_column_line(line) is not None
+                ]
+                ocr_items_start_at_number = bool(wrapped) and all(
+                    _has_text_at(
+                        anchor["line"],
+                        float(median([_left_of_line(line, x_slope, header_y) for line in wrapped])),
+                        x_slope, header_y,
+                    )
+                    for anchor in anchors
+                )
+        if is_ocr_page and heading_blocks and not items_with_more_lines and not ocr_items_start_at_number:
+            # v2.42: one-line items with a heading between them. Each has its
+            # text beside its number, so a line above a number is not its own.
+            heading_left = _left_of_line(heading_blocks[0][0], x_slope, header_y)
+            ocr_items_start_at_number = all(
+                _has_text_at(anchor["line"], heading_left, x_slope, header_y) for anchor in anchors
+            )
         if ocr_items_start_at_number:
             for pair_index in range(len(anchors) - 1):
                 if pair_index not in ocr_row_splits:
@@ -1239,6 +2283,47 @@ def extract_geometry_table(
             digital_first_row_start = float(anchors[0]["y"]) - float(median(upper_extents))
         elif not is_ocr_page:
             ocr_row_splits = {}
+        ocr_row_splits.update(printed_row_splits)
+
+    elif is_ocr_page and not single_ruled_item:
+        # v2.42: one item on the page. A line above it with the same left edge
+        # as the words beside its number is a heading, or the rest of the
+        # previous page's item; its own text goes on below the number.
+        first_y = float(anchors[0]["y"])
+        lines_above = [
+            line for line in lines
+            if header_y + 2.5 < float(line.get("y", 0.0)) < first_y - 2.5
+            and not is_stacked_header_line(line) and single_text_column_line(line) is not None
+        ]
+        ocr_items_start_at_number = bool(lines_above) and all(
+            _has_text_at(anchors[0]["line"], _left_of_line(line, x_slope, header_y), x_slope, header_y)
+            for line in lines_above
+        )
+
+    if (
+        heading_blocks and not is_ocr_page and digital_items_centered_on_number
+        or is_ocr_page and not ocr_items_start_at_number
+    ):
+        heading_blocks, heading_line_ids = [], set()
+    if heading_blocks:
+        for block in heading_blocks:
+            sections = [single_text_column_line(line) for line in block]
+            runs = [run for _column, _text, own in sections for run in own]
+            text = " ".join(own_text for _column, own_text, _runs in sections)
+            mid_table_sections.append({
+                "type": "section_context",
+                "cells": [text],
+                "text": text,
+                "column_index": sections[0][0],
+                "section_between_items": True,
+                "source_bbox": [
+                    round(min(float(run["x0"]) for run in runs), 2),
+                    round(min(float(run["y0"]) for run in runs), 2),
+                    round(max(float(run["x1"]) for run in runs), 2),
+                    round(max(float(run["y1"]) for run in runs), 2),
+                ],
+            })
+            context_rows.append(mid_table_sections[-1])
 
     for index, anchor in enumerate(anchors):
         continuation_annotations: list[dict[str, Any]] = []
@@ -1263,6 +2348,7 @@ def extract_geometry_table(
                     + boundary_tolerance(float(anchors[index - 1]["y"]), float(anchor["y"])),
                 )
                 if index > 0
+                else first_row_rule if first_row_rule is not None
                 else float(anchor["y"]) - 4.0 if ocr_items_start_at_number
                 else float(header_y + 2.5)
             )
@@ -1272,6 +2358,16 @@ def extract_geometry_table(
                     float((anchor["y"] + anchors[index + 1]["y"]) / 2.0)
                     + boundary_tolerance(float(anchor["y"]), float(anchors[index + 1]["y"])),
                 )
+                if index + 1 < len(anchors) else last_row_end
+            )
+        elif printed_row_splits:
+            row_start = (
+                printed_row_splits.get(index - 1, float(anchor["y"]) - 2.5) if index > 0
+                else first_row_rule if first_row_rule is not None
+                else float(anchor["y"]) - 2.5
+            )
+            row_end = (
+                printed_row_splits.get(index, float(anchors[index + 1]["y"]) - 2.0)
                 if index + 1 < len(anchors) else last_row_end
             )
         elif digital_items_centered_on_number:
@@ -1296,7 +2392,7 @@ def extract_geometry_table(
             y = float(line["y"])
             if y < row_start or y >= row_end:
                 continue
-            if index == 0 and id(line) in pre_first_row_context_line_ids:
+            if index == 0 and id(line) in pre_first_row_context_line_ids or id(line) in heading_line_ids:
                 continue
             if index == 0 and y < anchor["y"] - 2.5 and is_stacked_header_line(line):
                 # A second header line (units, "No.") already merged into the
@@ -1391,8 +2487,15 @@ def extract_geometry_table(
                         for _lane_index, lane in body_value_lanes
                     )
                 )
+                # v2.42: nor is an item's own line with its values beside it.
+                # Its number may be unread, or read as one word with the code,
+                # and right-aligned values start away from their lanes.
+                own_item_line = abs(y - float(anchor["y"])) <= 2.5 and (
+                    anchor.get("missing_identifier") or _fills_an_item_row(anchor["cells"])
+                )
                 if (
                     not line_has_identifier
+                    and not own_item_line
                     and not (anchor.get("text_led") and y <= float(anchor["y"]) + 2.5)
                     and text_continuations
                     and continuation_column is not None
@@ -1556,6 +2659,11 @@ def extract_geometry_table(
                 if run_index in preassigned_continuation_run_indices:
                     continue
                 if y <= anchor["y"] + 2.5:
+                    own_column = _phrase_beside_a_value(aligned_line["runs"], run_index, column_boundaries)
+                    if own_column is not None:
+                        cells[own_column].append(_clean_cell(aligned_run["text"]))
+                        row_spans.append(original_run)
+                        continue
                     boundary_pieces = _split_run_at_column_boundaries(
                         aligned_run,
                         column_boundaries,
@@ -1607,6 +2715,8 @@ def extract_geometry_table(
                     aligned_run, header["runs"], aligned_column_starts,
                     previous_continuation_column, previous_continuation_run,
                 )
+                if text_first_column and bisect_right(column_boundaries, float(aligned_run["x0"])) == 0:
+                    column = 0
                 if column is None and len(column_boundaries) == len(headers) - 1:
                     # A continuation can be indented well inside a wide prose
                     # cell (rather than starting exactly at its observed lane).
@@ -1732,6 +2842,47 @@ def extract_geometry_table(
     if not row_records:
         return None, None
 
+    text_above_values: dict[str, Any] | None = None
+    values_on_first_line = (
+        (ocr_items_start_at_number if is_ocr_page else not digital_items_centered_on_number)
+        and not printed_row_splits and len(anchors) >= 2 and items_with_more_lines > 0
+    )
+    if is_ocr_page and len(anchors) == 1 and len(row_records) == 1:
+        # v2.42: one item does not show whether the lines above its values are
+        # its own or finish the last item of the previous page.
+        first_y = float(anchors[0]["y"])
+        def one_column(line: dict[str, Any]) -> tuple[int, str, list[dict[str, Any]]] | None:
+            if not text_first_column:
+                return single_text_column_line(line)
+            runs = [run for run in line.get("runs", []) if isinstance(run, dict)]
+            shift = x_slope * (float(line.get("y", 0.0)) - header_y)
+            if not runs or any(bisect_right(column_boundaries, float(run["x0"]) - shift) for run in runs):
+                return None
+            return 0, _clean_cell(" ".join(str(run.get("text", "")) for run in runs)).strip(), runs
+
+        above = [
+            (line, section) for line in lines
+            if header_y + 2.5 < float(line.get("y", 0.0)) < first_y - 2.5
+            and id(line) not in pre_first_row_context_line_ids and not is_stacked_header_line(line)
+            and (section := one_column(line)) is not None
+        ]
+        columns = {section[0] for _line, section in above}
+        lines_above = sum(header_y + 2.5 < float(line.get("y", 0.0)) < first_y - 2.5 for line in lines)
+        if above and len(columns) == 1 and len(above) == lines_above:
+            runs = [run for _line, section in above for run in section[2]]
+            text_above_values = {
+                "row_index": 0, "column_index": next(iter(columns)),
+                "text": " ".join(section[1] for _line, section in above),
+                "line_count": len(above),
+                "source_bbox": [
+                    round(min(float(run["x0"]) for run in runs), 2), round(min(float(run["y0"]) for run in runs), 2),
+                    round(max(float(run["x1"]) for run in runs), 2), round(max(float(run["y1"]) for run in runs), 2),
+                ],
+                "rest_top": round((max(float(run["y1"]) for run in runs) + min(
+                    float(run["y0"]) for run in anchors[0]["line"]["runs"]
+                )) / 2.0, 2),
+            }
+
     if mid_table_sections:
         # The table now carries its own section rows, so the later pass that
         # keeps text between the header and the first item as context does
@@ -1825,6 +2976,15 @@ def extract_geometry_table(
         "metadata_items": [],
         "detection_confidence": round(min(0.97, 0.62 + len(row_records) * 0.04 + float(header["coverage"]) * 0.12), 2),
     }
+    # For the document pass: do the items of this list usually wrap (v2.42)?
+    if note_y is not None:
+        payload["items_end_above"] = round(note_y - 1.0, 2)
+    payload["item_count"] = len(row_records)
+    payload["items_on_several_lines"] = sum(bool(evidence) for evidence in row_continuation_evidence)
+    if values_on_first_line:
+        payload["values_on_first_line"] = True
+    if text_above_values:
+        payload["text_above_values"] = text_above_values
     return payload, float(table_bbox[3])
 
 def is_page_identity_band(header: dict[str, Any], *, helpers: Mapping[str, Callable[..., Any]]) -> bool:
@@ -1970,6 +3130,39 @@ def _split_header_runs_over_sub_labels(
     return split
 
 
+def _columns_by_order(
+    spans: list[tuple[float, float]], labels: list[tuple[float, float]],
+) -> list[int] | None:
+    """Column of every phrase of a line, from their order (v2.42), or None.
+
+    A line that fills most columns prints one phrase per column. Each phrase
+    then gets a column of its own, in order, as close to the column's label as
+    the others allow; it may not pass the middle of a neighbouring label. A
+    phrase that covers two labels is two cells read as one and proves nothing.
+    """
+    count = len(labels)
+    if not max(3, math.ceil(count * 0.6)) <= len(spans) <= count:
+        return None
+    centers = [(x0 + x1) / 2.0 for x0, x1 in labels]
+    if any(sum(x0 < right and x1 > left for left, right in labels) > 1 for x0, x1 in spans):
+        return None
+    best: list[dict[int, tuple[float, list[int]]]] = [{-1: (0.0, [])}]
+    for x0, x1 in spans:
+        center = (x0 + x1) / 2.0
+        step: dict[int, tuple[float, list[int]]] = {}
+        for column, (left, right) in enumerate(labels):
+            if column and center <= centers[column - 1] or column + 1 < count and center >= centers[column + 1]:
+                continue
+            earlier = [(cost, path) for last, (cost, path) in best[-1].items() if last < column]
+            if earlier:
+                cost, path = min(earlier, key=lambda item: item[0])
+                step[column] = (cost + max(0.0, left - x1, x0 - right), [*path, column])
+        if not step:
+            return None
+        best.append(step)
+    return min(best[-1].values(), key=lambda item: item[0])[1]
+
+
 def _boundaries_in_body_gutters(
     boundaries: list[float],
     header_runs: list[dict[str, Any]],
@@ -1990,7 +3183,7 @@ def _boundaries_in_body_gutters(
     to the middle of the strip nearest to it. Separators already in a gutter
     stay where they are.
     """
-    if len(boundaries) != len(header_runs) - 1 or len(body_lines) < 3:
+    if len(boundaries) != len(header_runs) - 1 or not body_lines:
         return boundaries
 
     def profile(word_level: bool) -> tuple[list[float], list[int], int]:
@@ -2038,7 +3231,7 @@ def _boundaries_in_body_gutters(
         return starts, counts, line_count
 
     run_starts, run_counts, line_count = profile(word_level=False)
-    if line_count < 3 or not run_starts:
+    if not run_starts:
         return boundaries
     word_starts, word_counts, _ = profile(word_level=True)
 
@@ -2060,29 +3253,44 @@ def _boundaries_in_body_gutters(
             if right - left > 1e-6
         ]
 
-    result = list(boundaries)
-    for index, boundary in enumerate(boundaries):
-        left_run, right_run = header_runs[index], header_runs[index + 1]
-        left_center = (float(left_run["x0"]) + float(left_run["x1"])) / 2.0
-        right_center = (float(right_run["x0"]) + float(right_run["x1"])) / 2.0
-        if right_center - left_center < 6.0:
-            continue
-        # Words actually cut by the separator (by more than a point on each
-        # side); a separator in the space between two words of a grouped run
-        # ("1 PIECE") is in place.
-        crossing = min(
-            coverage_at(word_starts, word_counts, boundary - 1.0),
-            coverage_at(word_starts, word_counts, boundary),
-            coverage_at(word_starts, word_counts, boundary + 1.0),
-        )
-        if crossing < 2:
-            continue
+    def phrases_split_at(x: float) -> int:
+        """Lines in which ``x`` falls between two words of one phrase.
+
+        A number followed by words is a value beside the text of the next
+        column ("29.00 READY STOCK"), not a phrase.
+        """
+        splits = 0
+        for line in body_lines:
+            shift = shift_for_y(float(line.get("y", 0.0)))
+            for run in line.get("runs", []):
+                words = sorted(
+                    (word for word in (run.get("words") or [])
+                     if isinstance(word, dict) and str(word.get("text", "")).strip()
+                     and word.get("x0") is not None and word.get("x1") is not None),
+                    key=lambda word: float(word["x0"]),
+                ) if isinstance(run, dict) else []
+                height = max(4.0, float(run.get("y1", 0.0)) - float(run.get("y0", 0.0))) if words else 0.0
+                for position, (left, right) in enumerate(zip(words, words[1:])):
+                    if not float(left["x1"]) - shift - 0.5 <= x <= float(right["x0"]) - shift + 0.5:
+                        continue
+                    if float(right["x0"]) - float(left["x1"]) > height * 0.75:
+                        continue
+                    beside = " ".join(str(word["text"]) for word in words[position + 1:])
+                    if _NUMERIC_VALUE.fullmatch(str(left["text"]).strip()) and re.search(r"[A-Za-zÀ-ž]", beside):
+                        continue
+                    splits += 1
+        return splits
+
+    def run_gutter(
+        boundary: float, crossing: int, left_center: float, right_center: float,
+    ) -> tuple[tuple[float, float], float] | None:
+        """The strip nearest to a separator that (almost) no text run crosses."""
         pieces = strips(left_center, right_center)
         if not pieces:
-            continue
+            return None
         lowest = min(count for _left, _right, count in pieces)
         if lowest > max(1, crossing // 3):
-            continue
+            return None
         # Merge neighbouring pieces at the lowest coverage into strips.
         candidates: list[list[float]] = []
         for left, right, count in pieces:
@@ -2102,7 +3310,7 @@ def _boundaries_in_body_gutters(
             and strip[1] < right_center - 0.5
         ]
         if not candidates:
-            continue
+            return None
         chosen = min(
             candidates,
             key=lambda strip: 0.0 if strip[0] <= boundary <= strip[1]
@@ -2123,12 +3331,228 @@ def _boundaries_in_body_gutters(
                 if spots:
                     left, right = max(spots, key=lambda spot: spot[1] - spot[0])
                     moved = (left + right) / 2.0
+        return (float(chosen[0]), float(chosen[1])), moved
+
+    def free_word_strip(
+        boundary: float, left_center: float, right_center: float, label_end: float, label_start: float,
+    ) -> tuple[float, float] | None:
+        """Nearest strip that no word of any line covers and that cuts no phrase.
+
+        v2.42: amounts end right where the remarks beside them start, and the
+        centred label pulls the separator into the remarks ("29.00 READY" |
+        "STOCK"). Both columns are then glued into one run in every line, but
+        the words themselves leave a strip free between them. A strip that
+        reaches the middle of a label (right-aligned numbers that start behind
+        it) ends at that label.
+        """
+        # Word boxes of a scan are a little too wide here and there.
+        allowed = 1 if line_count >= 12 else 0
+        merged: list[list[float]] = []
+        for left, right, count in strips(left_center, right_center, word_starts, word_counts):
+            if count > allowed:
+                continue
+            if merged and abs(merged[-1][1] - left) < 1e-6:
+                merged[-1][1] = right
+            else:
+                merged.append([left, right])
+        merged = [
+            [max(left, label_end) if left <= left_center + 0.5 else left, min(right, label_start) if right >= right_center - 0.5 else right]
+            for left, right in merged
+        ]
+        free = [
+            (left, right) for left, right in merged
+            if right - left >= 1.0 and left > left_center + 0.5 and right < right_center - 0.5
+            and phrases_split_at((left + right) / 2.0) == 0
+        ]
+        return min(free, key=lambda strip: abs((strip[0] + strip[1]) / 2.0 - boundary)) if free else None
+
+    def strip_beside_numbers(boundary: float, lower: float, upper: float) -> tuple[float, float] | None:
+        """The strip right of a column of right-aligned numbers (v2.42).
+
+        On a short page one or two items may have a remark. It starts left of
+        the separator ("29.00 2" | "WEEKS"), but right of the edge where every
+        amount of the page ends, so it cannot belong to the amounts.
+        """
+        table: list[tuple[list[tuple[float, float, str]], float]] = []
+        for line in body_lines:
+            shift = shift_for_y(float(line.get("y", 0.0)))
+            runs = [run for run in line.get("runs", []) if isinstance(run, dict)]
+            words = sorted(
+                (float(word["x0"]) - shift, float(word["x1"]) - shift, str(word["text"]).strip())
+                for run in runs for word in (run.get("words") or [])
+                if isinstance(word, dict) and str(word.get("text", "")).strip()
+                and word.get("x0") is not None and word.get("x1") is not None
+            )
+            if words:
+                table.append((words, max(4.0, float(runs[0].get("y1", 0.0)) - float(runs[0].get("y0", 0.0)))))
+        ends = [
+            [x1 for x0, x1, text in words if lower < (x0 + x1) / 2.0 and x0 < boundary and _NUMERIC_VALUE.fullmatch(text)]
+            for words, _height in table
+        ]
+        with_number = [line for line in ends if line]
+        if len(with_number) < 2:
+            return None
+
+        def sharing(edge: float) -> int:
+            return sum(any(abs(x1 - edge) <= 1.5 for x1 in line) for line in with_number)
+
+        edge = max(sorted(x1 for line in with_number for x1 in line), key=sharing)
+        if sharing(edge) < max(2, math.ceil(0.8 * len(with_number))):
+            return None
+        starts: list[float] = []
+        for (words, height), numbers in zip(table, ends):
+            if not any(abs(x1 - edge) <= 1.5 for x1 in numbers):
+                continue
+            beside = [word for word in words if word[0] > edge + 0.5]
+            if not beside or beside[0][0] >= boundary:
+                continue
+            phrase = [beside[0]]
+            for word in beside[1:]:
+                if word[0] - phrase[-1][1] > height * 0.5:
+                    break
+                phrase.append(word)
+            if (
+                len(re.findall(r"[A-Za-zÀ-ž]", " ".join(text for _x0, _x1, text in phrase))) < 2
+                or phrase[-1][1] <= boundary
+                # A unit that merely runs long keeps its place: the next
+                # column has a value of its own on that line.
+                or any((x0 + x1) / 2.0 < upper for x0, x1, _text in beside[len(phrase):])
+            ):
+                return None
+            starts.append(phrase[0][0])
+        if not starts:
+            return None
+        left, right = max(x1 for line in ends for x1 in line if abs(x1 - edge) <= 1.5), min(starts)
+        if right - left < 1.0 or any(
+            x0 < right - 0.5 and x1 > left + 0.5 for words, _height in table for x0, x1, _text in words
+        ):
+            return None
+        return left, right
+
+    labels = [(float(run["x0"]), float(run["x1"])) for run in header_runs]
+    placed: list[list[tuple[int, float, float]]] = []
+    for line in body_lines:
+        shift = shift_for_y(float(line.get("y", 0.0)))
+        spans = sorted(
+            (float(run["x0"]) - shift, float(run["x1"]) - shift) for run in line.get("runs", [])
+            if isinstance(run, dict) and str(run.get("text", "")).strip()
+        )
+        columns = _columns_by_order(spans, labels)
+        if columns:
+            placed.append([(column, x0, x1) for column, (x0, x1) in zip(columns, spans)])
+
+    def strip_of_full_lines(index: int, lower: float) -> tuple[float, float] | None:
+        """The strip left free by the lines that print one phrase per column (v2.42).
+
+        Such a line shows its columns by itself, so a single item is enough.
+        Used only when the separator puts one of its phrases, or a part of
+        it, in another column.
+        """
+        boundary = boundaries[index]
+        if not any(
+            (x0 + 0.5 < boundary) if column > index else (x0 + 0.5 >= boundary)
+            for line in placed for column, x0, _x1 in line
+        ):
+            return None
+        # Nothing printed there, or not read: then the label itself is the edge.
+        left = max((x1 for line in placed for column, _x0, x1 in line if column <= index), default=labels[index][1])
+        right = min((x0 for line in placed for column, x0, _x1 in line if column > index), default=None)
+        if right is None or right - left < 1.0:
+            return None
+        middle = (left + right) / 2.0
+        upper = boundaries[index + 1] if index + 1 < len(boundaries) else float("inf")
+        if not lower < middle < upper:
+            return None
+        if coverage(middle) > 0 and (coverage_at(word_starts, word_counts, middle) > 0 or phrases_split_at(middle) > 0):
+            return None
+        return left, right
+
+    result = list(boundaries)
+    for index, boundary in enumerate(boundaries):
+        left_run, right_run = header_runs[index], header_runs[index + 1]
+        left_center = (float(left_run["x0"]) + float(left_run["x1"])) / 2.0
+        right_center = (float(right_run["x0"]) + float(right_run["x1"])) / 2.0
+        if right_center - left_center < 6.0:
+            continue
+        # Words actually cut by the separator (by more than a point on each
+        # side); a separator in the space between two words of a grouped run
+        # ("1 PIECE") is in place.
+        crossing = min(
+            coverage_at(word_starts, word_counts, boundary - 1.0),
+            coverage_at(word_starts, word_counts, boundary),
+            coverage_at(word_starts, word_counts, boundary + 1.0),
+        )
+        # A phrase is broken in the middle of a word or between two words;
+        # which of the two depends on the line, so both count.
+        split = phrases_split_at(boundary)
+        broken = crossing + split
         lower = result[index - 1] if index > 0 else float("-inf")
         upper = boundaries[index + 1] if index + 1 < len(boundaries) else float("inf")
+        chosen = strip_of_full_lines(index, lower)
+        if chosen is None:
+            chosen = strip_beside_numbers(boundary, lower, upper)
+        moved = (chosen[0] + chosen[1]) / 2.0 if chosen else 0.0
+        if chosen is None:
+            if broken < 2 or line_count < 3:
+                continue
+            chosen, moved = run_gutter(boundary, broken, left_center, right_center) or (None, 0.0)
+        if chosen is None:
+            chosen = free_word_strip(
+                boundary, left_center, right_center, float(left_run["x1"]), float(right_run["x0"]),
+            )
+            if chosen is None:
+                continue
+            moved = (chosen[0] + chosen[1]) / 2.0
         if lower < moved < upper:
             result[index] = moved
             if moved_strips is not None:
                 moved_strips[index] = (float(chosen[0]), float(chosen[1]))
+    return result
+
+
+def _boundaries_off_the_text(
+    boundaries: list[float], body_lines: list[dict[str, Any]], shift_for_y: Callable[[float], float],
+) -> list[float]:
+    """Keep separators a little away from the text beside them on a scan (v2.42).
+
+    Halfway between two header labels can be right at the end of the numbers
+    left of it ("2" | "TUB"). Word boxes of a scan vary by a point or two, so
+    some of those numbers would cross the separator and land in the next
+    column. Only a separator that stands in an empty strip and has the text of
+    several lines right beside it moves, and only as far as needed.
+    """
+    spans: list[tuple[float, float]] = []
+    for line in body_lines:
+        shift = shift_for_y(float(line.get("y", 0.0)))
+        for run in line.get("runs") or []:
+            words = [
+                word for word in run.get("words") or []
+                if str(word.get("text", "")).strip() and word.get("x0") is not None and word.get("x1") is not None
+            ]
+            spans.extend((float(item["x0"]) - shift, float(item["x1"]) - shift) for item in words or [run])
+    if len(body_lines) < 4 or not spans:
+        return boundaries
+    result = list(boundaries)
+    for index, boundary in enumerate(boundaries):
+        # A box may reach just over the separator; its text is still beside it.
+        left = max((x1 for x0, x1 in spans if (x0 + x1) / 2.0 < boundary and x1 <= boundary + 3.0), default=None)
+        right = min((x0 for x0, x1 in spans if (x0 + x1) / 2.0 > boundary and x0 >= boundary - 3.0), default=None)
+        if left is None or right is None or right - left < 6.0:
+            continue
+        if any(x0 < right - 0.5 and x1 > left + 0.5 and not (x1 <= left or x0 >= right) for x0, x1 in spans):
+            continue
+        margin = min(4.0, (right - left) * 0.4)
+        ends_here = sum((x0 + x1) / 2.0 < boundary and boundary - margin < x1 <= boundary + 3.0 for x0, x1 in spans)
+        starts_here = sum((x0 + x1) / 2.0 > boundary and boundary - 3.0 <= x0 < boundary + margin for x0, x1 in spans)
+        moved = boundary
+        if ends_here >= 2:
+            moved = max(moved, left + margin)
+        if starts_here >= 2:
+            moved = min(moved, right - margin)
+        if moved == boundary:
+            continue
+        if (index == 0 or result[index - 1] < moved) and (index + 1 == len(boundaries) or moved < boundaries[index + 1]):
+            result[index] = moved
     return result
 
 
@@ -2278,6 +3702,130 @@ def _is_document_value(text: str) -> bool:
     return any(pattern.search(text) for pattern in _DOCUMENT_VALUE_PATTERNS)
 
 
+def _scan_rule_mask(page: Any) -> tuple[Any, float, float] | None:
+    """Mask of the horizontal rules on a scanned page and its scale (cached)."""
+    from .ocr_raster_detector import _horizontal_rule_mask, _scan_source_raster
+
+    cached = getattr(page, "_docuflow_rule_mask", None)
+    if cached is None:
+        rendered = _scan_source_raster(page)
+        if rendered is None:
+            return None
+        cached = (_horizontal_rule_mask(rendered[0]), rendered[1], rendered[2])
+        try:
+            setattr(page, "_docuflow_rule_mask", cached)
+        except Exception:
+            pass
+    return cached
+
+
+def _printed_row_rules(
+    page: Any, x_left: float, x_right: float, x_text: float, y_top: float, y_bottom: float,
+) -> list[float]:
+    """Heights at ``x_text`` of the printed rules that cross a scanned table (v2.42).
+
+    The rules are followed along their own tilt; the heights are given in the
+    frame of the OCR words, which may or may not have been levelled.
+    """
+    if x_right - x_left < 60.0 or y_bottom - y_top < 6.0:
+        return []
+    if not getattr(page, "ocr_word_count", 0):
+        return _full_width_vector_rules(page, x_left, x_right, y_top, y_bottom)
+    try:
+        import numpy as np
+
+        from .ocr_raster_detector import _rule_mask_skew_degrees
+
+        cached = _scan_rule_mask(page)
+        if cached is None:
+            return []
+        mask, sx, sy = cached
+        word_slope = float(getattr(page, "skew_slope", 0.0) or 0.0)
+        rule_slope = math.tan(math.radians(_rule_mask_skew_degrees(mask))) or word_slope
+        width = mask.shape[1]
+        px0, px1 = max(0, int(round(x_left * sx))), min(width, int(round(x_right * sx)))
+        if px1 - px0 < 40:
+            return []
+        rows, columns = np.nonzero(mask[:, px0:px1])
+        level = np.rint(rows - rule_slope * (columns + px0 - x_text * sx)).astype(int)
+        shift = word_slope * x_text
+        first, last = int((y_top + shift) * sy), int((y_bottom + shift) * sy)
+        inside = (level >= first) & (level <= last)
+        if not inside.any():
+            return []
+        covered = np.zeros((last - first + 1, px1 - px0), dtype=bool)
+        covered[level[inside] - first, columns[inside]] = True
+        # What is left of the tilt spreads a rule over a few pixel rows.
+        spread = covered.copy()
+        for step in range(1, max(2, int(round(sy * 1.1))) + 1):
+            spread[step:] |= covered[:-step]
+            spread[:-step] |= covered[step:]
+        full = spread.mean(axis=1) >= 0.85
+        rules: list[float] = []
+        start: int | None = None
+        for index, value in enumerate([*full.tolist(), False]):
+            if value and start is None:
+                start = index
+            elif not value and start is not None:
+                rules.append(((start + index - 1) / 2.0 + first) / sy - shift)
+                start = None
+        return rules
+    except Exception:
+        return []
+
+
+def _full_width_vector_rules(
+    page: Any, x_left: float, x_right: float, y_top: float, y_bottom: float,
+) -> list[float]:
+    """Heights of drawn horizontal rules that cover ``x_left..x_right``."""
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return []
+    segments: list[tuple[float, float, float]] = []
+    for path in drawings:
+        for item in path.get("items", []):
+            kind = item[0]
+            if kind == "l":
+                p0, p1 = item[1], item[2]
+                if abs(float(p0.y) - float(p1.y)) > 1.5:
+                    continue
+                y = (float(p0.y) + float(p1.y)) / 2.0
+                x0, x1 = sorted((float(p0.x), float(p1.x)))
+                segments.append((y, x0, x1))
+            elif kind == "re":
+                rect = item[1]
+                if float(rect.height) <= 3.0:
+                    segments.append(((float(rect.y0) + float(rect.y1)) / 2.0, float(rect.x0), float(rect.x1)))
+                elif path.get("fill") is None:
+                    segments.append((float(rect.y0), float(rect.x0), float(rect.x1)))
+                    segments.append((float(rect.y1), float(rect.x0), float(rect.x1)))
+    band = sorted((y, x0, x1) for y, x0, x1 in segments if y_top <= y <= y_bottom)
+    rules: list[float] = []
+    # Collinear pieces (a rule drawn per cell) count as one rule.
+    index = 0
+    while index < len(band):
+        y = band[index][0]
+        pieces = []
+        while index < len(band) and band[index][0] - y <= 1.2:
+            pieces.append((band[index][1], band[index][2]))
+            index += 1
+        covered, reach = 0.0, x_left
+        for x0, x1 in sorted(pieces):
+            if x1 <= reach:
+                continue
+            if x0 > reach + 3.0:
+                reach = max(reach, min(x0, x_right))
+            start = max(reach, x0, x_left)
+            end = min(x1, x_right)
+            if end > start:
+                covered += end - start
+                reach = end
+        if covered >= (x_right - x_left) * 0.9:
+            rules.append(y)
+    return rules
+
+
 def _rule_runs_under_header(
     page: Any,
     *,
@@ -2298,64 +3846,11 @@ def _rule_runs_under_header(
     if x_right - x_left < 12.0 or y_bottom <= y_top:
         return False
     if not is_ocr_page:
-        try:
-            drawings = page.get_drawings()
-        except Exception:
-            return False
-        segments: list[tuple[float, float, float]] = []
-        for path in drawings:
-            for item in path.get("items", []):
-                kind = item[0]
-                if kind == "l":
-                    p0, p1 = item[1], item[2]
-                    if abs(float(p0.y) - float(p1.y)) > 1.5:
-                        continue
-                    y = (float(p0.y) + float(p1.y)) / 2.0
-                    x0, x1 = sorted((float(p0.x), float(p1.x)))
-                    segments.append((y, x0, x1))
-                elif kind == "re":
-                    rect = item[1]
-                    if float(rect.height) <= 3.0:
-                        segments.append(((float(rect.y0) + float(rect.y1)) / 2.0, float(rect.x0), float(rect.x1)))
-                    elif path.get("fill") is None:
-                        segments.append((float(rect.y0), float(rect.x0), float(rect.x1)))
-                        segments.append((float(rect.y1), float(rect.x0), float(rect.x1)))
-        band = sorted((y, x0, x1) for y, x0, x1 in segments if y_top <= y <= y_bottom)
-        # Collinear pieces (a rule drawn per cell) count as one rule.
-        index = 0
-        while index < len(band):
-            y = band[index][0]
-            pieces = []
-            while index < len(band) and band[index][0] - y <= 1.2:
-                pieces.append((band[index][1], band[index][2]))
-                index += 1
-            covered, reach = 0.0, x_left
-            for x0, x1 in sorted(pieces):
-                if x1 <= reach:
-                    continue
-                if x0 > reach + 3.0:
-                    reach = max(reach, min(x0, x_right))
-                start = max(reach, x0, x_left)
-                end = min(x1, x_right)
-                if end > start:
-                    covered += end - start
-                    reach = end
-            if covered >= (x_right - x_left) * 0.9:
-                return True
-        return False
+        return bool(_full_width_vector_rules(page, x_left, x_right, y_top, y_bottom))
     try:
-        from .ocr_raster_detector import _horizontal_rule_mask, _scan_source_raster
-
-        cached = getattr(page, "_docuflow_rule_mask", None)
+        cached = _scan_rule_mask(page)
         if cached is None:
-            rendered = _scan_source_raster(page)
-            if rendered is None:
-                return False
-            cached = (_horizontal_rule_mask(rendered[0]), rendered[1], rendered[2])
-            try:
-                setattr(page, "_docuflow_rule_mask", cached)
-            except Exception:
-                pass
+            return False
         mask, sx, sy = cached
         height, width = mask.shape[:2]
         px0 = max(0, int(round(x_left * sx)))
@@ -2416,7 +3911,9 @@ def _header_printed_mark(
     x_left = float(runs[0].get("x0", 0.0))
     x_right = float(runs[-1].get("x1", 0.0))
     band_top = header_bottom - header_height * 0.25
-    band_bottom = min(row_top, header_bottom + header_height * 2.5)
+    # v2.42: a text box is taller than its letters, so a row printed tight
+    # under the rule starts a little above it.
+    band_bottom = min(row_top + (row_bottom - row_top) * 0.3, header_bottom + header_height * 2.5)
     if band_bottom - band_top >= 1.0 and _rule_runs_under_header(
         page, x_left=x_left, x_right=x_right, y_top=band_top, y_bottom=band_bottom,
         is_ocr_page=is_ocr_page,
@@ -3057,11 +4554,16 @@ def extract_geometry_tables(
                 (float(run["y1"]) - float(run["y0"]) for run in regional_header.get("runs", [])),
                 default=8.0,
             )
-            minimum_separation = max(18.0, header_height * 2.2)
             header_marked: bool | None = None
             for later in ordered[header_index + 1:]:
                 vertical_distance = float(later["y"]) - float(regional_header["y"])
-                if vertical_distance < minimum_separation:
+                # v2.42: measured on the smaller print of the two. Under a
+                # letterhead in large type the column header stood "too close"
+                # to be a header of its own, and the letterhead took its rows.
+                later_height = max(
+                    (float(run["y1"]) - float(run["y0"]) for run in later.get("runs", [])), default=header_height,
+                )
+                if vertical_distance < max(18.0, min(header_height, later_height) * 2.2):
                     continue
                 # v2.20: under a header marked by a rule or a shaded band, a
                 # text row on exactly the same lanes without a mark of its own
@@ -3110,7 +4612,7 @@ def extract_geometry_tables(
                 # pair or a letterhead ("PT ... | LETTER" over the address),
                 # not a table. Wider one-row tables (a packing summary) stay.
                 continue
-            if len(table_rows) == 1 and column_total >= 3:
+            if len(table_rows) == 1 and column_total >= 3 and not table.get("needs_previous_page"):
                 filled = sum(1 for cell in table_rows[0] if str(cell or "").strip())
                 if filled <= 2 and filled < column_total:
                     # A single line that fills at most two of three or more

@@ -15,6 +15,8 @@
  * is no room for both halves; the table then opens alone, nearly full width.
  */
 
+import { attachFullScreenButton } from "./full-screen.js";
+
 let activePanel = null;
 
 function sideOf(panel) {
@@ -72,6 +74,12 @@ export function addTableMaximizeButton(panel, actions, { label = "tabel", compan
   closeButton.setAttribute("aria-label", `Tutup popup ${label}`);
   closeButton.hidden = true;
 
+  // The popup covers the header, so it has its own "Layar penuh" (v2.43.1).
+  const fullScreenButton = document.createElement("button");
+  fullScreenButton.type = "button";
+  fullScreenButton.className = "button button-small full-screen-button table-popup-full-screen";
+  attachFullScreenButton(fullScreenButton);
+
   let placeholder = null;
   let companionPlaceholder = null;
   let liftedCompanion = null;
@@ -122,7 +130,7 @@ export function addTableMaximizeButton(panel, actions, { label = "tabel", compan
   });
   closeButton.addEventListener("click", close);
   setLabels(button, false);
-  actions.append(button, closeButton);
+  actions.append(button, fullScreenButton, closeButton);
   return { button, closeButton, open, close };
 }
 

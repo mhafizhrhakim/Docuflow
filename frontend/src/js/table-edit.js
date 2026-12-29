@@ -8,7 +8,12 @@
  * that run parallel to rows or columns (source boxes, review flags, OCR
  * evidence, Paraf columns, review issues) are moved with the cells, so a
  * yellow mark or a "show in PDF" box stays on the value it belongs to.
+ *
+ * v2.42: a block of cells can be joined into one (see cell-merge.js), and a
+ * header cell can cover several columns or rows.
  */
+
+import { expandRange, planJoin, rangeBetween, rangeSize } from "./cell-merge.js";
 
 export const UNDO_LIMIT = 40;
 
@@ -380,6 +385,50 @@ function remapIssues(table, mapRow, mapColumn) {
 
 function range(count) { return Array.from({ length: count }, (_, index) => index); }
 
+/** Lines the table shows inside a cell but keeps apart, as { row, column, text, item }. */
+function attachedLines(table) {
+  const count = Array.isArray(table?.rows) ? table.rows.length : 0;
+  const width = columnCountOf(table);
+  return (Array.isArray(table?.context_rows) ? table.context_rows : []).flatMap((item) => {
+    if (item?.type !== "item_attribute_continuation" || item.row_index === null || item.column_index === null) return [];
+    const row = Number(item.row_index);
+    const column = Number(item.column_index);
+    const text = cellText(item.text).trim();
+    return text && Number.isInteger(row) && Number.isInteger(column) && row >= 0 && row < count && column >= 0 && column < width
+      ? [{ row, column, text, item }] : [];
+  });
+}
+
+const withLine = (value, text) => {
+  const lines = cellText(value).split(/\r?\n/).map((line) => line.trim().toLocaleLowerCase()).filter(Boolean);
+  if (lines.includes(text.toLocaleLowerCase())) return cellText(value);
+  return cellText(value).trim() ? `${cellText(value).trim()}\n${text}` : text;
+};
+
+/** The rows with those lines in their cells, as the user sees them. */
+export function shownRows(table) {
+  const rows = (Array.isArray(table?.rows) ? table.rows : []).map((row) => rowArray(row).map(cellText));
+  attachedLines(table).forEach(({ row, column, text }) => {
+    while (rows[row].length <= column) rows[row].push("");
+    rows[row][column] = withLine(rows[row][column], text);
+  });
+  return rows;
+}
+
+/**
+ * Write those lines into their cells, for rows that are about to be joined or
+ * cut: kept apart they would go away with their row.
+ */
+function settleLines(table, wanted = null) {
+  const settled = new Set();
+  attachedLines(table).forEach(({ row, column, text, item }) => {
+    if (wanted && !wanted.includes(row)) return;
+    table.rows[row][column] = withLine(table.rows[row][column], text);
+    settled.add(item);
+  });
+  if (settled.size) table.context_rows = table.context_rows.filter((item) => !settled.has(item));
+}
+
 function ensureMatrix(table, field, fallback) {
   const width = columnCountOf(table);
   if (!Array.isArray(table[field])) table[field] = [];
@@ -392,19 +441,19 @@ function ensureMatrix(table, field, fallback) {
   return table[field];
 }
 
-export function markCellEdited(table, rowIndex, columnIndex) {
+export function markCellEdited(table, rowIndex, columnIndex, edited = true) {
   if (!Array.isArray(table?.rows)) return;
   const marks = ensureMatrix(table, "manual_cell_marks", false);
-  if (marks[rowIndex]) marks[rowIndex][columnIndex] = true;
+  if (marks[rowIndex]) marks[rowIndex][columnIndex] = edited;
 }
 
-export function markHeaderEdited(table, headerRow, columnIndex) {
+export function markHeaderEdited(table, headerRow, columnIndex, edited = true) {
   const width = columnCountOf(table);
   if (!Array.isArray(table.manual_header_marks)) table.manual_header_marks = [];
   while (table.manual_header_marks.length <= headerRow) table.manual_header_marks.push(Array(width).fill(false));
   const row = table.manual_header_marks[headerRow];
   while (row.length < width) row.push(false);
-  row[columnIndex] = true;
+  row[columnIndex] = edited;
 }
 
 function rebuildFlatHeaders(table) {
@@ -792,6 +841,7 @@ export function mergeRowUp(table, rowIndex) {
   beginEdit(table);
   const width = normalize(table);
   const above = rowIndex - 1;
+  settleLines(table, [above, rowIndex]);
   const merged = range(width).map((column) => joinText(table.rows[above][column], table.rows[rowIndex][column], "\n"));
   const rowBox = Array.isArray(table.row_source_bboxes)
     ? unionBox(table.row_source_bboxes[above], table.row_source_bboxes[rowIndex]) : null;
@@ -810,6 +860,231 @@ export function mergeRowUp(table, rowIndex) {
   return result(true, `Baris ${rowIndex + 1} digabung ke baris ${rowIndex}.`);
 }
 
+// ---- joining cells (v2.42) ---------------------------------------------------
+
+/**
+ * Join a block of cells, given by two corners in any order, into one cell (see
+ * planJoin for where the text goes). Rows that are empty afterwards are
+ * removed; a row that still has a value in another column stays.
+ */
+export function joinCells(table, from, to = from) {
+  const count = Array.isArray(table?.rows) ? table.rows.length : 0;
+  const width = columnCountOf(table);
+  const area = rangeBetween(from, to);
+  if (area.row0 < 0 || area.column0 < 0 || area.row1 >= count || area.column1 >= width) return result(false, "Sel tidak ditemukan.");
+  const cells = rangeSize(area);
+  if (cells < 2) return result(false, "Pilih paling sedikit dua sel untuk digabungkan.");
+  const { text, target, removed, kept, filled } = planJoin(shownRows(table), area);
+  if (!filled) return result(false, "Sel yang dipilih kosong semua.");
+  if (!removed.length && filled === 1 && cellText(rowArray(table.rows[target.row])[target.column]).trim()) {
+    return result(false, "Sel lain yang dipilih kosong, jadi tidak ada yang digabungkan.");
+  }
+  beginEdit(table);
+  normalize(table);
+  const rows = range(area.row1 - area.row0 + 1).map((index) => index + area.row0);
+  settleLines(table, rows);
+  const columns = range(area.column1 - area.column0 + 1).map((index) => index + area.column0);
+  const joined = [target.row, ...removed];
+  if (Array.isArray(table.cell_source_bboxes)) {
+    // The place in the PDF covers every joined cell that had a text.
+    const box = rows.reduce((outer, row) => columns.reduce(
+      (inner, column) => (cellText(table.rows[row][column]).trim() ? unionBox(inner, table.cell_source_bboxes[row]?.[column]) : inner), outer,
+    ), null);
+    if (Array.isArray(table.cell_source_bboxes[target.row])) table.cell_source_bboxes[target.row][target.column] = box;
+  }
+  if (Array.isArray(table.row_source_bboxes)) {
+    table.row_source_bboxes[target.row] = joined.reduce((box, row) => unionBox(box, table.row_source_bboxes[row]), null);
+  }
+  if (Array.isArray(table.cell_review_flags)) {
+    const flagged = rows.some((row) => columns.some((column) => table.cell_review_flags[row]?.[column]));
+    rows.forEach((row) => columns.forEach((column) => {
+      if (Array.isArray(table.cell_review_flags[row])) table.cell_review_flags[row][column] = false;
+    }));
+    if (Array.isArray(table.cell_review_flags[target.row])) table.cell_review_flags[target.row][target.column] = flagged;
+  }
+  if (Array.isArray(table.rows_need_review)) table.rows_need_review[target.row] = joined.some((row) => table.rows_need_review[row]);
+  rows.forEach((row) => columns.forEach((column) => {
+    if (cellText(table.rows[row][column]).trim()) markCellEdited(table, row, column);
+    table.rows[row][column] = "";
+  }));
+  table.rows[target.row][target.column] = text;
+  markCellEdited(table, target.row, target.column);
+  if (removed.length) remapRows(table, range(count).filter((index) => !removed.includes(index)));
+  finishEdit(table);
+  // Row numbers as they are after the change.
+  const now = kept.map((row) => row - removed.filter((gone) => gone < row).length + 1);
+  const stays = now.length ? ` Baris ${now.join(", ")} tetap ada karena kolom lain masih berisi.` : "";
+  return result(true, `${cells} sel digabungkan jadi satu.${stays}`);
+}
+
+// ---- header cells over several columns or rows (v2.42) -----------------------
+
+/** Header cells as { row, column, rowspan, colspan, text, source_bbox }, without gaps. */
+function headerCellsOf(table) {
+  const width = columnCountOf(table);
+  const count = Math.max(1, headerRowCountOf(table));
+  const cells = (Array.isArray(table.header_cells) ? table.header_cells : [])
+    .filter((cell) => cell && typeof cell === "object")
+    .map((cell) => ({
+      ...cell,
+      row: Number(cell.row) || 0,
+      column: Number(cell.column) || 0,
+      rowspan: Math.max(1, Number(cell.rowspan) || 1),
+      colspan: Math.max(1, Number(cell.colspan) || 1),
+    }));
+  const taken = new Set();
+  cells.forEach((cell) => range(cell.rowspan).forEach((r) => range(cell.colspan).forEach((c) => taken.add(`${cell.row + r}:${cell.column + c}`))));
+  const rows = headerRowsOf(table);
+  // Without header cells from the source the texts are only in the rows; with
+  // them, a place that no cell covers really is empty.
+  const described = cells.length > 0;
+  range(count).forEach((row) => range(width).forEach((column) => {
+    if (taken.has(`${row}:${column}`)) return;
+    const text = described ? "" : cellText((rows[row] ?? (row === 0 ? table.headers : []))?.[column]);
+    cells.push({ row, column, rowspan: 1, colspan: 1, text, source_bbox: null });
+  }));
+  return cells;
+}
+
+function writeHeaderCells(table, cells) {
+  const width = columnCountOf(table);
+  const count = Math.max(1, ...cells.map((cell) => cell.row + cell.rowspan));
+  table.header_cells = cells.sort((left, right) => left.row - right.row || left.column - right.column);
+  // One label per column and header row: a label over several columns names
+  // each of them, a label over several rows is written once.
+  table.header_rows = range(count).map(() => Array(width).fill(""));
+  cells.forEach((cell) => range(cell.colspan).forEach((offset) => {
+    if (cell.column + offset < width && table.header_rows[cell.row]) table.header_rows[cell.row][cell.column + offset] = cellText(cell.text);
+  }));
+  rebuildFlatHeaders(table);
+  table.manual_header_edits = true;
+}
+
+const headerCellAt = (cells, row, column) => cells.find((cell) => row >= cell.row && row < cell.row + cell.rowspan
+  && column >= cell.column && column < cell.column + cell.colspan) ?? null;
+
+/** Let one header cell cover others, given by two corners: "Harga" over "Satuan" and "Total". */
+export function mergeHeaderCells(table, from, to = from) {
+  if (!hasHeaderText(table)) return result(false, "Header tabel ini masih kosong.");
+  normalize(table);
+  const cells = headerCellsOf(table);
+  const area = expandRange(rangeBetween(from, to), cells);
+  const covered = cells.filter((cell) => cell.row >= area.row0 && cell.row <= area.row1 && cell.column >= area.column0 && cell.column <= area.column1);
+  if (covered.length < 2) return result(false, "Pilih paling sedikit dua sel header untuk digabung.");
+  beginEdit(table);
+  covered.sort((left, right) => left.row - right.row || left.column - right.column);
+  const texts = [...new Set(covered.map((cell) => cellText(cell.text).trim()).filter(Boolean))];
+  const merged = {
+    row: area.row0,
+    column: area.column0,
+    rowspan: area.row1 - area.row0 + 1,
+    colspan: area.column1 - area.column0 + 1,
+    text: texts.join(" "),
+    source_bbox: covered.reduce((box, cell) => unionBox(box, cell.source_bbox), null),
+    before: covered.map(({ before: _before, ...cell }) => ({
+      ...cell, marked: Boolean(table.manual_header_marks?.[cell.row]?.[cell.column]),
+    })),
+  };
+  writeHeaderCells(table, [...cells.filter((cell) => !covered.includes(cell)), merged]);
+  markHeaderEdited(table, area.row0, area.column0);
+  finishEdit(table);
+  return result(true, `${covered.length} sel header digabung jadi satu.`);
+}
+
+/** Split a header cell that covers several columns or rows. */
+export function splitHeaderCell(table, headerRow, columnIndex) {
+  const cells = headerCellsOf(table);
+  const cell = headerCellAt(cells, headerRow, columnIndex);
+  if (!cell || cell.rowspan * cell.colspan < 2) return result(false, "Sel header ini bukan sel gabungan.");
+  beginEdit(table);
+  normalize(table);
+  const before = Array.isArray(cell.before) ? cell.before : null;
+  const untouched = before && cellText(cell.text) === [...new Set(before.map((item) => cellText(item.text).trim()).filter(Boolean))].join(" ");
+  const parts = untouched ? before.map(({ marked: _marked, ...item }) => item) : range(cell.rowspan).flatMap((r) => range(cell.colspan).map((c) => ({
+    row: cell.row + r, column: cell.column + c, rowspan: 1, colspan: 1, text: r === 0 && c === 0 ? cell.text : "", source_bbox: null,
+  })));
+  writeHeaderCells(table, [...cells.filter((item) => item !== cell), ...parts]);
+  parts.forEach((part, index) => markHeaderEdited(
+    table, part.row, part.column, untouched ? Boolean(before[index].marked) : Boolean(cellText(part.text).trim()),
+  ));
+  finishEdit(table);
+  return result(true, "Sel header dipisahkan.");
+}
+
+// ---- lines set by the user (v2.43) -------------------------------------------
+
+/**
+ * Take over what the lines of "Atur garis" give (see arrange() in
+ * table-lines.js), as one step to undo. Rows and columns keep what belongs to
+ * them; only cells that got another text count as changed by hand.
+ */
+export function applyArrangement(table, plan) {
+  beginEdit(table);
+  normalize(table);
+  // A line of the page or a total that is in a cell now is not shown apart too.
+  const without = (list, kind) => {
+    const gone = new Set(plan.used.filter((item) => item.kind === kind).map((item) => item.index));
+    return gone.size && Array.isArray(list) ? list.filter((_item, index) => !gone.has(index)) : list;
+  };
+  if (Array.isArray(table.context_rows)) table.context_rows = without(table.context_rows, "context");
+  if (Array.isArray(table.financial_summary_items)) table.financial_summary_items = without(table.financial_summary_items, "summary");
+  settleLines(table);
+  // What is tied to a row that is part of another one now goes with it.
+  const moved = new Map(plan.joinedRows.map(({ from, to }) => [from, to]));
+  (Array.isArray(table.context_rows) ? table.context_rows : []).forEach((item) => {
+    if (item && Number.isInteger(item.row_index) && moved.has(item.row_index)) item.row_index = moved.get(item.row_index);
+  });
+  const reviewed = Array.isArray(table.rows_need_review) ? table.rows_need_review.slice() : null;
+  remapRows(table, plan.rowSources);
+  remapColumns(table, plan.columnSources);
+
+  const width = plan.columnSources.length;
+  const emptyMatrix = (field, fallback) => { if (!Array.isArray(table[field])) table[field] = plan.rows.map(() => Array(width).fill(fallback)); };
+  emptyMatrix("cell_source_bboxes", null);
+  emptyMatrix("cell_review_flags", false);
+  plan.rows.forEach((row, r) => row.forEach((cell, c) => {
+    table.rows[r][c] = cell.text;
+    if (Array.isArray(table.cell_source_bboxes[r]) && !(plan.keepBoxes && !cell.changed)) table.cell_source_bboxes[r][c] = cell.box && [...cell.box];
+    if (!cell.changed) return;
+    if (Array.isArray(table.cell_review_flags[r])) table.cell_review_flags[r][c] = cell.flagged;
+    ["cell_word_evidence", "cell_ocr_data", "cell_confidence"].forEach((field) => {
+      if (Array.isArray(table[field]?.[r])) table[field][r][c] = null;
+    });
+    markCellEdited(table, r, c);
+  }));
+  if (reviewed) {
+    plan.rowSources.forEach((_source, r) => {
+      const own = plan.joinedRows.filter(({ to }) => to === plan.rowSources[r]).some(({ from }) => reviewed[from]);
+      table.rows_need_review[r] = Boolean(table.rows_need_review[r]) || own || plan.rows[r].some((cell) => cell.changed && cell.flagged);
+    });
+  }
+  table.row_source_bboxes = plan.rowBoxes.map((box, r) => (plan.keepBoxes ? table.row_source_bboxes?.[r] ?? box : box));
+  ["column_source_bounds", "column_bounds"].forEach((field) => { if (Array.isArray(table[field])) table[field] = plan.columnBounds.map((bound) => bound && [...bound]); });
+  if (!plan.keepBoxes) table.source_bbox = [...plan.box];
+
+  if (plan.headerChanged) {
+    const old = table.header_rows ?? [];
+    if (plan.headerRows) {
+      writeHeaderCells(table, plan.header.map((cell) => ({ ...cell })));
+      table.manual_header_marks = [];
+      table.header_rows.forEach((row, r) => row.forEach((text, c) => {
+        if (cellText(text).trim() && cellText(text).trim() !== cellText(old[r]?.[c]).trim()) markHeaderEdited(table, r, c);
+      }));
+    } else {
+      table.header_rows = [];
+      table.header_cells = [];
+      table.headers = Array(width).fill("");
+      table.header_detected = false;
+      delete table.manual_header_marks;
+      table.manual_header_edits = true;
+    }
+    table.header_source_bbox = plan.headerBox;
+    table.header_source_bboxes = plan.headerBox ? [plan.headerBox] : [];
+  }
+  finishEdit(table);
+  return result(true, "Garis tabel diterapkan.");
+}
+
 /** Which menu entries make sense for the cell that was right-clicked. */
 export function availableActions(table, { kind = "cell", rowIndex = 0, columnIndex = 0, headerRow = 0 } = {}) {
   const width = columnCountOf(table);
@@ -817,7 +1092,9 @@ export function availableActions(table, { kind = "cell", rowIndex = 0, columnInd
   const row = rowArray(rows[rowIndex]);
   const isCell = kind === "cell";
   const headerValues = headerRowsOf(table)[headerRow] ?? table?.headers ?? [];
+  const headerCell = isCell ? null : headerCellAt(headerCellsOf(table), headerRow, columnIndex);
   return {
+    splitHeader: Boolean(headerCell) && headerCell.rowspan * headerCell.colspan > 1,
     insertRowAbove: isCell,
     insertRowBelow: true,
     deleteRow: isCell,

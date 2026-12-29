@@ -16,6 +16,9 @@ Nothing here depends on document type, vendor, column names or fixed
 coordinates; layout comes only from the geometry the extractor already returns.
 Values are never altered beyond number typing, and a value is typed as a number
 only when its column uses one unambiguous separator convention.
+
+v2.42: with 🧮 Hitung checks the workbook also gets the ``Pengecekan`` sheet,
+and per-row checks get formula columns next to their table in ``Data ...``.
 """
 from __future__ import annotations
 
@@ -200,7 +203,7 @@ def _nearest(lines: list[float], value: float) -> int:
     return min(range(len(lines)), key=lambda index: abs(lines[index] - value))
 
 
-def _derived_column_edges(table: dict[str, Any], width: int) -> list[float] | None:
+def _derived_column_edges(table: dict[str, Any], width: int) -> tuple[list[int], list[float]] | None:
     """Column edges from per-word evidence when cell boxes are absent (OCR tables)."""
     table_box = _box(table.get("source_bbox"))
     spans: list[list[float]] = [[] for _ in range(width)]
@@ -228,17 +231,20 @@ def _derived_column_edges(table: dict[str, Any], width: int) -> list[float] | No
         index = int(cell.get("column", column)) if isinstance(cell, dict) else column
         if box and 0 <= index < width and int(cell.get("colspan") or 1) == 1:
             spans[index].extend((box[0], box[2]))
-    if not table_box or any(not span for span in spans):
+    # A column without any word on the page was added by hand; it gets its
+    # place in ``_place_typed_cells``.
+    known = [column for column, span in enumerate(spans) if span]
+    if not table_box or not known:
         return None
-    lefts = [min(span) for span in spans]
-    rights = [max(span) for span in spans]
+    lefts = [min(spans[column]) for column in known]
+    rights = [max(spans[column]) for column in known]
     edges = [min(table_box[0], lefts[0])]
-    for column in range(width - 1):
-        edges.append((rights[column] + lefts[column + 1]) / 2.0)
+    for position in range(len(known) - 1):
+        edges.append((rights[position] + lefts[position + 1]) / 2.0)
     edges.append(max(table_box[2], rights[-1]))
     if any(right <= left for left, right in zip(edges, edges[1:])):
         return None
-    return edges
+    return known, edges
 
 
 def _derived_cells(table: dict[str, Any]) -> list[dict[str, Any]]:
@@ -246,28 +252,31 @@ def _derived_cells(table: dict[str, Any]) -> list[dict[str, Any]]:
     rows = table.get("rows") or []
     width = max([len(table.get("headers") or [])] + [len(r) for r in rows] + [0])
     row_boxes = [_box(b) for b in table.get("row_source_bboxes") or []]
-    if width < 1 or len(row_boxes) != len(rows) or not all(row_boxes):
+    if width < 1 or len(row_boxes) != len(rows) or not any(row_boxes):
         return []
-    edges = _derived_column_edges(table, width)
-    if not edges:
+    derived = _derived_column_edges(table, width)
+    if not derived:
         return []
+    known, edges = derived
     cells: list[dict[str, Any]] = []
     header_band = next((_box(b) for b in table.get("header_source_bboxes") or [] if _box(b)), None)
     headers = list(table.get("headers") or [])
     if header_band and headers:
-        bottom = min(header_band[3], row_boxes[0][1]) if row_boxes else header_band[3]
-        for column in range(width):
+        bottom = min(header_band[3], next(box for box in row_boxes if box)[1])
+        for position, column in enumerate(known):
             cells.append({"text": headers[column] if column < len(headers) else "",
-                          "bbox": (edges[column], header_band[1], edges[column + 1], max(bottom, header_band[1] + 1)),
-                          "header": True})
+                          "bbox": (edges[position], header_band[1], edges[position + 1], max(bottom, header_band[1] + 1)),
+                          "header": True, "column": column})
     previous_bottom = None
     for row_index, (row, box) in enumerate(zip(rows, row_boxes)):
+        if not box:
+            continue
         top = box[1] if previous_bottom is None else max(previous_bottom, box[1])
         bottom = max(box[3], top + 1)
         previous_bottom = bottom
-        for column in range(width):
+        for position, column in enumerate(known):
             cells.append({"text": row[column] if column < len(row) else "",
-                          "bbox": (edges[column], top, edges[column + 1], bottom),
+                          "bbox": (edges[position], top, edges[position + 1], bottom),
                           "header": False, "row": row_index, "column": column})
     return cells
 
@@ -290,7 +299,8 @@ def _table_cells(table: dict[str, Any]) -> list[dict[str, Any]]:
     cells: list[dict[str, Any]] = []
     header_cells = [c for c in table.get("header_cells") or [] if _box(c.get("source_bbox"))]
     for cell in header_cells:
-        cells.append({"text": cell.get("text", ""), "bbox": _box(cell["source_bbox"]), "header": True})
+        cells.append({"text": cell.get("text", ""), "bbox": _box(cell["source_bbox"]), "header": True,
+                      "column": int(cell.get("column") or 0), "colspan": int(cell.get("colspan") or 1)})
     header_rows = table.get("header_rows") or ([table.get("headers")] if table.get("headers") else [])
     header_boxes = table.get("header_source_bboxes") or []
     cell_boxes = table.get("cell_source_bboxes") or []
@@ -302,7 +312,7 @@ def _table_cells(table: dict[str, Any]) -> list[dict[str, Any]]:
             for column, value in enumerate(header_rows[-1] or []):
                 box = _box(first[column]) if column < len(first) else None
                 if box:
-                    cells.append({"text": value, "bbox": (box[0], band[1], box[2], band[3]), "header": True})
+                    cells.append({"text": value, "bbox": (box[0], band[1], box[2], band[3]), "header": True, "column": column})
     for row_index, row in enumerate(table.get("rows") or []):
         boxes = cell_boxes[row_index] if row_index < len(cell_boxes) else []
         for column, value in enumerate(row):
@@ -311,6 +321,91 @@ def _table_cells(table: dict[str, Any]) -> list[dict[str, Any]]:
                 cells.append({"text": value, "bbox": box, "header": False,
                               "row": row_index, "column": column})
     return cells
+
+
+def _shift(placed: list[tuple[int, dict, list[dict[str, Any]]]], own: list[dict[str, Any]], axis: int,
+           at: float, size: float, moves: Any) -> None:
+    """Make room on the page: everything from ``at`` on moves by ``size``.
+
+    ``axis`` 0 is sideways, 1 downwards. Cells of the table itself go by their
+    row or column number (``moves``: True, False, or None when they have none),
+    because source boxes of neighbours may overlap a little."""
+    for _index, _table, cells in placed:
+        for cell in cells:
+            box = list(cell["bbox"])
+            whole = moves(cell) if cells is own else None
+            if whole or (whole is None and box[axis] >= at - GRID_TOLERANCE_PT):
+                box[axis] += size
+                box[axis + 2] += size
+            elif whole is None and box[axis + 2] > at + GRID_TOLERANCE_PT:
+                box[axis + 2] += size
+            cell["bbox"] = tuple(box)
+
+
+def _place_typed_cells(placed: list[tuple[int, dict, list[dict[str, Any]]]]) -> None:
+    """Give rows, columns and cells without a place on the page one of their own.
+
+    A row or column that the user added has no box in the source. It is put
+    between its neighbours, and what follows on the page moves on. Until v2.41
+    such rows and columns were left out of this sheet without a word."""
+    for _index, table, cells in placed:
+        rows = [row if isinstance(row, list) else [] for row in table.get("rows") or []]
+        if table.get("kind") == "ruled_info_box" or not rows or not any("row" in cell for cell in cells):
+            continue
+        headers = list(table.get("headers") or [])
+        width = max([len(headers)] + [len(row) for row in rows])
+        filled = lambda value: bool(str(value if value is not None else "").strip())  # noqa: E731
+        wanted_rows = [index for index, row in enumerate(rows) if any(filled(value) for value in row)]
+        wanted_columns = [column for column in range(width)
+                          if (column < len(headers) and filled(headers[column])) or any(column < len(row) and filled(row[column]) for row in rows)]
+
+        def bands(name: str, axis: int) -> dict[int, tuple[float, float]]:
+            found: dict[int, list[tuple[float, float]]] = {}
+            for cell in cells:
+                if "row" in cell:
+                    found.setdefault(cell[name], []).append((cell["bbox"][axis], cell["bbox"][axis + 2]))
+            # The smallest box of a row or column: a joined cell covers several.
+            return {key: min(items, key=lambda item: item[1] - item[0]) for key, items in found.items()}
+
+        for name, axis, wanted, size in (("row", 1, wanted_rows, 14.0), ("column", 0, wanted_columns, 60.0)):
+            for index in wanted:
+                known = bands(name, axis)
+                if index in known:
+                    continue
+                before = [key for key in known if key < index]
+                after = [key for key in known if key > index]
+                if before:
+                    at = known[max(before)][1]
+                else:
+                    at = known[min(after)][0]
+                # A header cell over the place grows with it; header cells are
+                # placed by column only.
+                def moves(cell: dict[str, Any], limit: int = index, key: str = name) -> bool | None:
+                    if key == "row":
+                        return cell["row"] > limit if "row" in cell else (False if cell["header"] else None)
+                    if int(cell.get("colspan") or 1) > 1 or "column" not in cell:
+                        return None
+                    return cell["column"] > limit
+                _shift(placed, cells, axis, at, size, moves)
+                other = bands("column" if name == "row" else "row", 1 - axis)
+                for key, (low, high) in other.items():
+                    row, column = (index, key) if name == "row" else (key, index)
+                    box = (low, at, high, at + size) if name == "row" else (at, low, at + size, high)
+                    text = rows[row][column] if column < len(rows[row]) else ""
+                    cells.append({"text": text, "bbox": box, "header": False, "row": row, "column": column})
+                if name == "column" and index < len(headers) and filled(headers[index]):
+                    tops = [cell["bbox"] for cell in cells if cell["header"]]
+                    if tops:
+                        cells.append({"text": headers[index], "header": True, "column": index,
+                                      "bbox": (at, min(box[1] for box in tops), at + size, max(box[3] for box in tops))})
+        # A cell typed into an existing row and column.
+        row_bands, column_bands = bands("row", 1), bands("column", 0)
+        have = {(cell["row"], cell["column"]) for cell in cells if "row" in cell}
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                if filled(value) and (row, column) not in have and row in row_bands and column in column_bands:
+                    cells.append({"text": value, "header": False, "row": row, "column": column,
+                                  "bbox": (column_bands[column][0], row_bands[row][0], column_bands[column][1], row_bands[row][1])})
 
 
 # ------------------------------------------------------------ replica sheet ---
@@ -325,6 +420,7 @@ def _write_replica(ws, page: dict[str, Any], conventions: dict[int, dict[int, st
     placed = [(i, t, cells) for i, t, cells in placed if cells]
     if not placed:
         return False
+    _place_typed_cells(placed)
     xs = _cluster([v for _i, _t, cells in placed for c in cells for v in (c["bbox"][0], c["bbox"][2])], GRID_TOLERANCE_PT)
     ys = _cluster([v for _i, _t, cells in placed for c in cells for v in (c["bbox"][1], c["bbox"][3])], GRID_TOLERANCE_PT)
 
@@ -361,6 +457,10 @@ def _write_replica(ws, page: dict[str, Any], conventions: dict[int, dict[int, st
             if longest and ws.column_dimensions[letter].width < longest + 1.5:
                 ws.column_dimensions[letter].width = longest + 1.5
 
+    # Where the texts start. A cell that covers several places is cut before
+    # the next text, so that one is never hidden under it.
+    starts = {(_nearest(ys, cell["bbox"][1]), _nearest(xs, cell["bbox"][0]))
+              for _i, _t, cells in placed for cell in cells if str(cell["text"] or "").strip()}
     for table_index, table, cells in placed:
         convention = conventions.get(table_index, {})
         for cell in cells:
@@ -369,6 +469,10 @@ def _write_replica(ws, page: dict[str, Any], conventions: dict[int, dict[int, st
             r0, r1 = _nearest(ys, y0), _nearest(ys, y1)
             if c1 <= c0 or r1 <= r0:
                 continue
+            if r1 - r0 > 1:
+                r1 = min([r1, *(r for r, c in starts if r0 < r < r1 and c0 <= c < c1)])
+            if c1 - c0 > 1:
+                c1 = min([c1, *(c for r, c in starts if r0 <= r < r1 and c0 < c < c1)])
             row, col = origin_row + r0, origin_col + c0
             target = ws.cell(row=row, column=col)
             if type(target).__name__ == "MergedCell":
@@ -482,8 +586,12 @@ def _source_column_widths(table: dict[str, Any], width: int) -> list[float]:
 
 # ------------------------------------------------------------------- entry ---
 
-def build_layout_workbook(result: dict[str, Any], *, source_name: str = "dokumen") -> bytes:
+def build_layout_workbook(result: dict[str, Any], *, source_name: str = "dokumen", checks: list[dict[str, Any]] | None = None) -> bytes:
     """Return .xlsx bytes for an ``inspect_pdf`` result."""
+    from backend.engine.hitung_xlsx import SHEET_NAME as CHECK_SHEET, add_row_formulas, write_pengecekan
+
+    checks = [check for check in checks or [] if isinstance(check, dict)]
+    spots: list[tuple[Any, dict[str, Any]]] = []
     wb = Workbook()
     wb.remove(wb.active)
     titles: set[str] = set()
@@ -509,7 +617,13 @@ def build_layout_workbook(result: dict[str, Any], *, source_name: str = "dokumen
             role = str(table.get("table_role") or "")
             kind = {"document_info": "Info", "summary": "Ringkasan"}.get(role, "")
             title = _sheet_title(titles, f"Data H{number}-T{table_index + 1} {kind}".strip())
-            _write_data(wb.create_sheet(title), table, conventions[table_index])
+            data_sheet = wb.create_sheet(title)
+            _write_data(data_sheet, table, conventions[table_index])
+            key = str(table.get("hitung_key") or "")[:80]
+            if checks and key:
+                rows = table.get("rows") or []
+                width = max([len(table.get("headers") or [])] + [len(r) for r in rows] + [1])
+                spots.append((data_sheet, {"header_row": 1, "first_row": 2, "width": width, "refs": [[key, i] for i in range(len(rows))]}))
             label = {"document_info": "informasi dokumen", "summary": "ringkasan/total"}.get(role, "tabel data")
             index_rows.append((title, f"Halaman {number}", f"Tabel {table_index + 1} ({label}): {len(table.get('rows') or [])} baris, siap filter/SUM"))
     index = wb.create_sheet("Daftar Isi", 0)
@@ -521,11 +635,22 @@ def build_layout_workbook(result: dict[str, Any], *, source_name: str = "dokumen
         link = index.cell(row=index.max_row, column=1)
         link.hyperlink = f"#'{title}'!A1"
         link.font = Font(color="1F4E99", underline="single")
+    check_sheet = None
+    if checks:
+        check_sheet = wb.create_sheet(_sheet_title(titles, CHECK_SHEET))
+        index.append([check_sheet.title, "🧮 Hitung", f"{len(checks)} cek dengan rumus Excel (Hitungan, Cek, Selisih)"])
+        link = index.cell(row=index.max_row, column=1)
+        link.hyperlink = f"#'{check_sheet.title}'!A1"
+        link.font = Font(color="1F4E99", underline="single")
     index.column_dimensions["A"].width = 32
     index.column_dimensions["B"].width = 14
     index.column_dimensions["C"].width = 62
     index["E1"] = f"Sumber: {source_name}"
     neutralize_formulas(wb)
+    if check_sheet is not None:
+        write_pengecekan(check_sheet, checks, source_name=source_name)
+        for data_sheet, spot in spots:
+            add_row_formulas(data_sheet, spot, checks)
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()

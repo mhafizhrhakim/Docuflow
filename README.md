@@ -17,20 +17,21 @@ Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan 
 | Digital / Scan | Sama seperti Single PDF, tetapi hanya memproses satu jenis halaman. Pilihan "Hanya halaman digital" paling cepat karena tidak memakai OCR. |
 | Multi-document | Beberapa dokumen sekaligus, boleh campuran PDF, Word, dan gambar. Setiap dokumen punya kartu dan progresnya sendiri. |
 | Snip | Mengambil isian tertentu dari banyak dokumen dengan menarik kotak di PDF. *Text snip* mengisi tabel satu baris per dokumen (misalnya nomor invoice, tanggal, total); *Table snip* menyimpan tabel dari kotak pilihan. Kolom bertipe Angka dan Tanggal masuk Excel sebagai angka dan tanggal asli, dan setiap sel diberi catatan asal file dan halamannya. Dokumen bisa diambil dari Single PDF tanpa OCR ulang. |
-| Hitung | Beri label A, B, C pada kolom atau sel, lalu cek perhitungan dokumen: kolom dengan kolom per baris (Qty × Harga = Jumlah), Σ satu kolom (= Subtotal), persen (Subtotal × 11% = PPN), dan rumus yang lebih panjang. Selisih yang bukan pembulatan ditandai, sel yang bukan angka tidak pernah dianggap 0, dan teks atau tanggal bisa dicocokkan (✓ sama, ≈ mirip, ✗ beda). Cek tersimpan bersama dokumen dan diekspor ke sheet Pengecekan dengan rumus Excel asli. Ada di Single PDF, Digital / Scan, dokumen Single PDF yang dibuka dari Riwayat, dan Snip; belum ada di Multi-document. |
+| Hitung | Beri label A, B, C pada kolom atau sel, lalu cek perhitungan dokumen: kolom dengan kolom per baris (Qty × Harga = Jumlah), Σ satu kolom (= Subtotal), jumlah dari satu sel sampai sel lain (tarik, atau klik lalu Shift + klik), persen (Subtotal × 11% = PPN), dan rumus yang lebih panjang. Selisih yang bukan pembulatan ditandai, sel yang bukan angka tidak pernah dianggap 0, dan teks atau tanggal bisa dicocokkan (✓ sama, ≈ mirip, ✗ beda). Tabel yang bersambung ke halaman berikutnya dihitung sebagai satu kolom. Cek tersimpan bersama dokumen dan diekspor ke sheet Pengecekan dengan rumus Excel asli; cek per baris juga mendapat kolom rumus (A × B, Cek, Selisih) di samping tabelnya. Ada di Single PDF, Digital / Scan, dokumen Single PDF yang dibuka dari Riwayat, dan Snip; belum ada di Multi-document. |
 | Riwayat | Hasil 24 jam terakhir bisa dibuka lagi tanpa ekstraksi ulang, termasuk koreksinya. Data riwayat disimpan di browser pengguna. |
-| Deteksi tabel | Tabel bergaris penuh, hanya garis horizontal, zebra, tanpa garis, dan tabel yang hanya punya garis di bawah header. Satu halaman bisa berisi beberapa tabel, dan tabel yang bersambung ke halaman berikutnya dikenali. Tidak ada aturan khusus per vendor atau per file. |
+| Buka file | Lewat tombol **＋ Pilih dokumen**, atau tarik file dari folder lalu lepas di mana saja di halaman DocuFlow, di semua tab. |
+| Deteksi tabel | Tabel bergaris penuh, hanya garis horizontal, zebra, tanpa garis, dan tabel yang hanya punya garis di bawah header. Tabel yang hanya bergaris kolom, tanpa garis antar barang, dipisah per barang, dan deskripsi yang bersambung ke halaman berikutnya dikenali sebagai lanjutan barangnya. Satu halaman bisa berisi beberapa tabel, dan tabel yang bersambung ke halaman berikutnya dikenali. Tidak ada aturan khusus per vendor atau per file. |
 | Header | Header dua atau tiga baris, judul bertingkat ("Quantity" di atas "Order" dan "Deliv."), kolom berjudul simbol seperti "#" atau "%", dan judul di atas angka rata kanan. |
 | Scan | Stempel berwarna dihapus sebelum OCR, halaman miring diluruskan, dan sel kosong yang mencurigakan dibaca ulang dari potongan gambar yang lebih tajam. |
 | Tanda kuning | Baris dan sel yang meragukan ditandai. Ada juga pemeriksaan silang otomatis, misalnya Qty × harga yang tidak sama dengan jumlah, atau kata yang nyasar ke kolom angka. Alasan tiap tanda muncul saat kursor diarahkan ke sel. |
 | Koreksi | Klik dua kali sel atau header untuk mengubahnya. Koreksi ikut ke ekspor dan riwayat. Nama tabel juga bisa diganti. |
-| Ubah struktur tabel | Klik kanan sel (atau tombol ⋯ di pojok sel) untuk menyisipkan dan menghapus baris atau kolom, menjadikan baris sebagai header, memisah isi satu kolom menjadi dua, menggabung kolom, menggeser sel yang meleset, serta memisah atau menggabung baris. Sel yang diubah diberi segitiga biru, dan setiap perubahan bisa diurungkan (Ctrl+Z) atau dikembalikan ke hasil asli. |
+| Ubah struktur tabel | Klik kanan sel (atau tombol ⋯ di pojok sel) untuk menyisipkan dan menghapus baris atau kolom, menjadikan baris sebagai header, memisah isi satu kolom menjadi dua, menggabung kolom, menggeser sel yang meleset, serta memisah atau menggabung baris. Beberapa sel yang dipilih dengan menarik mouse bisa digabungkan jadi satu tanpa ada isi yang hilang. *Atur garis* menampilkan garis tabel di atas PDF untuk digeser, ditambah, atau dihapus, termasuk batas header dan header bertingkat. Sel yang diubah diberi segitiga biru, dan setiap perubahan bisa diurungkan (Ctrl+Z) atau dikembalikan ke hasil asli. |
 | Pilih area tabel | Untuk tabel yang tidak terdeteksi atau terbaca berantakan: tarik kotak di sekeliling tabel pada pratinjau, atur garis kolom, lalu klik Ambil tabel. Tabel disusun dari teks yang sudah dibaca (OCR atau teks PDF), jadi tidak ada OCR ulang. Sel yang dibaca OCR dengan yakin rendah tetap ditandai kuning. |
 | Ambil ulang tabel | Untuk tabel yang terdeteksi tapi kolomnya salah: klik kanan → *Ambil ulang tabel ini dari PDF*. Kotak dan garis kolom langsung terpasang dari tabel lama, dan hasilnya mengganti tabel itu di tempat yang sama (bukan menambah), jadi tidak ada data dobel. Kotak dari toolbar yang menimpa tabel lama juga menawarkan Ganti atau Tambah. Penggantian bisa diurungkan. |
 | Saran | Kata yang kemungkinan salah baca OCR, dicari dari teks yang berulang di dokumen yang sama. Contoh: satu baris "Ordered trom catalog" di antara puluhan baris "Ordered from catalog". Angka tidak pernah disarankan, dan tidak ada yang berubah sebelum pengguna memilih Ganti. |
 | Kolom Paraf / TTD | Sel berisi ✓ kalau ada coretan paraf atau tanda tangan, kosong kalau tidak ada. Pada scan yang sedikit miring, posisi baris mengikuti garis tabel. |
 | Baris bernomor | Baris yang hanya berisi nomor (misalnya hari libur berarsir di formulir lembur) tetap menjadi baris sendiri, dan nomor baris tidak pernah ditumpuk dalam satu sel. |
-| Ekspor | Per halaman (CSV, atau Excel yang mirip dokumen ditambah sheet data), semua halaman (Excel satu sheet per halaman dengan Daftar Isi, atau CSV per halaman dalam ZIP), gabungan Multi-document (satu sheet per dokumen), dan hasil Snip (sheet Text snip ditambah satu sheet per Table snip). Kalau ada cek Hitung, Excel-nya mendapat sheet Pengecekan. |
+| Ekspor | Per halaman (CSV, atau Excel yang mirip dokumen ditambah sheet data), semua halaman (Excel satu sheet per halaman dengan Daftar Isi, atau CSV per halaman dalam ZIP), gabungan Multi-document (satu sheet per dokumen), dan hasil Snip (sheet Text snip ditambah satu sheet per Table snip). Kalau ada cek Hitung, Excel-nya mendapat sheet Pengecekan dan kolom rumus di samping tabel (bisa dimatikan dengan centang *Sertakan hasil Hitung*). |
 | Pratinjau | Zoom 25–800% dengan Ctrl + scroll atau cubit touchpad, geser dengan menarik, dan tombol keyboard seperti di Adobe Acrobat. Klik baris tabel untuk melihat asalnya di PDF. Tombol ⤢ Perbesar membuka tabel dan halaman PDF-nya berdampingan. |
 | Pesan halaman | Halaman scan kosong, halaman yang terputar 90°, PDF rusak atau terpotong, PDF berpassword, dan gambar yang terlalu besar diberi pesan yang menjelaskan apa yang harus dilakukan. |
 
@@ -211,6 +212,13 @@ Aturan saat mengubah mesin ekstraksi:
    python tools/header_audit/audit.py --detail
    ```
 
+   Jalankan juga audit barang (47 tata letak fiktif tanpa garis antar barang). Pakai juga satu set baru dengan `--seed` lain, supaya yang diukur bukan hanya dokumen yang sudah pernah dilihat.
+
+   ```powershell
+   python tools/item_audit/make_items.py
+   python tools/item_audit/audit.py
+   ```
+
 6. Untuk kasus dari dokumen asli, rekam hasil OCR-nya dengan `python tools/diagnostics/ocr_dump.py "file.pdf"`, lalu putar ulang dengan `ocr_replay.py`. Rekaman berisi isi dokumen, jadi jangan dimasukkan ke repo.
 7. Tulis perubahan dan alasannya di `docs/DECISIONS.md`.
 
@@ -219,7 +227,9 @@ Aturan saat mengubah mesin ekstraksi:
 - Tulisan tangan tidak dibaca. Di kolom Paraf/TTD, aplikasi hanya menandai ada atau tidaknya coretan.
 - Angka yang tertutup stempel atau coretan bisa tidak terbaca. Biasanya sel seperti itu ditandai kuning.
 - Tabel tanpa garis yang barisnya diawali teks biasa (bukan nomor atau kode) hanya terdeteksi kalau header-nya bergaris bawah atau berwarna latar. Kalau header-nya juga polos, tabel itu tidak bisa dibedakan dari teks biasa yang kebetulan sejajar.
-- Tabel tanpa garis kolom yang di-scan miring 2–3° bisa tergabung kolomnya tanpa tanda kuning. Kertas sebaiknya diletakkan lurus (miring paling banyak 1°). Tabel bergaris hampir tidak terpengaruh.
+- Tabel tanpa garis kolom yang di-scan miring 2–3° masih bisa salah di sebagian selnya, dan tidak semuanya bertanda kuning. Kertas sebaiknya diletakkan lurus (miring paling banyak 1°). Tabel bergaris hampir tidak terpengaruh.
+- Angka pendek seperti "1" di scan kadang tidak terbaca atau menempel ke angka lain. Biasanya sel itu ditandai kuning.
+- Judul kelompok (misalnya "DECK STORES") yang tercetak di baris paling bawah halaman bisa terbaca sebagai baris terakhir deskripsi barang di atasnya, dan sisa deskripsi yang hanya satu baris di awal halaman bisa menjadi baris sendiri.
 - Scan yang buram atau miring parah bisa menghasilkan salah ketik OCR. Spasi yang hilang di dalam kata ("HAMBURGERBUN") hanya dipulihkan kalau celahnya terlihat di gambar dan semua potongannya ada di kamus. Nama merek dan kata yang tidak dikenal dibiarkan apa adanya.
 - Tabel yang bersambung ke beberapa halaman diekspor sebagai satu tabel dengan satu header. Di layar, setiap halaman tetap menampilkan bagiannya sendiri supaya mudah dicocokkan dengan PDF.
 - Halaman scan yang terputar 90° tidak diputar otomatis. Aplikasi menandainya "Halaman terputar"; putar halaman itu di PDF lalu unggah ulang.

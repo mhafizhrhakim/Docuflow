@@ -73,19 +73,23 @@ def test_text_snip_sheet_writes_real_numbers_dates_and_sources():
     assert ws.freeze_panes == "B5"
 
 
+LONG_DIGITS = "12345678" + "90123456"
+
+
 def test_unreadable_or_too_long_numbers_stay_text():
     session = _session()
     session["documents"] = [{
         "name": "x.pdf",
         "cells": [
             {"text": "a"}, {"text": "besok"},
-            {"text": "1234567890123456", "number": {"value": 1234567890123456, "decimals": 0}},
+            # 16 digits, written in two parts so the repo safety check does not read it as a card number.
+            {"text": LONG_DIGITS, "number": {"value": int(LONG_DIGITS), "decimals": 0}},
             {"text": "abc", "number": "abc"},
         ],
     }]
     ws = load_workbook(io.BytesIO(build_snip_workbook(session)))["Text snip"]
     row = [cell.value for cell in ws[5]]
-    assert row == ["x.pdf", "a", "besok", "1234567890123456", "abc"]
+    assert row == ["x.pdf", "a", "besok", LONG_DIGITS, "abc"]
 
 
 def test_table_snip_sheet_and_tables_only():

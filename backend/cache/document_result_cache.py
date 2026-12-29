@@ -20,7 +20,7 @@ from typing import Any
 from backend.config.config import settings
 from backend.runtime.system_resources import adaptive_cache_budget_bytes
 
-_CACHE_VERSION = 45  # v2.39: ocr_words carry OCR confidence
+_CACHE_VERSION = 46  # v2.42: items of grids without row rules; 45: v2.39 ocr_words carry OCR confidence
 _CACHE_PREFIX = "docuflow-result-"
 _MAX_COMPRESSED_ENTRY_BYTES = 64 * 1024 * 1024
 _MAX_UNCOMPRESSED_ENTRY_BYTES = 256 * 1024 * 1024

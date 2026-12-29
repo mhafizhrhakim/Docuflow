@@ -226,6 +226,34 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
       if (!session.field(ref.field)) return null;
       return { items: session.state.docs.map((entry) => this.readCell({ field: ref.field, doc: entry.key })) };
     },
+    /** v2.42: a block of cells, documents below and columns next to each other. */
+    rangeBetween(a, b) {
+      const between = (list, from, to) => {
+        const ends = [list.indexOf(from), list.indexOf(to)].sort((x, y) => x - y);
+        return ends[0] < 0 ? null : ends.map((index) => list[index]);
+      };
+      const docs = between(session.state.docs.map((entry) => entry.key), a.doc, b.doc);
+      const fields = between(session.state.fields.map((field) => field.id), a.field, b.field);
+      return docs && fields ? [{ kind: "range", source: "snip", doc: docs[0], docEnd: docs[1], field: fields[0], fieldEnd: fields[1] }] : null;
+    },
+    rangeCells(ref) {
+      const slice = (list, from, to) => {
+        const ends = [list.indexOf(from), list.indexOf(to)];
+        return ends.some((index) => index < 0) ? [] : list.slice(Math.min(...ends), Math.max(...ends) + 1);
+      };
+      const fields = slice(session.state.fields.map((field) => field.id), ref.field, ref.fieldEnd);
+      return slice(session.state.docs.map((entry) => entry.key), ref.doc, ref.docEnd)
+        .flatMap((doc) => fields.map((field) => ({ kind: "cell", source: "snip", field, doc })));
+    },
+    readRange(ref) {
+      const cells = this.rangeCells(ref);
+      return cells.length ? { items: cells.map((cell) => this.readCell(cell)).filter(Boolean) } : null;
+    },
+    describeRange([ref]) {
+      const names = [ref.field, ref.fieldEnd].map((id) => session.field(id)?.name ?? "?");
+      const docs = [ref.doc, ref.docEnd].map((key) => session.doc(key)?.name ?? "?");
+      return `Kolom ${ref.field === ref.fieldEnd ? names[0] : names.join("–")} · ${ref.doc === ref.docEnd ? docs[0] : docs.join(" sampai ")}`;
+    },
     describe(ref) {
       const field = session.field(ref.field);
       if (ref.kind === "column") return `Kolom ${field?.name ?? "?"} · Text snip`;
@@ -235,6 +263,7 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
     },
     kindOf: (ref) => session.field(ref.field)?.kind ?? null,
     cellsFor(ref) {
+      if (ref.kind === "range") return this.rangeCells(ref).flatMap((cell) => this.cellsFor(cell));
       const field = CSS.escape(ref.field);
       if (ref.kind === "column") return [...textPanel.querySelectorAll(`td.snip-cell[data-field="${field}"]`)];
       return [...textPanel.querySelectorAll(`td.snip-cell[data-field="${field}"][data-doc="${CSS.escape(ref.doc)}"]`)];
@@ -261,8 +290,18 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
     describe: (ref) => pick(ref).describe(ref),
     kindOf: (ref) => pick(ref).kindOf(ref),
     cellsFor: (ref) => pick(ref).cellsFor(ref),
+    rangeBetween: (a, b) => (a?.source === b?.source ? pick(a).rangeBetween(a, b) : null),
+    readRange: (ref) => pick(ref).readRange(ref),
+    tidyRanges: (refs) => (refs.every((ref) => ref?.source === "table") ? snipTables.tidyRanges(refs) : refs),
+    describeRange: (refs) => (refs.every((ref) => ref?.source === "table") ? snipTables.describeRange(refs)
+      : refs.map((ref) => pick(ref).describeRange([ref])).join(" + ")),
     headerFor: (ref) => pick(ref).headerFor(ref),
     rowFor: (ref) => pick(ref).rowFor(ref),
+    // v2.42: a column label can join the same column of several Table snips.
+    describeColumns: (refs) => (refs.every((ref) => ref?.source === "table") ? snipTables.describeColumns(refs) : textSource.describe(refs[0])),
+    orderOf: (ref) => pick(ref).orderOf?.(ref) ?? [0, 0],
+    headerOf: (ref) => pick(ref).headerOf?.(ref) ?? "",
+    pageOf: (ref) => pick(ref).pageOf?.(ref) ?? null,
     setMarks(marks) {
       hitungMarks = marks;
       refreshMarks();

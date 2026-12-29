@@ -105,3 +105,26 @@ def numbering_continues(previous: int | None, value: int | None, following: int 
     if following is None:
         return True
     return following > value or next_in_sequence(value, following) or (value >= 28 and following <= 4)
+
+
+def numbers_covered(inner: dict[str, Any], outer: dict[str, Any]) -> float:
+    """Share of the numbers in ``inner``'s cells that ``outer`` holds as well."""
+    def numbers(table: dict[str, Any]) -> list[str]:
+        texts = [str(value or "") for row in table.get("rows") or [] for value in row or []]
+        texts += [
+            str(context.get("text") or "") for context in table.get("context_rows") or [] if isinstance(context, dict)
+        ]
+        return re.findall(r"\d+(?:[.,]\d+)*", " ".join(texts))
+
+    wanted = numbers(inner)
+    if not wanted:
+        return 1.0
+    available: dict[str, int] = {}
+    for value in numbers(outer):
+        available[value] = available.get(value, 0) + 1
+    hits = 0
+    for value in wanted:
+        if available.get(value, 0) > 0:
+            available[value] -= 1
+            hits += 1
+    return hits / len(wanted)

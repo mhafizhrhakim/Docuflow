@@ -1,6 +1,7 @@
 
 import * as pdfjsLib from "pdfjs-dist";
 import PdfWorker from "pdfjs-dist/build/pdf.worker.mjs?worker";
+import { createLineReader } from "./printed-lines.js";
 
 // v2.34 zoom range: 25%–800% of "fit width" (100%).
 export const MIN_ZOOM = 0.25;
@@ -75,6 +76,8 @@ export function createPdfViewer({
   markLayer.hidden = true;
   container.append(markLayer);
   let marks = [];
+  // v2.43 "Atur garis": a layer that another module draws on.
+  const overlays = new Set();
 
   function placeHighlightOverlay() {
     highlightCanvas.style.width = canvas.style.width || "0px";
@@ -89,6 +92,16 @@ export function createPdfViewer({
     markLayer.style.height = areaLayer.style.height;
     markLayer.style.left = areaLayer.style.left;
     markLayer.style.top = areaLayer.style.top;
+    overlays.forEach(({ element }) => {
+      ["width", "height", "left", "top"].forEach((side) => { element.style[side] = areaLayer.style[side]; });
+    });
+  }
+
+  function drawOverlays() {
+    overlays.forEach((overlay) => {
+      overlay.element.hidden = !lastViewport || canvas.hidden || overlay.pageNumber !== currentPage;
+      if (!overlay.element.hidden) overlay.draw();
+    });
   }
 
   function drawSourceHighlight() {
@@ -261,6 +274,8 @@ export function createPdfViewer({
       drawSourceHighlight();
       drawArea();
       drawMarks();
+      placeHighlightOverlay();
+      drawOverlays();
 
       notifyPageChange();
       notifyZoomChange();
@@ -684,8 +699,8 @@ export function createPdfViewer({
     return [px, lastPageHeight - py];
   }
 
-  function eventToPage(event) {
-    const box = areaLayer.getBoundingClientRect();
+  function eventToPage(event, layer = areaLayer) {
+    const box = layer.getBoundingClientRect();
     const fx = Math.max(0, Math.min(1, (event.clientX - box.left) / Math.max(1, box.width)));
     const fy = Math.max(0, Math.min(1, (event.clientY - box.top) / Math.max(1, box.height)));
     return fractionToPage(fx, fy);
@@ -726,7 +741,7 @@ export function createPdfViewer({
     if (area?.anyPage && !area.bbox) area.pageNumber = currentPage;
     const visible = Boolean(area && lastViewport && area.pageNumber === currentPage && !canvas.hidden);
     areaLayer.hidden = !visible;
-    container.classList.toggle("is-area-mode", Boolean(area));
+    container.classList.toggle("is-area-mode", Boolean(area) || overlays.size > 0);
     if (!visible) return;
     placeHighlightOverlay();
     if (!area.bbox) {
@@ -987,8 +1002,12 @@ export function createPdfViewer({
 
   /** Bring the box into view without changing the zoom. */
   function revealArea() {
-    if (!area?.bbox || !lastViewport || area.pageNumber !== currentPage) return;
-    const [x0, y0, x1, y1] = area.bbox;
+    if (area?.bbox && area.pageNumber === currentPage) revealBox(area.bbox);
+  }
+
+  function revealBox(bbox) {
+    if (!lastViewport) return;
+    const [x0, y0, x1, y1] = bbox;
     const rect = lastViewport.convertToViewportRectangle([x0, lastPageHeight - y1, x1, lastPageHeight - y0]);
     const stretch = renderedZoom ? zoomLevel / renderedZoom : 1;
     const left = canvas.offsetLeft + Math.min(rect[0], rect[2]) * stretch;
@@ -1027,7 +1046,68 @@ export function createPdfViewer({
     area = null;
     areaLayer.replaceChildren();
     areaLayer.hidden = true;
-    container.classList.remove("is-area-mode");
+    container.classList.toggle("is-area-mode", overlays.size > 0);
+  }
+
+  /**
+   * v2.43: a layer over the page shown now, for a module that draws and
+   * handles its own elements. ``draw`` runs again whenever the page was drawn;
+   * positions are 0..1 on the page, so zooming needs nothing else.
+   */
+  function openOverlay(className, draw) {
+    if (!pdfDocument) return null;
+    const element = document.createElement("div");
+    element.className = className;
+    container.append(element);
+    const overlay = { element, draw, pageNumber: currentPage };
+    overlays.add(overlay);
+    container.classList.add("is-area-mode");
+    placeHighlightOverlay();
+    return {
+      element,
+      toPage: (event) => eventToPage(event, element),
+      toFraction: pageToFraction,
+      pageSize: () => [lastPageWidth, lastPageHeight],
+      pointsPerPixel: () => {
+        const box = element.getBoundingClientRect();
+        return box.width > 0 && lastPageWidth > 0 ? lastPageWidth / box.width : 1;
+      },
+      reveal: revealBox,
+      close() {
+        overlays.delete(overlay);
+        element.remove();
+        if (!area && !overlays.size) container.classList.remove("is-area-mode");
+      },
+    };
+  }
+
+  /**
+   * v2.43: which straight lines are printed on a page, read from its picture,
+   * so it works for scans as well. The result answers printed(kind, at, from,
+   * to): is there a line near ``at`` ("v": x, "h": y) all the way between
+   * ``from`` and ``to``? All in page points.
+   */
+  async function readPrintedLines(pageNumber = currentPage) {
+    if (!pdfDocument) return null;
+    const page = await pdfDocument.getPage(pageNumber);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(2, 3000 / Math.max(base.width, base.height));
+    const viewport = page.getViewport({ scale });
+    const picture = document.createElement("canvas");
+    picture.width = Math.ceil(viewport.width);
+    picture.height = Math.ceil(viewport.height);
+    const context = picture.getContext("2d", { willReadFrequently: true });
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, picture.width, picture.height);
+    await page.render({ canvasContext: context, viewport }).promise;
+    const { width, height, data } = context.getImageData(0, 0, picture.width, picture.height);
+    const light = new Uint8Array(width * height);
+    for (let index = 0; index < light.length; index += 1) {
+      light[index] = (data[index * 4] * 77 + data[index * 4 + 1] * 150 + data[index * 4 + 2] * 29) >> 8;
+    }
+    picture.width = 0;
+    picture.height = 0;
+    return createLineReader({ width, height, light, scale });
   }
 
   /**
@@ -1137,6 +1217,8 @@ export function createPdfViewer({
     getAreaSelection: areaSnapshot,
     isAreaSelecting: () => Boolean(area),
     getPageTextWords,
+    openOverlay,
+    readPrintedLines,
     goPrevious,
     goNext,
     goFirst,

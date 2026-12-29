@@ -682,8 +682,8 @@ def _candidate_header_records(lines: list[dict[str, Any]], page_width: float, *,
 def _split_stacked_header_run_by_columns(run: dict[str, Any], column_starts: list[float]):
     return _ocr_geometry_services()['_split_stacked_header_run_by_columns'](run=run, column_starts=column_starts)
 
-def _merge_stacked_header_labels(header: dict[str, Any], lines: list[dict[str, Any]], *, page_width: float, ocr_page: bool=False):
-    return _ocr_geometry_services()['_merge_stacked_header_labels'](header=header, lines=lines, page_width=page_width, ocr_page=ocr_page)
+def _merge_stacked_header_labels(header: dict[str, Any], lines: list[dict[str, Any]], *, page_width: float, ocr_page: bool=False, ruled_off: Any=None):
+    return _ocr_geometry_services()['_merge_stacked_header_labels'](header=header, lines=lines, page_width=page_width, ocr_page=ocr_page, ruled_off=ruled_off)
 
 def _line_column_cells(line: dict[str, Any], column_starts: list[float], column_count: int, column_boundaries: list[float] | None=None):
     return _ocr_geometry_services()['_line_column_cells'](line=line, column_starts=column_starts, column_count=column_count, column_boundaries=column_boundaries)

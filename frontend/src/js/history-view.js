@@ -7,6 +7,8 @@
  */
 import { deleteDocumentCache } from "./api.js";
 import { buildExportBook, downloadExportBook } from "./extraction-table.js";
+import { createHitungPanel } from "./hitung-panel.js";
+import { continuedTables, findInPages, tableSource } from "./hitung-sources.js";
 import { formatRemaining, getHistoryStore } from "./history-store.js";
 import { createDocumentCard } from "./multi-document.js";
 
@@ -82,10 +84,31 @@ export function createHistoryWorkflow({ root, countBadge, onDocumentInfo = () =>
     }
   }
 
+  /** v2.42: the saved 🧮 Hitung checks of an entry, computed without opening it. */
+  function savedChecks(result) {
+    if (!Array.isArray(result?.hitung?.checks) || !result.hitung.checks.length) return [];
+    const pages = result.pages ?? [];
+    const source = tableSource({
+      find: (key) => findInPages(pages, key),
+      siblings: (key) => continuedTables(pages, key),
+      scopes: () => [],
+    });
+    try {
+      return createHitungPanel({ ...source, scopes: () => [], load: () => result.hitung, save: () => {} }).exportChecks();
+    } catch (error) {
+      console.warn("Hasil Hitung tidak dapat disertakan:", error);
+      return [];
+    }
+  }
+
   async function exportEntry(meta, format) {
     const opened = await store.open(meta.id);
     if (!opened) throw new Error("Dokumen ini sudah tidak ada di riwayat.");
     const book = buildExportBook({ mode: "pages", documents: [{ name: meta.name, pages: opened.result.pages ?? [] }] });
+    if (format === "xlsx") {
+      const checks = savedChecks(opened.result);
+      if (checks.length) book.checks = checks;
+    }
     return downloadExportBook({
       book,
       format,

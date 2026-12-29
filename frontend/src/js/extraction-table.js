@@ -583,6 +583,12 @@ function sourceBoxArray(value) {
   return parts;
 }
 
+/** Whether a table has any row or cell with a place on the page. */
+export function hasPlace(tableData) {
+  const boxes = [tableData?.row_source_bboxes, ...(Array.isArray(tableData?.cell_source_bboxes) ? tableData.cell_source_bboxes : [])];
+  return boxes.some((list) => Array.isArray(list) && list.some((box) => sourceBoxArray(box)));
+}
+
 /** Where a table cell came from: the cell's own box, else its row's box. */
 export function sourceBoxForCell(tableData, rowIndex, columnIndex) {
   const cellRows = Array.isArray(tableData?.cell_source_bboxes) ? tableData.cell_source_bboxes : [];
@@ -753,7 +759,9 @@ export function getTableContextRows(tableData, columnCount) {
   // Row-linked item attributes are merged into their parent data cell by
   // getTableDisplayRows. Post-table and unclassified page text is deliberately
   // not rendered as a table row.
-  const allowedContextTypes = new Set(["section_context", "possible_section_heading", "parent_item_heading"]);
+  const allowedContextTypes = new Set([
+    "section_context", "possible_section_heading", "parent_item_heading", "previous_page_continuation",
+  ]);
   const items = sourceRows.map((item) => ({
     text: String(item?.text ?? "").trim(),
     source_bbox: item?.source_bbox,
@@ -761,6 +769,7 @@ export function getTableContextRows(tableData, columnCount) {
     type: String(item?.type ?? ""),
     row_index: item?.row_index,
     review_required: item?.review_required === true,
+    continues: item?.type === "previous_page_continuation" ? { page: Number(item?.continues?.page_number) || null } : null,
   })).filter((item) => item.text
     && allowedContextTypes.has(item.type)
     && (item.row_index === undefined || item.row_index === null || !Number.isInteger(Number(item.row_index))));
@@ -804,9 +813,12 @@ export function getTableContextRows(tableData, columnCount) {
     Object.defineProperty(row, "__beforeRow", { value: contextRowPosition(tableData, item.source_bbox), enumerable: false });
     // A banner printed across the table ("Equipment Section ...") is shown
     // across the table too, never squeezed into the first narrow column.
-    const column = spansMostOfTable(tableData, item.source_bbox) || startsInFirstColumn(tableData, item.source_bbox)
-      ? null : inferContextColumnIndex(tableData, item, count);
+    const known = item.continues && Number.isInteger(item.column_index) && item.column_index >= 0 && item.column_index < count;
+    const column = known ? item.column_index
+      : spansMostOfTable(tableData, item.source_bbox) || startsInFirstColumn(tableData, item.source_bbox)
+        ? null : inferContextColumnIndex(tableData, item, count);
     if (item.review_required) Object.defineProperty(row, "__review", { value: true, enumerable: false });
+    if (item.continues) Object.defineProperty(row, "__continues", { value: item.continues, enumerable: false });
     if (column === null) {
       // If geometry and content cannot identify a safe column, display the
       // context as a full-width row instead of overflowing a narrow first cell.
@@ -1113,6 +1125,13 @@ function renderDetectedTable(tableData, index, options = {}) {
   renameButton.textContent = "✎";
   renameButton.title = "Ubah nama tabel";
   renameButton.setAttribute("aria-label", `Ubah nama tabel ${index + 1}`);
+  // v2.43: only where the view can show lines, and the table has a place there.
+  const arrangeButton = document.createElement("button");
+  arrangeButton.type = "button";
+  arrangeButton.className = "table-edit-button table-lines-button";
+  arrangeButton.textContent = "▦ Atur garis";
+  arrangeButton.title = "Geser, tambah, atau hapus garis kolom dan baris langsung di PDF";
+  arrangeButton.hidden = typeof options.onArrangeTable !== "function" || !hasPlace(tableData);
   const paintTitle = () => {
     const current = getTableTitle(tableData);
     const [sourceLabel, sourceHint] = describeTableTitleSource(current);
@@ -1133,7 +1152,7 @@ function renderDetectedTable(tableData, index, options = {}) {
         });
       },
     });
-    title.replaceChildren(titleText, titleSource, ...chrome, renameButton);
+    title.replaceChildren(titleText, titleSource, ...chrome, ...(arrangeButton.hidden ? [] : [arrangeButton]), renameButton);
   };
   // A typed cell is recorded like a structural edit: undoable, marked with a
   // corner triangle and counted in the title.
@@ -1155,6 +1174,7 @@ function renderDetectedTable(tableData, index, options = {}) {
   const markHeaderCell = (cell, row, column) => {
     if (headerMarks[row]?.[column]) cell.classList.add("cell-manual-edit");
   };
+  arrangeButton.addEventListener("click", () => { void options.onArrangeTable(tableData); });
   renameButton.addEventListener("click", () => {
     const current = getTableTitle(tableData);
     const input = document.createElement("input");
@@ -1477,7 +1497,20 @@ function renderDetectedTable(tableData, index, options = {}) {
       cell.classList.add("table-context-full-width");
       row.append(cell);
     } else {
-      values.forEach((value) => row.append(makeCell(value)));
+      values.forEach((value) => {
+        const cell = makeCell(value);
+        if (value && values.__continues) {
+          // v2.42: the end of the last item of the previous page.
+          const page = values.__continues.page;
+          row.classList.add("table-continues-row");
+          row.title = `Baris ini lanjutan dari barang terakhir${page ? ` di halaman ${page}` : " di halaman sebelumnya"}. Di Ekspor dokumen teksnya disambung ke barang itu.`;
+          const note = document.createElement("span");
+          note.className = "table-continues-note";
+          note.textContent = `↑ lanjutan barang terakhir${page ? ` hal. ${page}` : ""}`;
+          cell.prepend?.(note);
+        }
+        row.append(cell);
+      });
     }
     tbody.append(row);
   };
@@ -1501,6 +1534,11 @@ function renderDetectedTable(tableData, index, options = {}) {
       }
       if (Array.isArray(rowSourceBboxes[rowIndex])) row.dataset.sourceBbox = rowSourceBboxes[rowIndex].join(",");
       row.dataset.rowIndex = String(rowIndex);
+      if (rowIndex === 0 && tableData.continues_previous_row) {
+        const page = Number(tableData.continues_previous_row?.page_number) || null;
+        row.classList.add("table-continues-row");
+        row.title = `Halaman ini hanya berisi lanjutan barang terakhir${page ? ` di halaman ${page}` : ""}. Di Ekspor dokumen teksnya disambung ke barang itu.`;
+      }
       const selectCell = document.createElement("td");
       selectCell.className = "table-selection-column";
       const rowCheckbox = document.createElement("input");
@@ -1568,7 +1606,7 @@ function renderDetectedTable(tableData, index, options = {}) {
     const totalColumn = columnCount <= 1
       ? 0
       : detectedTotalColumn > 0 ? detectedTotalColumn : columnCount - 1;
-    financialSummaries.forEach((summary) => {
+    financialSummaries.forEach((summary, summaryIndex) => {
       const summaryRow = document.createElement("tr");
       summaryRow.className = "table-financial-summary-row";
       const selector = document.createElement("td");
@@ -1584,6 +1622,8 @@ function renderDetectedTable(tableData, index, options = {}) {
       if (columnCount > 1) {
         const valueCell = document.createElement("td");
         valueCell.className = "table-financial-summary-value is-numeric";
+        // v2.42: Hitung can match a sum with this printed total.
+        valueCell.dataset.summaryIndex = String(summaryIndex);
         valueCell.textContent = String(summary.value ?? "");
         summaryRow.append(valueCell);
       }
@@ -1960,6 +2000,7 @@ export function renderDetectedTables({
   onTablesChanged = null,
   emptyAction = null,
   onRetakeTable = null,
+  onArrangeTable = null,
 } = {}) {
   if (!container) return;
   const safeTables = Array.isArray(tables) ? tables : [];
@@ -1975,6 +2016,7 @@ export function renderDetectedTables({
     notify: notifyTableEdited,
     getTables: () => safeTables,
     retake: typeof onRetakeTable === "function" ? onRetakeTable : null,
+    arrange: typeof onArrangeTable === "function" ? onArrangeTable : null,
   });
 
   // Do not turn free-form metadata, document summaries, or form-like document
@@ -2002,6 +2044,7 @@ export function renderDetectedTables({
       selectionState,
       suggestions,
       onLocateSource,
+      onArrangeTable,
       rerender,
       container,
     }));
@@ -2081,6 +2124,7 @@ function compareSourcePosition(left, right) {
 
 function tableExportBlocks(
   tables, sourceName, pageNumber, extraColumns = [], extraValues = () => [], includeSourceColumns = true,
+  { joinPrevious = false } = {},
 ) {
   return (Array.isArray(tables) ? tables : [])
     .filter((table) => isSourceDataTable(table) && Array.isArray(table?.rows))
@@ -2116,7 +2160,11 @@ function tableExportBlocks(
         ...sourceRows.map((row) => row.length),
       );
       const rows = getTableDisplayRows(table, width);
-      const contextRows = getTableContextRows(table, width);
+      const allContextRows = getTableContextRows(table, width);
+      // Lines that finish the last item of the previous page (v2.42): joined
+      // to that item when the whole continued table is written as one.
+      const continuation = joinPrevious ? allContextRows.filter((row) => row.__continues) : [];
+      const contextRows = joinPrevious ? allContextRows.filter((row) => !row.__continues) : allContextRows;
       const headers = Array.from({ length: width }, (_, column) => {
         if (isDocumentForm) return "";
         const flat = String(table.headers?.[column] ?? "").trim();
@@ -2188,8 +2236,22 @@ function tableExportBlocks(
         ]),
         continuationCells,
         multilineCells: table.multiline_cells === true,
+        // v2.42: block row of each table row (for the Hitung formula columns).
+        dataRows: dataRowPosition,
+        continuation,
       };
     });
+}
+
+/** [table key, table row] for each block row that is a table row (v2.42, 🧮 Hitung). */
+function hitungRowRefs(table, block) {
+  const key = table?.hitung_key;
+  if (!key || !block) return null;
+  const refs = Array(block.rows.length).fill(null);
+  (block.dataRows ?? []).forEach((position, row) => {
+    if (Number.isInteger(position) && position < refs.length) refs[position] = [key, row];
+  });
+  return refs.some(Boolean) ? refs : null;
 }
 
 // v2.32: a value read from a document that starts like a spreadsheet formula
@@ -2675,7 +2737,7 @@ function triggerBlobDownload(blob, filename) {
  * in-browser workbook if the server export is unavailable.
  * Resolves to "layout" or "fallback".
  */
-export async function downloadLayoutXlsx({ tables, sourceName, pageNumber, filename, infoBoxes = [] } = {}) {
+export async function downloadLayoutXlsx({ tables, sourceName, pageNumber, filename, infoBoxes = [], checks = [] } = {}) {
   const sourceTables = (Array.isArray(tables) ? tables : []).filter((table) => isSourceDataTable(table));
   if (sourceTables.length === 0) throw new Error("Tidak ada tabel untuk diunduh.");
   const name = filename || `${(sourceName || "docuflow").replace(/\.(pdf|docx|png|jpe?g)$/i, "")}.xlsx`;
@@ -2685,6 +2747,7 @@ export async function downloadLayoutXlsx({ tables, sourceName, pageNumber, filen
       sourceName,
       filename: name,
       pages: [{ page_number: Number(pageNumber) || 1, tables: sourceTables, document_info_boxes: infoBoxes }],
+      checks,
     });
     triggerBlobDownload(blob, name);
     return "layout";
@@ -2773,6 +2836,7 @@ function exportBlock(table, index, pageNumber, sourceName, { withPage = false } 
     table_number: index + 1,
     header: block.header.map((value) => String(value ?? "")),
     rows: block.rows.map((row) => (Array.isArray(row) ? row : []).map((value) => String(value ?? ""))),
+    ...(hitungRowRefs(table, block) ? { row_refs: hitungRowRefs(table, block) } : {}),
   };
 }
 
@@ -2808,13 +2872,44 @@ function continuedExportBlock(members, index, sourceName, { withPage = false } =
   if (!first) return null;
   const width = first.header.length;
   const rows = [...first.rows];
+  const refs = [...(first.row_refs ?? Array(first.rows.length).fill(null))];
+  const [firstBlock] = tableExportBlocks([members[0].table], sourceName, members[0].pageNumber, [], () => [], false);
+  let lastItem = Math.max(-1, ...(firstBlock?.dataRows ?? []).filter(Number.isInteger));
+  // The end of a description printed on the next page goes to its own item.
+  const finishLastItem = (values) => {
+    if (lastItem < 0) return false;
+    rows[lastItem] = rows[lastItem].slice();
+    values.forEach((value, column) => {
+      const text = String(value ?? "").trim();
+      if (text && column < width) rows[lastItem][column] = [rows[lastItem][column], text].filter(Boolean).join(" ");
+    });
+    return true;
+  };
   for (const member of members.slice(1)) {
-    const [block] = tableExportBlocks([member.table], sourceName, member.pageNumber, [], () => [], false);
-    for (const row of block?.rows ?? []) {
-      const values = (Array.isArray(row) ? row : []).map((value) => String(value ?? ""));
+    const [block] = tableExportBlocks([member.table], sourceName, member.pageNumber, [], () => [], false, { joinPrevious: true });
+    if (!block) continue;
+    let memberRows = block.rows.map((row) => (Array.isArray(row) ? row : []).map((value) => String(value ?? "")));
+    let memberRefs = hitungRowRefs(member.table, block) ?? Array(memberRows.length).fill(null);
+    let dataRows = (block.dataRows ?? []).filter(Number.isInteger);
+    if (block.continuation.length && !block.continuation.map(finishLastItem).every(Boolean)) {
+      memberRows = [...block.continuation.map((row) => row.map((value) => String(value ?? ""))), ...memberRows];
+      memberRefs = [...block.continuation.map(() => null), ...memberRefs];
+      dataRows = dataRows.map((row) => row + block.continuation.length);
+    }
+    if (member.table.continues_previous_row && dataRows.length && finishLastItem(memberRows[dataRows[0]])) {
+      // This page holds nothing but the end of that item.
+      const [only] = dataRows;
+      memberRows = memberRows.filter((_row, position) => position !== only);
+      memberRefs = memberRefs.filter((_ref, position) => position !== only);
+      dataRows = dataRows.slice(1).map((row) => row - 1);
+    }
+    const offset = rows.length;
+    memberRows.forEach((values) => {
       while (values.length < width) values.push("");
       rows.push(values);
-    }
+    });
+    refs.push(...memberRefs);
+    if (dataRows.length) lastItem = offset + Math.max(...dataRows);
   }
   const firstPage = members[0].pageNumber;
   const lastPage = members[members.length - 1].pageNumber;
@@ -2829,6 +2924,7 @@ function continuedExportBlock(members, index, sourceName, { withPage = false } =
     ].filter(Boolean).join(" · "),
     rows,
     page_numbers: members.map((member) => member.pageNumber),
+    ...(refs.some(Boolean) ? { row_refs: refs } : { row_refs: undefined }),
   };
 }
 

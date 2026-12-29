@@ -89,7 +89,7 @@ def test_pengecekan_sheet_has_live_formulas():
     assert row[1:4] == [3, 45000, 145000]
     assert row[4] == f"=B{third}*C{third}"
     assert row[5] == f"=D{third}"
-    assert row[6] == f'=IF(ABS(F{third}-E{third})<=1,"✓","✗")'
+    assert row[6] == f'=IF(ROUND(ABS(F{third}-E{third}),8)<=1,"✓","✗")'
     assert row[7] == f"=F{third}-E{third}"
     assert ws.cell(row=third, column=5).data_type == "f"
 

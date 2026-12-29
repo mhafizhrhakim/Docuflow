@@ -26,6 +26,11 @@ _CONTEXT_TYPE_MAP = {
     # beside an equal number of amounts): not uncertain, so no review flag.
     "repeated_header": "repeated_header",
     "stacked_totals_context": "summary_context",
+    # v2.42: text around the items of a grid without row rules. Its place is
+    # known (above the first item, below the last one), so no review flag.
+    "text_above_first_item": "section_context",
+    "previous_page_continuation": "continued_text",
+    "table_footer_text": "document_context",
     "unclassified_context": "needs_review",
 }
 
@@ -340,6 +345,7 @@ def annotate_table_structure(table: dict[str, Any]) -> dict[str, Any]:
     row_centers: list[tuple[int, float]] = []
     row_order_valid = True
     previous_center: float | None = None
+    previous_top: float | None = None
     column_count = max(
         int(table.get("column_count") or 0),
         len(table.get("headers") or []),
@@ -357,9 +363,15 @@ def annotate_table_structure(table: dict[str, Any]) -> dict[str, Any]:
         if row_bbox:
             center_y = (row_bbox[1] + row_bbox[3]) / 2.0
             row_centers.append((row_index, center_y))
-            if previous_center is not None and center_y < previous_center - 1.5:
+            # v2.42: a cell that spans several rows makes the first of them
+            # tall and moves its middle below the next row. Rows are out of
+            # order only when their top edge lies higher as well.
+            if (
+                previous_center is not None and previous_top is not None
+                and center_y < previous_center - 1.5 and row_bbox[1] < previous_top - 1.5
+            ):
                 row_order_valid = False
-            previous_center = center_y
+            previous_center, previous_top = center_y, row_bbox[1]
 
         source_cells = raw_cell_boxes[row_index] if row_index < len(raw_cell_boxes) else []
         ocr_cells = raw_cell_ocr[row_index] if row_index < len(raw_cell_ocr) else []

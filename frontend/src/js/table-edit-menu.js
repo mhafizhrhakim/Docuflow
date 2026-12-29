@@ -2,8 +2,14 @@
  * Right-click menu, "⋯" button, split dialog and undo toast for structural
  * table edits (v2.38). The data operations live in table-edit.js; this file
  * only turns a click into one of them and redraws the panel.
+ *
+ * v2.42: "Gabungkan" for a block of cells picked with the mouse (see
+ * cell-select.js).
  */
 import { tableArea } from "./area-geometry.js";
+import { askChoice } from "./ask-dialog.js";
+import { attachCellSelection, clearCellSelection, pressOverCell, refreshCellSelection, selectedBlock } from "./cell-select.js";
+import { planJoin } from "./cell-merge.js";
 import * as edit from "./table-edit.js";
 
 const registry = new WeakMap();
@@ -102,9 +108,60 @@ function afterChange(container, table, outcome) {
   }
 }
 
+const corner = (row, column) => ({ row, column });
+
+/**
+ * Join a picked block. Two or more numbers in one cell become a text that no
+ * sum counts, so that is asked first.
+ */
+async function mergeBlock(container, block) {
+  const { table, kind, range } = block;
+  const corners = [corner(range.row0, range.column0), corner(range.row1, range.column1)];
+  if (kind === "header") {
+    finishAction(container, table, edit.mergeHeaderCells(table, ...corners));
+    return;
+  }
+  const { numbers } = planJoin(edit.shownRows(table), range);
+  if (numbers.length > 1) {
+    const shown = numbers.length > 4 ? `${numbers.slice(0, 3).join(", ")}, dan ${numbers.length - 3} lainnya`
+      : `${numbers.slice(0, -1).join(", ")} dan ${numbers.at(-1)}`;
+    const answer = await askChoice({
+      title: `Gabungkan ${numbers.length} angka jadi satu sel?`,
+      text: `Sel yang dipilih berisi ${numbers.length} angka (${shown}). Kalau digabungkan, angkanya jadi teks dan tidak ikut dijumlah di Hitung maupun Excel.`,
+      choices: [{ id: "join", label: "Tetap gabungkan" }],
+    });
+    if (answer !== "join") return;
+  }
+  finishAction(container, table, edit.joinCells(table, ...corners));
+}
+
+/** Split every header label in a picked block that covers several cells. */
+function splitBlock(container, block, spans) {
+  let outcome = null;
+  spans.forEach((span) => {
+    const done = edit.splitHeaderCell(block.table, span.row, span.column);
+    if (done.ok) outcome = done;
+  });
+  if (outcome && spans.length > 1) outcome.message = `${spans.length} sel header dipisahkan.`;
+  finishAction(container, block.table, outcome ?? { ok: false, message: "Tidak ada judul gabungan di pilihan ini." });
+}
+
+function finishAction(container, table, outcome) {
+  clearCellSelection();
+  if (outcome.ok) afterChange(container, table, outcome);
+  else showTableToast(container, outcome.message);
+}
+
 function runAction(container, context, action) {
   const { table, rowIndex, columnIndex, headerRow } = context;
+  const block = selectedBlock(container, table);
+  if (action === "mergeSelection") {
+    if (block) void mergeBlock(container, block);
+    return;
+  }
+  clearCellSelection();
   const actions = {
+    splitHeader: () => edit.splitHeaderCell(table, headerRow, columnIndex),
     insertRowAbove: () => edit.insertRow(table, rowIndex, "above"),
     insertRowBelow: () => (context.kind === "header" ? edit.insertRow(table, 0, "above") : edit.insertRow(table, rowIndex, "below")),
     deleteRow: () => edit.deleteRow(table, rowIndex),
@@ -130,6 +187,10 @@ function runAction(container, context, action) {
   }
   if (action === "retakeTable") {
     registry.get(container)?.retake?.(table);
+    return;
+  }
+  if (action === "arrangeLines") {
+    void registry.get(container)?.arrange?.(table);
     return;
   }
   const outcome = actions[action]?.();
@@ -158,6 +219,10 @@ function removeTable(container, table) {
 }
 
 const MENU = [
+  ["Sel", [
+    ["mergeSelection", "▣", "Gabungkan sel yang dipilih"],
+    ["splitHeader", "⊞", "Pisahkan sel header"],
+  ]],
   ["Baris", [
     ["insertRowAbove", "↑", "Sisipkan baris di atas"],
     ["insertRowBelow", "↓", "Sisipkan baris di bawah"],
@@ -182,6 +247,7 @@ const MENU = [
     ["shiftLeft", "«", "Geser sel ke kiri"],
   ]],
   ["Tabel", [
+    ["arrangeLines", "▦", "Atur garis tabel di PDF"],
     ["retakeTable", "↻", "Ambil ulang tabel ini dari PDF"],
     ["deleteTable", "✕", "Hapus tabel ini", "danger"],
   ]],
@@ -190,12 +256,16 @@ const MENU = [
 function openTableMenu(container, context, x, y) {
   closeMenu();
   hideMore();
-  const retake = registry.get(container)?.retake;
+  const { retake, arrange } = registry.get(container) ?? {};
+  const block = selectedBlock(container, context.table);
   const enabled = {
     ...edit.availableActions(context.table, context),
+    mergeSelection: Boolean(block) && block.kind === context.kind && context.cell.classList.contains("is-cell-selected"),
     deleteTable: true,
     // v2.39: only where the view offers "Pilih area tabel" and the table's place on the page is known.
     retakeTable: typeof retake === "function" && Boolean(tableArea(context.table)),
+    // v2.43: the same, with the lines of the table itself.
+    arrangeLines: typeof arrange === "function" && Boolean(tableArea(context.table)),
   };
   const menu = element("div", "table-edit-menu");
   menu.setAttribute("role", "menu");
@@ -334,8 +404,9 @@ function ensureMoreButton() {
   moreButton.setAttribute("aria-label", "Menu ubah struktur tabel");
   moreButton.hidden = true;
   moreButton.addEventListener("mousedown", (event) => event.preventDefault());
-  moreButton.addEventListener("click", () => {
-    if (!moreTarget) return;
+  moreButton.addEventListener("pointerdown", (event) => { if (moreTarget) pressOverCell(event, moreTarget); });
+  moreButton.addEventListener("click", (event) => {
+    if (!moreTarget || event.shiftKey) return;
     const { container, context } = moreTarget;
     const rect = moreButton.getBoundingClientRect();
     openTableMenu(container, context, rect.left, rect.bottom + 4);
@@ -394,16 +465,26 @@ function setUpGlobals() {
  * Turn on structural editing for a table container. Safe to call after every
  * render: listeners are attached once and the callbacks are refreshed.
  */
-export function attachTableEditing(container, { rerender, notify, getTables, retake = null }) {
+export function attachTableEditing(container, { rerender, notify, getTables, retake = null, arrange = null }) {
   if (!container || typeof document === "undefined" || typeof document.addEventListener !== "function"
     || typeof container.addEventListener !== "function") return;
   setUpGlobals();
   const existing = registry.get(container);
   if (existing) {
-    Object.assign(existing, { rerender, notify, getTables, retake });
+    Object.assign(existing, { rerender, notify, getTables, retake, arrange });
+    // This runs before the tables are drawn again; mark the block afterwards.
+    globalThis.requestAnimationFrame?.(() => refreshCellSelection(container));
     return;
   }
-  registry.set(container, { rerender, notify, getTables, retake, lastTable: null });
+  registry.set(container, { rerender, notify, getTables, retake, arrange, lastTable: null });
+  attachCellSelection(container, {
+    cellContext,
+    actions: {
+      merge: (block) => mergeBlock(block.container, block),
+      split: (block, spans) => splitBlock(block.container, block, spans),
+      say: (text) => showTableToast(selectionHost(), text),
+    },
+  });
   container.addEventListener("contextmenu", (event) => {
     const context = cellContext(event.target);
     if (!context || context.cell.getAttribute("contenteditable") === "true") return;
@@ -419,6 +500,10 @@ export function attachTableEditing(container, { rerender, notify, getTables, ret
   container.addEventListener("mouseleave", (event) => {
     if (event.relatedTarget !== moreButton) hideMore();
   });
+}
+
+function selectionHost() {
+  return activeContainer;
 }
 
 /** Remember the table a typed edit went into, for Ctrl+Z. */

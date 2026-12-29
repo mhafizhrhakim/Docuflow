@@ -111,17 +111,18 @@ def word_runs_on_visual_baselines(
                     max((float(word["x1"]) for word in target_words), default=0.0)
                     - min((float(word["x0"]) for word in target_words), default=0.0)
                 )
-                # The target row must not already have its own identifier in
-                # the same place.
-                target_has_identifier = any(
+                # The target row must not already have something printed in
+                # the same place. v2.42: that is not only another identifier:
+                # "240MM" right under "PAPER TOWEL WIDTH" is the next line of
+                # that description, not the number of its row.
+                target_place_taken = any(
                     min(float(word["x1"]), float(other["x1"]))
                     - max(float(word["x0"]), float(other["x0"])) > 0
-                    and is_item_identifier_fn(str(other["text"]))
                     for word in identifiers for other in target_words
                 )
                 if (
                     4.5 <= vertical_gap <= 10.0
-                    and not target_has_identifier
+                    and not target_place_taken
                     and len(right_words) >= 2
                     and len(right_numeric_words) >= 2
                     and x_span >= page_width * 0.48

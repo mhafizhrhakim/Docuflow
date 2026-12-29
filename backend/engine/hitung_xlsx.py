@@ -2,7 +2,7 @@
 
 The checks are not copied as dead numbers. The values the check used are
 written in the sheet, and the result columns are real Excel formulas over
-those cells (=C5*D5, =SUMPRODUCT(E5:E8,F5:F8), =IF(ABS(...)<=1,"✓","✗")),
+those cells (=C5*D5, =SUMPRODUCT(E5:E8,F5:F8), =IF(ROUND(ABS(...),8)<=1,"✓","✗")),
 so a reviewer can trace and recompute every check in Excel. A value can be
 taken out of a sum by setting its "Ikut" cell to 0.
 
@@ -12,6 +12,12 @@ verdict DocuFlow gave (✓ same, ≈ similar, ✗ different), because "similar"
 has no Excel formula; date comparisons get a formula.
 
 Values read from documents are always stored as text, never as formulas.
+
+v2.42: a per-row check also gets formula columns next to the table it was
+made on (``add_row_formulas``): "A × B", "Cek" and "Selisih" in the data
+sheet itself, pointing at the cells of the same row (=C5*D5). The browser
+sends, per row of a check, the table cells each label used; a table placed in
+a sheet carries the (table, row) of each of its sheet rows.
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ import re
 from datetime import date
 from typing import Any
 
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -33,6 +40,8 @@ OK_FONT = Font(bold=True, color="2F7D4F")
 BAD_FONT = Font(bold=True, color="B3261E")
 BAD_FILL = PatternFill("solid", fgColor="FDE9E7")
 MUTED_FONT = Font(color="8795AD")
+HEADER_FORMULA_FONT = Font(bold=True, italic=True, color="0B5394")
+OK_FILL = PatternFill("solid", fgColor="EAF6EE")
 STATUS_TEXT = {"ok": "✓ cocok", "bad": "✗ beda", "similar": "≈ mirip", "error": "! tidak bisa dicek", "calc": "= hasil hitung", "skip": "dilewati"}
 _LETTER = re.compile(r"^[A-Z]$")
 _NUMBER = re.compile(r"^\d*\.?\d+$")
@@ -151,8 +160,18 @@ def _labels_line(check: dict[str, Any]) -> str:
     return " · ".join(names)
 
 
+def _check_formula(document: str, computed: str, tolerance: float) -> str:
+    """The app's rule as an Excel formula.
+
+    v2.42: 3 x 33.33 is 99.99, and Excel stores the difference with 100.00 as
+    a hair more than 0.01. Without rounding it printed a cross where the app
+    shows a tick.
+    """
+    return f'=IF(ROUND(ABS({document}-{computed}),8)<={tolerance:g},"✓","✗")'
+
+
 def _check_cell(ws, row: int, column: int, computed: str, document: str, tolerance: float) -> None:
-    cell = ws.cell(row=row, column=column, value=f'=IF(ABS({document}-{computed})<={tolerance:g},"✓","✗")')
+    cell = ws.cell(row=row, column=column, value=_check_formula(document, computed, tolerance))
     cell.alignment = Alignment(horizontal="center")
     cell.font = FORMULA_FONT
     cell.border = BORDER
@@ -462,3 +481,177 @@ def clean_checks(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     return [_sanitize(check) for check in value if isinstance(check, dict)][:_MAX_CHECKS]
+
+
+# ---------------------------------------------- formulas next to the table ---
+
+def _row_cells(entry: dict[str, Any], width: int) -> tuple[tuple[str, int], dict[str, int]] | None:
+    """(table key, table row) and the column of each label, when every label
+    of the row is a cell of the same table row."""
+    cells = entry.get("cells")
+    if not isinstance(cells, dict) or not cells:
+        return None
+    keys: set[tuple[str, int]] = set()
+    columns: dict[str, int] = {}
+    for letter, cell in cells.items():
+        if not (isinstance(letter, str) and _LETTER.match(letter) and isinstance(cell, dict)):
+            return None
+        try:
+            key = (str(cell["table"])[:80], int(cell["row"]))
+            column = int(cell["column"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if column < 0 or column >= width:
+            return None
+        keys.add(key)
+        columns[letter] = column
+    return (keys.pop(), columns) if len(keys) == 1 else None
+
+
+def _as_number(cell, value: Any) -> None:
+    """A labelled cell kept as text ("12,500": the separator alone was
+    ambiguous) gets the number 🧮 Hitung read from that same text, so the
+    formulas next to it compute the same in every Excel language setting."""
+    if not isinstance(cell.value, str) or not isinstance(value, dict):
+        return
+    number = _number(value.get("n"))
+    squeeze = lambda text: re.sub(r"\s+", "", text)  # noqa: E731
+    if number is None or squeeze(_text(cell.value)) != squeeze(_text(value.get("t"))):
+        return
+    cell.value = number
+    cell.number_format = _format(_decimals(number))
+    cell.alignment = Alignment(horizontal="right", vertical="top", wrap_text=True)
+
+
+def _constant(value: float | int) -> str:
+    text = f"{value}" if isinstance(value, int) else f"{value:.10f}".rstrip("0").rstrip(".")
+    return f"({text})" if text.startswith("-") else text
+
+
+def _placeable(check: dict[str, Any], width: int, index: dict[tuple[str, int], int]):
+    """The rows of a per-row number check that sit in this table, or None."""
+    if check.get("mode") != "rows" or check.get("compare") not in {"number", "calc"}:
+        return None
+    left, right = _tokens(check.get("left")), _tokens(check.get("right"))
+    if not left or "Σ" in left or "Σ" in right:
+        return None
+    scalars: dict[str, str] = {}
+    for letter, value in (check.get("scalars") or {}).items():
+        number = _number(value.get("n")) if isinstance(value, dict) else None
+        if not (isinstance(letter, str) and _LETTER.match(letter)) or number is None:
+            return None
+        scalars[letter] = _constant(number)
+    letters = {token for token in left + right if _LETTER.match(token)}
+    rows = []
+    for entry in (check.get("rows") or [])[:_MAX_ROWS]:
+        if not isinstance(entry, dict):
+            continue
+        found = _row_cells(entry, width)
+        if not found or found[0] not in index:
+            continue
+        key, columns = found
+        if not letters <= set(columns) | set(scalars):
+            continue
+        rows.append((index[key], columns, entry))
+    return (left, right, scalars, rows) if rows else None
+
+
+def add_row_formulas(ws, spot: dict[str, Any], checks: list[dict[str, Any]]) -> int:
+    """Formula columns to the right of one table for the per-row checks whose
+    rows are in it. ``spot``: header_row, first_row, width (columns of the
+    table, starting at column A) and refs, the (table key, table row) of each
+    sheet row of the table (None for rows that are not table rows).
+    Call after neutralize_formulas. Returns how many checks were placed."""
+    width = int(spot.get("width") or 0)
+    header_row = int(spot.get("header_row") or 1)
+    first_row = int(spot.get("first_row") or header_row + 1)
+    index: dict[tuple[str, int], int] = {}
+    for offset, ref in enumerate(spot.get("refs") or []):
+        if isinstance(ref, (list, tuple)) and len(ref) == 2:
+            try:
+                index.setdefault((str(ref[0])[:80], int(ref[1])), offset)
+            except (TypeError, ValueError):
+                continue
+    if not index or width < 1:
+        return 0
+    placed = []
+    for number, check in enumerate(clean_checks(checks), start=1):
+        try:
+            found = _placeable(check, width, index)
+        except (TypeError, ValueError, AttributeError):
+            found = None
+        if found:
+            placed.append((number, check, *found))
+    if not placed:
+        return 0
+    column = width + 1
+    labelled: dict[int, set[str]] = {}
+    for number, check, left, right, scalars, rows in placed:
+        several = len(placed) > 1
+        heads = [_display(left)] + ([f"Cek {number}" if several else "Cek", f"Selisih {number}" if several else "Selisih"] if right else [])
+        for offset, text in enumerate(heads):
+            cell = ws.cell(row=header_row, column=column + offset)
+            _put_text(cell, text)
+            cell.font, cell.fill, cell.border = HEADER_FORMULA_FONT, HEADER_FILL, BORDER
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+            ws.column_dimensions[get_column_letter(column + offset)].width = max(
+                ws.column_dimensions[get_column_letter(column + offset)].width or 0, 14 if offset == 0 else 11)
+        number_format = _format(_check_decimals(check))
+        result_letter = get_column_letter(column)
+        for offset, columns, entry in rows:
+            row = first_row + offset
+            values = entry.get("values") if isinstance(entry.get("values"), dict) else {}
+            for letter, source_column in columns.items():
+                labelled.setdefault(source_column, set()).add(letter)
+                _as_number(ws.cell(row=row, column=source_column + 1), values.get(letter))
+
+            def ref(letter: str, r: int = row, c: dict[str, int] = columns) -> str:
+                return f"{get_column_letter(c[letter] + 1)}{r}" if letter in c else scalars.get(letter, "0")
+
+            status = _text(entry.get("status"), 10)
+            usable = status not in {"skip", "error"} and not entry.get("excluded")
+            computed, _ = _formula(left, ref, [])
+            computed_cell = ws.cell(row=row, column=column)
+            computed_cell.border = BORDER
+            if usable:
+                computed_cell.value = f"={computed}"
+                computed_cell.number_format = number_format
+                computed_cell.font = FORMULA_FONT
+            if not right:
+                continue
+            check_cell = ws.cell(row=row, column=column + 1)
+            check_cell.border = BORDER
+            check_cell.alignment = Alignment(horizontal="center")
+            diff_cell = ws.cell(row=row, column=column + 2)
+            diff_cell.border = BORDER
+            if usable:
+                document, _ = _formula(right, ref, [])
+                tolerance = _number(entry.get("tolerance")) or 1
+                check_cell.value = _check_formula(document, f"{result_letter}{row}", tolerance)
+                check_cell.font = FORMULA_FONT
+                diff_cell.value = f"={document}-{result_letter}{row}"
+                diff_cell.number_format = number_format
+                diff_cell.font = FORMULA_FONT
+            else:
+                note = "tidak ikut" if entry.get("excluded") else (_text(entry.get("note"), 60) or STATUS_TEXT.get(status, status))
+                _put_text(check_cell, note)
+                check_cell.font = MUTED_FONT
+        if right and rows:
+            last = first_row + max(offset for offset, _columns, _entry in rows)
+            span = f"{get_column_letter(column + 1)}{first_row}:{get_column_letter(column + 1)}{last}"
+            ws.conditional_formatting.add(span, CellIsRule(operator="equal", formula=['"✗"'], font=BAD_FONT, fill=BAD_FILL))
+            ws.conditional_formatting.add(span, CellIsRule(operator="equal", formula=['"✓"'], font=OK_FONT, fill=OK_FILL))
+        column += len(heads)
+    # "Qty (A)": the document's column headers say which label they are.
+    for source_column, letters in labelled.items():
+        if len(letters) != 1:
+            continue
+        cell = ws.cell(row=header_row, column=source_column + 1)
+        letter = next(iter(letters))
+        current = _text(cell.value, 300) if cell.value is not None else ""
+        if not current.endswith(f"({letter})"):
+            _put_text(cell, f"{current} ({letter})".strip())
+    if ws.auto_filter.ref:
+        last_row = first_row + max(len(spot.get("refs") or []) - 1, 0)
+        ws.auto_filter.ref = f"A{header_row}:{get_column_letter(column - 1)}{last_row}"
+    return len(placed)

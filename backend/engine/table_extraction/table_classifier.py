@@ -12,7 +12,7 @@ from statistics import median
 from typing import Any
 
 from ..table_geometry import _bbox_overlap_ratio
-from .text_utils import _clean_cell, _is_item_identifier, _is_numeric_token
+from .text_utils import _clean_cell, _is_item_identifier, _is_numeric_token, numbers_covered
 
 
 def _effective_candidate_column_count(candidate: dict[str, Any]) -> int:
@@ -463,6 +463,10 @@ def _publishable_physical_table(table: dict[str, Any]) -> bool:
     # A detector must provide either physical cell boundaries or independent
     # repeated row/lane evidence. Text being split into columns by itself is
     # never sufficient.
+    if has_bbox and table.get("continues_previous_row") and header_detected:
+        # v2.42: a sheet with the item header and only the end of the last
+        # description. One filled cell is all it has, and it is real text.
+        return True
     if explicit_ruled:
         if not has_bbox or max(populated_counts, default=0) < 2:
             return False
@@ -772,7 +776,62 @@ def filter_non_data_table_regions(tables: list[dict[str, Any]]) -> list[dict[str
             continue
         kept.append(table)
 
-    return kept
+    return _one_table_per_region(kept)
+
+
+def _values_per_cell(table: dict[str, Any]) -> float:
+    """Average count of numbers in the cells that hold any (1.0 is ideal)."""
+    counts = [
+        len(re.findall(r"\d+(?:[.,]\d+)*", str(value or "")))
+        for row in table.get("rows") or [] if isinstance(row, (list, tuple)) for value in row
+    ]
+    counts = [count for count in counts if count]
+    return sum(counts) / len(counts) if counts else 0.0
+
+
+def _one_table_per_region(tables: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Never publish the same printed area twice (v2.42).
+
+    Two detectors can read one table in different ways: one row that holds
+    every item, and the items one by one. Both used to appear, on screen and
+    in Excel. When both hold the same numbers, the reading with one value per
+    cell stays. When they differ, nothing is dropped and the crowded one asks
+    for a check.
+    """
+    def box_of(table: dict[str, Any]) -> tuple[float, ...] | None:
+        return tuple(float(value) for value in table["source_bbox"]) if _table_box_is_valid(table) else None
+
+    dropped: set[int] = set()
+    for index, first in enumerate(tables):
+        for second in tables[index + 1:]:
+            if id(first) in dropped or id(second) in dropped:
+                continue
+            a, b = box_of(first), box_of(second)
+            if a is None or b is None:
+                continue
+            shared = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+            smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+            if smaller <= 0 or shared / smaller < 0.75:
+                continue
+            crowded, tidy = sorted(
+                (first, second), key=lambda table: (_values_per_cell(table), -len(table.get("rows") or [])), reverse=True,
+            )
+            if _values_per_cell(crowded) < _values_per_cell(tidy) + 0.5:
+                continue
+            if numbers_covered(crowded, tidy) >= 0.90:
+                dropped.add(id(crowded))
+            elif numbers_covered(tidy, crowded) >= 0.90:
+                issues = crowded.setdefault("review_issues", [])
+                if isinstance(issues, list) and not any(
+                    isinstance(issue, dict) and issue.get("code") == "region_read_twice" for issue in issues
+                ):
+                    issues.append({
+                        "code": "region_read_twice",
+                        "message": "Area ini terbaca dua kali dengan susunan berbeda. Pakai tabel yang barisnya sesuai halaman sumber.",
+                        "source_bbox": list(crowded["source_bbox"]),
+                    })
+                crowded["review_required"] = True
+    return [table for table in tables if id(table) not in dropped]
 
 
 def classify_table_regions(tables: list[dict[str, Any]]) -> dict[str, Any]:

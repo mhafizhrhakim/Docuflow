@@ -15,7 +15,8 @@ from statistics import median
 from typing import Any, Callable
 
 from ..table_geometry import _bbox_overlap_ratio
-from .text_utils import _clean_cell, row_number_value
+from .open_rows import split_open_rows
+from .text_utils import _clean_cell, numbers_covered, row_number_value
 
 logger = logging.getLogger(__name__)
 
@@ -133,10 +134,18 @@ def _horizontal_rule_mask(samples: Any) -> Any:
 def _estimate_raster_skew_degrees(samples: Any) -> float:
     """Length-weighted median angle of long horizontal rules (0.0 if unclear)."""
     try:
+        return _rule_mask_skew_degrees(_horizontal_rule_mask(samples))
+    except Exception:
+        logger.debug("Raster skew estimation failed", exc_info=True)
+        return 0.0
+
+
+def _rule_mask_skew_degrees(horizontal: Any) -> float:
+    """The same angle, read from a mask of horizontal rules."""
+    try:
         import cv2
         import numpy as np
 
-        horizontal = _horizontal_rule_mask(samples)
         width = horizontal.shape[1]
         contours, _hierarchy = cv2.findContours(horizontal, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         angles: list[float] = []
@@ -683,6 +692,75 @@ def _detect_raster_grid_regions(
         logger.debug("OpenCV ruled-grid region detection unavailable", exc_info=True)
         return None
 
+def _with_open_side_columns(
+    raw_words: list[Any],
+    page_rect: Any,
+    region: tuple[int, int, int, int],
+    horizontal: Any,
+    row_edges: list[float],
+    column_edges: list[float],
+    scale_x: float,
+    scale_y: float,
+) -> list[float]:
+    """Add the outer column of a table whose left or right border is not printed.
+
+    v2.42: on a pre-printed form the first column often has no line on its
+    outer side: the row rules simply run on to the edge of the sheet. When
+    other boxes share the page-wide frame, their short rules used to outvote
+    those of the table and the item number column was lost. Only the rules
+    that reach the outermost column line are asked, and the margin must hold
+    text on at least two of the table's lines, a label or value per line.
+    """
+    try:
+        x, y, width, height = region
+        if len(column_edges) < 3 or len(row_edges) < 2 or not raw_words:
+            return column_edges
+        result = list(column_edges)
+        rows = [int(round(value)) for value in row_edges]
+        for side in ("left", "right"):
+            edge = result[0] if side == "left" else result[-1]
+            margin = edge if side == "left" else (width - 1) - edge
+            if margin <= max(3.0, width * 0.02) or margin > width * 0.30:
+                continue
+            near = max(4, int(width * 0.03))
+            reaching: list[int] = []
+            for row in rows:
+                top, bottom = max(0, y + row - 2), y + row + 3
+                if side == "left":
+                    touching = horizontal[top:bottom, x + int(edge) + 2:x + int(edge) + 2 + near]
+                    outside = horizontal[top:bottom, x:x + int(edge)]
+                else:
+                    touching = horizontal[top:bottom, max(x, x + int(edge) - 2 - near):x + int(edge) - 2]
+                    outside = horizontal[top:bottom, x + int(edge):x + width]
+                if touching.size == 0 or outside.size == 0 or (touching > 0).any(axis=0).mean() < 0.5:
+                    continue
+                if (outside > 0).any(axis=0).mean() >= 0.6:
+                    reaching.append(row)
+            if len(reaching) < 2:
+                continue
+            first, last = min(reaching), max(reaching)
+            lines: list[float] = []
+            for raw in raw_words:
+                if len(raw) < 5 or not str(raw[4] or "").strip():
+                    continue
+                left = (float(raw[0]) - float(page_rect.x0)) * scale_x - x
+                right = (float(raw[2]) - float(page_rect.x0)) * scale_x - x
+                center_y = ((float(raw[1]) + float(raw[3])) / 2.0 - float(page_rect.y0)) * scale_y - y
+                inside = right <= edge + 2 if side == "left" else left >= edge - 2
+                if inside and first <= center_y <= last and not any(abs(center_y - other) < 4 for other in lines):
+                    lines.append(center_y)
+            if len(lines) < 2:
+                continue
+            if side == "left":
+                result.insert(0, 0.0)
+            else:
+                result.append(float(width - 1))
+        return result
+    except Exception:
+        logger.debug("Unable to check open table sides", exc_info=True)
+        return column_edges
+
+
 def _infer_row_edges_from_ocr_baselines(
     raw_words: list[Any],
     page_rect: Any,
@@ -802,7 +880,7 @@ def _infer_row_edges_from_ocr_baselines(
         return None
 
 
-def _score_row_partition_from_ocr_baselines(
+def _full_lines_per_band(
     raw_words: list[Any],
     page_rect: Any,
     region: tuple[int, int, int, int],
@@ -810,13 +888,11 @@ def _score_row_partition_from_ocr_baselines(
     row_edges: list[float],
     scale_x: float,
     scale_y: float,
-) -> float:
-    """Score row edges by whether repeated cross-column OCR baselines land in distinct bands.
+) -> tuple[list[int], int] | None:
+    """How many text lines filling several columns lie in each row band.
 
-    Raster line masks can contain short edge fragments that inflate the apparent
-    row count while leaving most text inside one giant band. This score measures
-    alignment to independent OCR geometry; it does not infer document-specific
-    labels, vendors, or table templates.
+    Returns (count per band, number of such lines on the region), or None when
+    the region has too little text to say anything about its rows.
     """
     try:
         import math
@@ -825,7 +901,7 @@ def _score_row_partition_from_ocr_baselines(
         row_count = len(row_edges) - 1
         column_count = len(column_edges) - 1
         if row_count < 1 or column_count < 2 or not raw_words:
-            return 0.0
+            return None
 
         words: list[dict[str, float | int]] = []
         for raw in raw_words:
@@ -851,7 +927,7 @@ def _score_row_partition_from_ocr_baselines(
                 })
 
         if len(words) < 4:
-            return 0.0
+            return None
         typical_height = float(median([float(word["height"]) for word in words]))
         tolerance = max(2.5, min(10.0, typical_height * 0.70))
         baselines: list[list[dict[str, float | int]]] = []
@@ -870,23 +946,75 @@ def _score_row_partition_from_ocr_baselines(
             if len({int(word["column"]) for word in group}) >= minimum_lanes
         ]
         if len(anchor_centers) < 2:
-            return 0.0
+            return None
 
         anchors_per_row = [0] * row_count
         for center in anchor_centers:
             row_index = bisect_right(row_edges, center - y) - 1
             if 0 <= row_index < row_count:
                 anchors_per_row[row_index] += 1
-        if not sum(anchors_per_row):
-            return 0.0
-        one_anchor_bands = sum(count == 1 for count in anchors_per_row)
-        occupied_bands = sum(count > 0 for count in anchors_per_row)
-        one_per_anchor = one_anchor_bands / len(anchor_centers)
-        band_coverage = occupied_bands / max(1, row_count)
-        return (0.70 * one_per_anchor) + (0.30 * band_coverage)
+        return anchors_per_row, len(anchor_centers)
     except Exception:
-        logger.debug("Unable to score OCR row partition", exc_info=True)
+        logger.debug("Unable to count OCR lines per row band", exc_info=True)
+        return None
+
+
+def _score_row_partition_from_ocr_baselines(
+    raw_words: list[Any],
+    page_rect: Any,
+    region: tuple[int, int, int, int],
+    column_edges: list[float],
+    row_edges: list[float],
+    scale_x: float,
+    scale_y: float,
+) -> float:
+    """Score row edges by whether repeated cross-column OCR baselines land in distinct bands.
+
+    Raster line masks can contain short edge fragments that inflate the apparent
+    row count while leaving most text inside one giant band. This score measures
+    alignment to independent OCR geometry; it does not infer document-specific
+    labels, vendors, or table templates.
+    """
+    counted = _full_lines_per_band(raw_words, page_rect, region, column_edges, row_edges, scale_x, scale_y)
+    if counted is None or not sum(counted[0]):
         return 0.0
+    anchors_per_row, anchor_count = counted
+    one_per_anchor = sum(count == 1 for count in anchors_per_row) / anchor_count
+    band_coverage = sum(count > 0 for count in anchors_per_row) / max(1, len(anchors_per_row))
+    return (0.70 * one_per_anchor) + (0.30 * band_coverage)
+
+
+def _printed_rules_hold_every_line(
+    raw_words: list[Any],
+    page_rect: Any,
+    region: tuple[int, int, int, int],
+    horizontal: Any,
+    column_edges: list[float],
+    row_edges: list[float],
+    scale_x: float,
+    scale_y: float,
+) -> bool:
+    """The printed rows already keep all full text lines apart, one per row.
+
+    v2.42: a row without such a line used to count as a broken rule: the end
+    of a description carried over from the previous page, or an empty row that
+    only fills the form. The rows were then guessed from the text instead, and
+    every description moved a few lines to the next item. Rules that cross the
+    whole table are printed on purpose and are kept.
+    """
+    counted = _full_lines_per_band(raw_words, page_rect, region, column_edges, row_edges, scale_x, scale_y)
+    if counted is None:
+        return False
+    anchors_per_row, anchor_count = counted
+    if max(anchors_per_row) != 1 or sum(anchors_per_row) != anchor_count:
+        return False
+    x, y, width, _height = region
+    left, right = x + int(column_edges[0]), x + int(column_edges[-1])
+    for edge in row_edges[1:-1]:
+        band = horizontal[max(0, y + int(round(edge)) - 3):y + int(round(edge)) + 4, left:right]
+        if band.size == 0 or (band > 0).any(axis=0).mean() < 0.80:
+            return False
+    return True
 
 
 def _infer_column_edges_from_ocr_gaps(
@@ -1253,6 +1381,45 @@ def _words_in_raster_grid_cells(
     cluster_pixel_positions_fn: Callable[..., list[float]] = _cluster_pixel_positions,
     clean_cell_fn: Callable[[Any], str] = _clean_cell,
 ) -> dict[str, Any] | None:
+    """Assign OCR word boxes to the cells of one ruled region.
+
+    v2.42: a form that rules only its columns is read item by item from the
+    printed rows first (``open_rows``). Everything else keeps the established
+    reading, where faded row rules are inferred from the text baselines.
+    """
+    def read(infer_rows: bool) -> dict[str, Any] | None:
+        return _grid_cells_from_words(
+            page, region, horizontal, vertical, scale_x, scale_y, infer_rows=infer_rows,
+            cluster_pixel_positions_fn=cluster_pixel_positions_fn, clean_cell_fn=clean_cell_fn,
+        )
+
+    printed = None
+    try:
+        printed = read(False)
+        opened = split_open_rows(printed, page.get_text("words", sort=True)) if printed else None
+        if opened is not None:
+            return opened
+    except Exception:
+        logger.debug("Unable to read the items of an open raster grid", exc_info=True)
+    result = read(True)
+    if result is not None and printed and len(printed.get("rows") or []) == len(result.get("rows") or []):
+        if printed.get("value_line"):
+            result["value_line"] = printed["value_line"]
+    return result
+
+
+def _grid_cells_from_words(
+    page: Any,
+    region: tuple[int, int, int, int],
+    horizontal: Any,
+    vertical: Any,
+    scale_x: float,
+    scale_y: float,
+    *,
+    infer_rows: bool = True,
+    cluster_pixel_positions_fn: Callable[..., list[float]] = _cluster_pixel_positions,
+    clean_cell_fn: Callable[[Any], str] = _clean_cell,
+) -> dict[str, Any] | None:
     """Assign OCR word boxes to physical cell bands, preserving source geometry."""
     try:
         import numpy as np
@@ -1268,6 +1435,9 @@ def _words_in_raster_grid_cells(
         # Recover missing vertical separators from repeated OCR word gaps. This
         # is only allowed to increase the lane count when multiple baselines
         # independently support the same x positions.
+        column_edges = _with_open_side_columns(
+            raw_words, page_rect, region, horizontal, row_edges, column_edges, scale_x, scale_y,
+        )
         inferred_column_edges = _infer_column_edges_from_ocr_gaps(
             raw_words, page_rect, region, column_edges, scale_x, scale_y,
         )
@@ -1286,7 +1456,9 @@ def _words_in_raster_grid_cells(
         # than the OCR geometry independently supports.
         inferred_row_edges = _infer_row_edges_from_ocr_baselines(
             raw_words, page_rect, region, column_edges, scale_x, scale_y,
-        )
+        ) if infer_rows and not _printed_rules_hold_every_line(
+            raw_words, page_rect, region, horizontal, column_edges, row_edges, scale_x, scale_y,
+        ) else None
         if inferred_row_edges is not None and len(inferred_row_edges) >= 3:
             raster_partition_score = _score_row_partition_from_ocr_baselines(
                 raw_words, page_rect, region, column_edges, row_edges, scale_x, scale_y,
@@ -2052,6 +2224,51 @@ def _merge_ocr_raster_grid_tables(
             if inside_rows >= max(1, math.ceil(len(row_boxes) * 0.5)):
                 return index
         return None
+
+    # v2.42: a grid whose items were read line by line inside its printed
+    # columns explains every text line of its region. Text-gap readings of the
+    # same region know neither the columns nor where an item ends; two partial
+    # ones used to win because they looked like two separate tables.
+    itemised = [
+        (table, box) for table in raster_tables
+        if int(table.get("items_from_open_grid") or 0) >= 2 and (box := valid_box(table)) is not None
+    ]
+    if itemised:
+        remaining = []
+        for current in current_tables:
+            current_box = valid_box(current)
+            explained = current_box is not None and any(
+                intersection_metrics(current_box, box)[1] >= 0.60
+                and numbers_covered(current, table) >= 0.85
+                for table, box in itemised
+            )
+            if not explained:
+                remaining.append(current)
+        current_tables = remaining
+
+    # The same holds for a grid with a rule under every row: two or more
+    # text-gap readings of parts of it are not separate tables when the grid
+    # holds all their numbers and has more rows than they have together. (Two
+    # tables read as one grid give their own rows and the second header.)
+    def size(table: dict[str, Any]) -> tuple[int, int]:
+        rows = [row for row in table.get("rows") or [] if isinstance(row, (list, tuple))]
+        return len(rows), max([len(table.get("headers") or [])] + [len(row) for row in rows])
+
+    for table in raster_tables:
+        box = valid_box(table)
+        if box is None:
+            continue
+        parts = [
+            current for current in current_tables
+            if (current_box := valid_box(current)) is not None
+            and intersection_metrics(current_box, box)[1] >= 0.60 and numbers_covered(current, table) >= 0.85
+        ]
+        row_count, column_count = size(table)
+        if (
+            len(parts) >= 2 and row_count >= sum(size(part)[0] for part in parts) + len(parts)
+            and column_count >= max(size(part)[1] for part in parts)
+        ):
+            current_tables = [current for current in current_tables if not any(current is part for part in parts)]
 
     # Text/geometry candidates that are mostly made of physically ruled grid
     # area, but do not follow any one grid's outline, are by-products of OCR

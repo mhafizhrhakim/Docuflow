@@ -1779,60 +1779,50 @@ def recognize_ocr_header_crop(
 def _estimate_row_slope(entries: list[dict[str, Any]], image_width: int) -> float:
     """Estimate page skew from repeatedly aligned OCR word baselines.
 
-    Returns dy/dx in pixel coordinates. A robust support score favours a slope
-    that places several words on a common baseline. If evidence is weak, no
-    correction is applied instead of guessing a slope.
+    Returns dy/dx in pixel coordinates. Every pair of words that stand well
+    apart votes for the slope between them; the slope that puts the most pairs
+    on one level wins. If evidence is weak, no correction is applied instead
+    of guessing a slope.
+
+    v2.42: the old rule looked for the one line that could collect the most
+    words within a wide band. Two dense lines of small print were enough to
+    level a straight page the wrong way (the rows of the table then mixed),
+    and a page that really leaned half a degree was left as it was.
     """
-    centers: list[tuple[float, float]] = []
-    for entry in entries:
-        pts = entry["points"]
-        centers.append((median([p[0] for p in pts]), median([p[1] for p in pts])))
-    if len(centers) < 8:
+    import numpy as np
+
+    boxes = [entry["points"] for entry in entries]
+    if len(boxes) < 8:
+        return 0.0
+    x = np.array([median([point[0] for point in box]) for box in boxes], dtype=float)
+    y = np.array([median([point[1] for point in box]) for box in boxes], dtype=float)
+    height = median([max(point[1] for point in box) - min(point[1] for point in box) for box in boxes])
+    order = np.argsort(x, kind="stable")
+    x, y = x[order], y[order]
+    first, second = np.triu_indices(len(x), 1)
+    dx, dy = x[second] - x[first], y[second] - y[first]
+    apart = (dx >= max(120.0, image_width * 0.28)) & (np.abs(dy) <= dx * 0.125)
+    dx, dy = dx[apart], dy[apart]
+    if not len(dx):
         return 0.0
 
-    bins: dict[int, int] = {}
-    min_dx = max(120.0, image_width * 0.28)
-    for i, (x1, y1) in enumerate(centers):
-        for x2, y2 in centers[i + 1:]:
-            dx = x2 - x1
-            if dx < min_dx:
-                continue
-            slope = (y2 - y1) / dx
-            if not math.isfinite(slope) or abs(slope) > 0.12:
-                continue
-            # 0.002 increments absorb a little OCR-box jitter while preserving
-            # meaningful differences between skew angles.
-            key = round(slope / 0.002)
-            bins[key] = bins.get(key, 0) + 1
-
-    if not bins:
+    tolerance = max(2.0, 0.12 * height)
+    slopes = np.arange(-60, 61) * 0.002
+    votes = np.array([int((np.abs(dy - slope * dx) <= tolerance).sum()) for slope in slopes])
+    # Between equal votes the smaller correction is the safer one.
+    best = min(range(len(slopes)), key=lambda index: (-votes[index], abs(slopes[index])))
+    level = int(votes[len(slopes) // 2])
+    if votes[best] < 12 or votes[best] < level * 1.2:
         return 0.0
-
-    # Inspect only the most frequently observed pairwise slope candidates.
-    candidates = sorted(bins, key=bins.get, reverse=True)[:20]
-    best_slope = 0.0
-    best_support = 0
-    window = max(10.0, image_width * 0.009)
-    for key in candidates:
-        slope = key * 0.002
-        intercepts = sorted(y - slope * x for x, y in centers)
-        left = 0
-        support = 0
-        for right, value in enumerate(intercepts):
-            while value - intercepts[left] > window:
-                left += 1
-            support = max(support, right - left + 1)
-        if support > best_support or (
-            support == best_support and abs(slope) < abs(best_slope)
-        ):
-            best_support = support
-            best_slope = slope
-
-    # At least six words should support the correction; avoid correcting pages
-    # where the observed geometry is too sparse or noisy.
-    if best_support < 6 or abs(best_slope) < 0.008:
+    aligned = np.abs(dy - slopes[best] * dx) <= tolerance
+    slope = float(np.median(dy[aligned] / dx[aligned]))
+    if abs(slope) < _SMALLEST_ROW_SLOPE:
         return 0.0
-    return max(-0.12, min(0.12, best_slope))
+    return max(-0.12, min(0.12, slope))
+
+
+# About a quarter of a degree: 2 pt over the width of a table.
+_SMALLEST_ROW_SLOPE = 0.004
 
 
 class OCRPageProxy:

@@ -20,7 +20,7 @@ from .occlusion_repair import (
     space_after_label_colons,
     split_rows_with_two_item_numbers,
 )
-from .parent_child import drop_parent_context_duplicating_a_row
+from .parent_child import _infer_context_column_index, drop_parent_context_duplicating_a_row
 from .scan_cell_repairs import (
     normalize_dimension_marks,
     normalize_inch_marks,
@@ -29,6 +29,7 @@ from .scan_cell_repairs import (
 )
 from .consistency_checks import check_column_patterns, check_line_arithmetic, check_repeated_codes, check_text_crossing_ruled_columns
 from .models import PageExtractionResult
+from .open_rows import split_open_rows
 from .table_classifier import _looks_like_two_column_metadata_form
 from .structural_recognition import annotate_table_structure, build_document_header_regions
 from .signature_cells import mark_signature_cells
@@ -510,6 +511,9 @@ def _attach_post_table_context(
         return
     x0, y0, x1, _y1 = (float(value) for value in table_box)
     bottom = max(box[3] for box in row_boxes)
+    if table.get("grid_bottom"):
+        # v2.42: the printed form goes on below its last item.
+        bottom = max(bottom, float(table["grid_bottom"]))
     try:
         page_height = float(page.rect.height)
     except Exception:
@@ -831,6 +835,18 @@ def _build_region_review_issues(
     return issues
 
 
+def _give_items_their_own_rows(page: Any, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split the tall rows of grids that rule only their columns (v2.42)."""
+    if not candidates:
+        return candidates
+    try:
+        words = page.get_text("words")
+        return [split_open_rows(candidate, words) or candidate for candidate in candidates]
+    except Exception:
+        logger.exception("Pemisahan item di tabel tanpa garis baris dilewati")
+        return candidates
+
+
 def run_page_extraction_pipeline(
     page: Any,
     *,
@@ -903,6 +919,7 @@ def run_page_extraction_pipeline(
 
     stage_started = time.perf_counter()
     line_candidates = [candidate for candidate in candidates if candidate["strategy"] == "lines"]
+    line_candidates = _give_items_their_own_rows(page, line_candidates)
     source_tables, data_bottom = _extract_from_native_candidates(line_candidates)
     if timing_metrics is not None:
         timing_metrics["native_candidate_reconstruction_seconds"] = time.perf_counter() - stage_started
@@ -1098,6 +1115,14 @@ def run_page_extraction_pipeline(
                 bool(repeated_table.get("header_detected"))
                 and repeated_gap is not None
                 and (existing_gap is None or existing_gap - repeated_gap >= 8.0)
+                # v2.42: on a page that starts with the rest of the previous
+                # item the first row stands far below its header. A smaller
+                # reading that took its "header" out of the items is no gain.
+                and not (
+                    existing.get("header_detected")
+                    and int(repeated_table["row_count"]) < existing_rows
+                    and int(repeated_table.get("column_count") or 0) <= int(existing.get("column_count") or 0)
+                )
             )
             repeated_wider_with_row_support = (
                 int(repeated_table.get("column_count") or 0)
@@ -1501,10 +1526,15 @@ def run_page_extraction_pipeline(
         _attach_parent_item_context(page, table, visual_lines)
         _attach_post_table_context(page, table, visual_lines, raw_summaries)
         if not getattr(page, "ocr_word_count", 0):
-            reconstruct_native_table_cells_from_spans(page, table)
+            leftover = _leftover_text(table)
+            new_columns = reconstruct_native_table_cells_from_spans(page, table)
+            if new_columns and leftover:
+                _keep_leftover_text_whole(table, *leftover)
             from .native_cell_reconstruction import attach_native_cell_geometry_from_words
             attach_native_cell_geometry_from_words(page, table)
             _attach_native_cell_evidence(page, table)
+            if new_columns:
+                _refresh_contexts_for_new_columns(table)
         # v2.34: a signature column shows ✓ / empty instead of OCR letters.
         mark_signature_cells(page, table, ocr_page=bool(getattr(page, "ocr_word_count", 0)))
         # Colored-ink review runs after each route has its best available cell
@@ -1531,6 +1561,13 @@ def run_page_extraction_pipeline(
             page,
             table,
             visual_lines,
+            total_source_bboxes=[
+                [float(value) for value in candidate["source_bbox"]]
+                for candidate in raw_summaries
+                if isinstance(candidate, dict)
+                and isinstance(candidate.get("source_bbox"), (list, tuple))
+                and len(candidate["source_bbox"]) == 4
+            ],
             excluded_source_bboxes=[
                 [float(value) for value in candidate.get("source_bbox", [])]
                 for candidate in raw_summaries
@@ -1663,8 +1700,23 @@ def run_page_extraction_pipeline(
     for box in document_info_boxes:
         if not box.get("has_header_row") and _first_row_header_cue(page, box):
             box["has_header_row"] = True
+    # v2.42: on a scan the empty item grid arrives here as a ruled box.
+    empty_grids = line_candidates + [
+        {"bbox": box["source_bbox"], "rows": box.get("rows")} for box in document_info_boxes
+    ] + _grids_under_bare_headers(visual_lines, result_tables, float(page.rect.width))
+    totals_only = _totals_of_empty_item_grids(
+        empty_grids, document_value_evidence, visual_lines, result_tables,
+    )
+    if totals_only:
+        status = "table_found"
+        used = [table["summary_of_bbox"] for table in totals_only]
+        document_info_boxes = [
+            box for box in document_info_boxes
+            if not any(_overlap_of_smaller(box["source_bbox"], other) > 0.9 for other in used)
+        ]
     promoted = [_info_box_as_table(box) for box in document_info_boxes]
     promoted += _summary_blocks_as_tables(result_tables)
+    promoted += totals_only
     if promoted:
         result_tables.extend(promoted)
         result_tables.sort(key=_reading_order_key)
@@ -1674,7 +1726,9 @@ def run_page_extraction_pipeline(
     document_info_boxes = []
     _flag_cells_under_visual_findings(result_tables, page_visual_review_issues)
     # Caption/heading printed right above each table, if any (never invented).
-    assign_table_titles(result_tables, visual_lines, is_bold=_line_weight_lookup(page))
+    is_bold = _line_weight_lookup(page)
+    assign_table_titles(result_tables, visual_lines, is_bold=is_bold)
+    _mark_bold_lines_as_headings(result_tables, is_bold)
 
     return {
         "status": status,
@@ -2053,6 +2107,71 @@ def _line_weight_lookup(page: Any):
     return is_bold
 
 
+def _refresh_contexts_for_new_columns(table: dict[str, Any]) -> None:
+    """Lines around the item, seen again with the better columns (v2.42).
+
+    With two labels read as one, a wrapped line looked like it started in the
+    number column and was noted as a heading. The rebuilt row holds that line,
+    so the note goes, and loose text gets the column it stands in.
+    """
+    def plain(value: Any) -> str:
+        return re.sub(r"\s+", "", str(value or "")).casefold()
+
+    held = [plain(value) for row in table.get("rows") or [] for value in row]
+    contexts = []
+    for context in table.get("context_rows") or []:
+        text = plain(context.get("text"))
+        if context.get("type") == "possible_section_heading" and text and any(text in value for value in held):
+            continue
+        if context.get("column_index") is not None and _box4(context.get("source_bbox")):
+            context["column_index"] = _infer_context_column_index(table, context["source_bbox"])
+        contexts.append(context)
+    table["context_rows"] = contexts
+
+
+def _leftover_text(table: dict[str, Any]) -> tuple[str, list[float]] | None:
+    """Text and box of a sheet that only holds the end of a description (v2.42)."""
+    if not table.get("needs_previous_page"):
+        return None
+    text = next((str(value) for value in table["rows"][0] if str(value or "").strip()), "")
+    box = _box4((table.get("row_source_bboxes") or [None])[0])
+    return (text, box) if text and box else None
+
+
+def _keep_leftover_text_whole(table: dict[str, Any], text: str, box: list[float]) -> None:
+    """The labels were read better from the spans; the text stays one cell."""
+    count = len(table["headers"])
+    column = next((index for index, value in enumerate(table["rows"][0]) if str(value or "").strip()), 0)
+    table["rows"] = [[text if index == column else "" for index in range(count)]]
+    table["row_count"] = 1
+    table["row_source_bboxes"] = [list(box)]
+    table["cell_source_bboxes"] = [[list(box) if index == column else None for index in range(count)]]
+
+
+def _mark_bold_lines_as_headings(tables: list[dict[str, Any]], is_bold: Any) -> None:
+    """A bold line above the first item of a list in regular type is a heading (v2.42).
+
+    Without this it could be taken for the last line of the description that
+    was carried over from the previous page.
+    """
+    if is_bold is None:
+        return
+    for table in tables:
+        boxes = table.get("cell_source_bboxes") or []
+        for context in table.get("context_rows") or []:
+            if not isinstance(context, dict) or not (
+                context.get("type") == "text_above_first_item" or context.get("above_first_item")
+            ):
+                continue
+            column = context.get("column_index")
+            box = _box4(context.get("source_bbox"))
+            if not box or not isinstance(column, int) or is_bold(tuple(box)) is not True:
+                continue
+            cells = [_box4(row[column]) for row in boxes[:6] if column < len(row)]
+            if any(cell and is_bold(tuple(cell)) is False for cell in cells):
+                context["stands_apart"] = True
+
+
 def _first_row_is_bold_header(page: Any, box: dict[str, Any]) -> bool:
     """True when only the first row of a ruled grid is set in bold type.
 
@@ -2204,6 +2323,7 @@ def _promote_visual_header_row(page: Any, table: dict[str, Any]) -> None:
 _STRUCTURAL_CONTEXT_TYPES = frozenset({
     "post_table_context", "unclassified_context", "repeated_header",
     "possible_section_heading", "stacked_totals_context",
+    "text_above_first_item", "table_footer_text",
 })
 
 
@@ -2212,6 +2332,148 @@ _ITEM_HEADER_RE = re.compile(
     r"kode|code|part|barang|jumlah|harga|satuan|keterangan)\b",
     re.IGNORECASE,
 )
+
+
+def _grids_under_bare_headers(
+    visual_lines: list[dict[str, Any]], tables: list[dict[str, Any]], page_width: float,
+) -> list[dict[str, Any]]:
+    """The area below a repeated item header that has no item lines (v2.42).
+
+    The same last sheet of a long invoice without printed column lines: five
+    or more labels side by side, then only lines with one to three phrases.
+    """
+    taken = [box for box in (_box4(table.get("source_bbox")) for table in tables) if box]
+    found: list[dict[str, Any]] = []
+    for index, line in enumerate(visual_lines):
+        runs = sorted(
+            (run for run in line.get("runs") or [] if str(run.get("text") or "").strip()), key=lambda run: float(run["x0"]),
+        )
+        labels = [str(run["text"]).strip() for run in runs]
+        if len(labels) < 5 or any(
+            re.search(r"\d", label) or len(label.split()) > 4 or not re.search(r"[A-Za-zÀ-ž]{2,}", label) for label in labels
+        ):
+            continue
+        left, right = float(runs[0]["x0"]), float(runs[-1]["x1"])
+        top = min(float(run["y0"]) for run in runs)
+        if right - left < page_width * 0.5 or any(box[1] - 2 <= float(line["y"]) <= box[3] + 2 for box in taken):
+            continue
+        bottom, last_y = max(float(run["y1"]) for run in runs), float(line["y"])
+        for below in visual_lines[index + 1:]:
+            own = [run for run in below.get("runs") or [] if str(run.get("text") or "").strip()]
+            y = float(below.get("y", 0.0))
+            if len(own) > 3 or y - last_y > 90.0:
+                break
+            if own:
+                bottom, last_y = max(bottom, *(float(run["y1"]) for run in own)), y
+        margin = (right - left) * 0.12
+        found.append({"bbox": [left - margin, top, right + margin, bottom], "rows": [labels]})
+    return found
+
+
+def _totals_of_empty_item_grids(
+    grids: list[dict[str, Any]],
+    evidence_items: list[dict[str, Any]],
+    visual_lines: list[dict[str, Any]],
+    tables: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Totals printed in an item grid that has no items on this page (v2.42).
+
+    The last sheet of a long invoice often repeats the ruled header and then
+    prints only the totals below it. Totals are normally attached to the item
+    table above them; without item rows there is no such table, and the grand
+    total used to disappear without a word. The lines are published as the
+    usual totals table instead. A total printed anywhere else on a page still
+    never creates a table.
+    """
+    created: list[dict[str, Any]] = []
+    loose = [
+        item for item in evidence_items
+        if item.get("eligible_for_financial_summary") and not item.get("association_status")
+    ]
+    if not loose:
+        return created
+    table_boxes = [box for box in (_box4(table.get("source_bbox")) for table in tables) if box]
+    for grid in grids:
+        box = _box4(grid.get("bbox"))
+        rows = grid.get("rows") or []
+        labels = [str(value or "").strip() for value in rows[0]] if rows else []
+        if box is None or sum(bool(re.search(r"[A-Za-zÀ-ž]", label)) for label in labels) < 3:
+            continue
+        filled = [row for row in rows[1:] if any(str(value or "").strip() for value in row)]
+        if len(filled) > 2:
+            continue  # a ruled box with rows of its own, not an empty item grid
+        if any(re.search(r"\d", label) for label in labels) or any(_overlap_of_smaller(box, other) > 0.3 for other in table_boxes):
+            continue
+        inside = []
+        for item in loose:
+            own = _box4(item.get("source_bbox"))
+            if own and box[0] - 2 <= (own[0] + own[2]) / 2 <= box[2] + 2 and box[1] <= (own[1] + own[3]) / 2 <= box[3]:
+                inside.append((item, own))
+        if not inside:
+            continue
+        # A row with texts of its own is a row of a form or a list, whatever
+        # word the row below it starts with ("Total Engine Overtime").
+        total_labels = [str(item.get("source_label") or item.get("label") or "").strip(" :").casefold() for item, _own in inside]
+        if any(
+            sum(bool(str(value or "").strip()) for value in row) >= 2
+            and not any(label and label in str(value or "").casefold() for value in row for label in total_labels)
+            for row in filled
+        ):
+            continue
+        inside.sort(key=lambda pair: pair[1][1])
+        rows_out = [
+            (own, [str(item.get("source_label") or item.get("label") or "").strip(" :"), str(item.get("value") or "")])
+            for item, own in inside
+        ]
+        # A line of the same block whose amount is left empty ("ADD 0.0% VAT")
+        # is printed there too; keep it with an empty value.
+        top, bottom = inside[0][1][1], inside[-1][1][3]
+        left = min(own[0] for _item, own in inside)
+        middle = min((own[0] + own[2]) / 2 for _item, own in inside)
+        for line in visual_lines:
+            if not top < float(line.get("y", 0.0)) < bottom:
+                continue
+            runs = [
+                run for run in line.get("runs") or []
+                if str(run.get("text") or "").strip() and box[0] - 2 <= float(run["x0"]) and float(run["x1"]) <= box[2] + 2
+            ]
+            if not runs or abs(float(runs[0]["x0"]) - left) > 4.0 or float(runs[-1]["x0"]) > middle:
+                continue
+            text = " ".join(str(run["text"]).strip() for run in runs).strip(" :")
+            if not re.search(r"[A-Za-zÀ-ž]{2,}", text):
+                continue
+            own = [
+                min(float(run["x0"]) for run in runs), min(float(run["y0"]) for run in runs),
+                max(float(run["x1"]) for run in runs), max(float(run["y1"]) for run in runs),
+            ]
+            if any(min(own[3], other[3]) - max(own[1], other[1]) > 0.5 * (own[3] - own[1]) for other, _row in rows_out):
+                continue
+            rows_out.append((own, [text, ""]))
+        rows_out.sort(key=lambda pair: pair[0][1])
+        for item, _own in inside:
+            item["association_status"] = "published_as_totals_table"
+            loose.remove(item)
+        boxes = [own for own, _row in rows_out]
+        created.append({
+            "headers": [],
+            "header_rows": [],
+            "rows": [row for _own, row in rows_out],
+            "row_count": len(rows_out),
+            "column_count": 2,
+            "source_bbox": [
+                round(min(own[0] for own in boxes), 2), round(min(own[1] for own in boxes), 2),
+                round(max(own[2] for own in boxes), 2), round(max(own[3] for own in boxes), 2),
+            ],
+            "row_source_bboxes": [[round(value, 2) for value in own] for own in boxes],
+            "detection_strategy": "financial_summary_block",
+            "table_role": "summary",
+            "layout_type": "summary_table",
+            "summary_of_bbox": [round(value, 2) for value in box],
+            "is_data_table": True,
+            "is_source_table": True,
+            "has_header_row": False,
+        })
+    return created
 
 
 def _looks_like_item_table(table: dict[str, Any]) -> bool:
@@ -2477,6 +2739,7 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
         if sparse and not (numeric and len(present) >= 2 and len(rows) >= 3):
             continue
         sequence = _is_row_number_sequence(present)
+        faint = _faint_ink_level(page, table, column) if numeric else None
         for row_index, is_filled in enumerate(filled):
             if is_filled:
                 continue
@@ -2491,12 +2754,14 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
                     if crop[3] - crop[1] > 36.0:
                         # A tall cell: read its first text line band only.
                         crop[3] = crop[1] + 18.0
-                    ink = _ink_extent(page, crop)
+                    ink = _ink_extent(page, crop, faint)
+                    if faint is not None and ink is not False and not _has_glyph_ink(page, crop, faint):
+                        ink = False  # paper texture on a pale copy, no character
                     if ink is False:
                         if numeric and not sparse and _cell_is_blank_paper(page, crop):
                             verified_blank.append((row_index, column))
                         continue  # blank paper: the source cell is empty
-                    if sparse and not _has_glyph_ink(page, crop):
+                    if sparse and not _has_glyph_ink(page, crop, faint):
                         continue  # specks or a rule, no printed character
                     if isinstance(ink, list):
                         crop = ink  # a lone "8" reads far better without the empty margin
@@ -2571,6 +2836,16 @@ def _recover_empty_cells_by_crop(page: Any, table: dict[str, Any]) -> None:
     table["rows_need_review"] = row_flags[:len(rows)]
     if recovered:
         table["crop_recovered_cells"] = recovered
+        # The cell holds a value now; the older "this cell is empty" hint
+        # would contradict what the reviewer sees.
+        refilled = {(item["row"], item["column"]) for item in recovered}
+        table["review_issues"] = [
+            issue for issue in table.get("review_issues") or []
+            if not (
+                isinstance(issue, dict) and issue.get("code") == "possible_missing_numeric_cell"
+                and (issue.get("row_index"), issue.get("column_index")) in refilled
+            )
+        ]
         table.setdefault("review_issues", []).append({
             "code": "cell_recovered_by_crop_ocr",
             "message": (
@@ -2678,7 +2953,79 @@ def _sequence_neighbours(values: list[str], index: int) -> tuple[int | None, int
     return previous, following
 
 
-def _has_glyph_ink(page: Any, crop: list[float]) -> bool:
+def _faint_ink_level(page: Any, table: dict[str, Any], column: int) -> tuple[int, int] | None:
+    """(print level, paper level) in gray values, when the print itself is pale.
+
+    v2.42: a dot-matrix or carbon copy scans as mid-gray characters. The fixed
+    level for black print then calls a clearly readable "9" blank paper, and
+    the missed number is neither re-read nor flagged. The words that were read
+    in the same column (or table) show how dark this print is. None on a page
+    with normal black print, where the fixed level stays in charge.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        getter = getattr(page, "get_table_image_bytes", None)
+        image_bytes = getter() if callable(getter) else None
+        if not image_bytes:
+            return None
+        gray = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            return None
+        sx = gray.shape[1] / max(1.0, float(page.rect.width))
+        sy = gray.shape[0] / max(1.0, float(page.rect.height))
+
+        def boxes(columns: set[int] | None) -> list[list[float]]:
+            found = []
+            for row in table.get("cell_word_evidence") or []:
+                for index, cell in enumerate(row if isinstance(row, list) else []):
+                    if columns is not None and index not in columns:
+                        continue
+                    for word in (cell.get("words") or []) if isinstance(cell, dict) else []:
+                        box = _box4(word.get("source_bbox")) if isinstance(word, dict) else None
+                        if box and box[2] - box[0] >= 3.0 and box[3] - box[1] >= 4.0:
+                            found.append(box)
+            return found
+
+        samples = boxes({column})
+        if len(samples) < 3:
+            samples = boxes(None)
+        darkest: list[float] = []
+        paper: list[float] = []
+        for box in samples[:40]:
+            shift = _page_shear_offset(page, (box[0] + box[2]) / 2.0)
+            band = gray[
+                max(0, int((box[1] + shift) * sy)):max(0, int((box[3] + shift) * sy)),
+                max(0, int(box[0] * sx)):max(0, int(box[2] * sx)),
+            ]
+            if band.size < 40:
+                continue
+            darkest.append(float(np.percentile(band, 8)))
+            paper.append(float(np.percentile(band, 80)))
+        if len(darkest) < 3:
+            return None
+        ink = float(np.median(darkest))
+        background = float(np.median(paper))
+        if ink < 105 or background - ink < 30:
+            return None
+        return int(min(background - 14, (ink + background) / 2.0)), int(background)
+    except Exception:
+        return None
+
+
+def _ink_level_here(faint: tuple[int, int] | None, band: Any, fixed: int) -> int:
+    """Print level for one crop; a shaded cell is darker paper, not print."""
+    if faint is None:
+        return fixed
+    import numpy as np
+
+    level, paper = faint
+    here = float(np.percentile(band, 75))
+    return max(fixed, int(level - max(0.0, paper - here)))
+
+
+def _has_glyph_ink(page: Any, crop: list[float], faint: tuple[int, int] | None = None) -> bool:
     """True when the crop holds at least one character-sized mark.
 
     Scanner specks and dust are too small to count; a rule running through
@@ -2705,7 +3052,7 @@ def _has_glyph_ink(page: Any, crop: list[float]) -> bool:
             return False
         # A thin stroke on a low-resolution or faint scan breaks into pieces;
         # joining pixels one step apart keeps the character whole.
-        ink = cv2.dilate((band < 150).astype(np.uint8), np.ones((2, 2), np.uint8))
+        ink = cv2.dilate((band < _ink_level_here(faint, band, 150)).astype(np.uint8), np.ones((2, 2), np.uint8))
         count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
         height = band.shape[0]
         for index in range(1, count):
@@ -2801,7 +3148,7 @@ def _clear_blank_numeric_cell_flags(table: dict[str, Any], cells: list[tuple[int
         )
 
 
-def _ink_extent(page: Any, crop: list[float]) -> list[float] | None | bool:
+def _ink_extent(page: Any, crop: list[float], faint: tuple[int, int] | None = None) -> list[float] | None | bool:
     """Horizontal extent of the ink inside ``crop`` on the scanned page.
 
     False: the area is blank paper (the source cell is really empty).
@@ -2828,16 +3175,31 @@ def _ink_extent(page: Any, crop: list[float]) -> list[float] | None | bool:
         band = gray[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
         if band.size == 0:
             return None
-        ink = band < 140
+        ink = band < _ink_level_here(faint, band, 140)
         if int(ink.sum()) < 12 or int(ink.any(axis=1).sum()) < 3:
             return False
+        top_pt, bottom_pt = crop[1], crop[3]
+        if faint is not None:
+            # Pale print reads best without empty paper around it: keep the
+            # first line of characters only.
+            rows = np.flatnonzero(ink.sum(axis=1) >= 2)
+            if rows.size:
+                end = int(rows[0])
+                for value in rows[1:]:
+                    if int(value) - end > max(2, int(1.5 * sy)):
+                        break
+                    end = int(value)
+                if end - int(rows[0]) >= 3.0 * sy:
+                    ink = ink[int(rows[0]):end + 1]
+                    top_pt = max(crop[1] - 2.0, (max(0, y0) + int(rows[0])) / sy - shift - 3.0)
+                    bottom_pt = min(crop[3] + 2.0, (max(0, y0) + end + 1) / sy - shift + 3.0)
         columns = np.flatnonzero(ink.any(axis=0))
         left = (max(0, x0) + int(columns[0])) / sx - 6.0
         right = (max(0, x0) + int(columns[-1]) + 1) / sx + 6.0
         if right - left < 20.0:
             middle = (left + right) / 2.0
             left, right = middle - 10.0, middle + 10.0
-        return [max(crop[0] - 4.0, left), crop[1], min(crop[2] + 4.0, right) if right - left >= 20.0 else right, crop[3]]
+        return [max(crop[0] - 4.0, left), top_pt, min(crop[2] + 4.0, right) if right - left >= 20.0 else right, bottom_pt]
     except Exception:
         return None
 

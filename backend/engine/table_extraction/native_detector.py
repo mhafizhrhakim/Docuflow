@@ -11,6 +11,7 @@ import re
 from statistics import median
 from typing import Any, Callable, Mapping
 
+from backend.engine.table_extraction.open_rows import whole_words_in_row
 from backend.engine.table_extraction.text_utils import next_in_sequence, row_number_value
 
 NATIVE_DETECTOR_HELPER_NAMES: tuple[str, ...] = (
@@ -32,6 +33,16 @@ NATIVE_DETECTOR_HELPER_NAMES: tuple[str, ...] = (
     "_cell_area",
     "_cluster_boundaries",
 )
+
+def _with_whole_words(raw_rows: list[list[Any]], grid_rows: list[Any], words: list[Any]) -> list[list[Any]]:
+    """The rows of a ruled grid without words cut in two by a column rule (v2.42)."""
+    result = []
+    for index, raw_row in enumerate(raw_rows):
+        cells = list(getattr(grid_rows[index], "cells", None) or []) if index < len(grid_rows) else []
+        boxes = [tuple(float(value) for value in cell) if cell else None for cell in cells]
+        result.append((whole_words_in_row(raw_row, boxes, words) if len(boxes) == len(raw_row) else None) or raw_row)
+    return result
+
 
 def _text_columns_cut_words(
     page: Any,
@@ -106,6 +117,7 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
         candidates: list[dict[str, Any]] = []
         seen_bboxes: list[tuple[float, ...]] = []
         page_area = max(1.0, float(page.rect.width) * float(page.rect.height))
+        page_words: list[Any] | None = None
 
         for strategy in strategies:
             methods_attempted.append(strategy)
@@ -134,6 +146,11 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                     except Exception:
                         logger.exception("Failed extracting a detected PDF table (%s)", strategy)
                         continue
+                    if strategy == "lines":
+                        if page_words is None:
+                            read_words = getattr(page, "get_text", None)
+                            page_words = list(read_words("words") or []) if callable(read_words) else []
+                        raw_rows = _with_whole_words(raw_rows or [], getattr(found, "rows", []) or [], page_words)
                     rows = _clean_rows(raw_rows or [])
                     if not rows:
                         continue
@@ -1189,12 +1206,24 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                     sparse_context_entry[index] = len(context_rows)
                 if len(populated) < threshold:
                     if row_bbox and any(re.search(r"[A-Za-zÀ-ž]", cell) for cell in populated):
-                        context_rows.append({
+                        context = {
                             "type": "possible_section_heading" if len(populated) == 1 else "unclassified_context",
                             "cells": raw_row,
                             "text": " ".join(cell for cell in raw_row if cell).strip(),
                             "source_bbox": [round(float(value), 2) for value in row_bbox],
-                        })
+                        }
+                        if len(populated) == 1 and not item_rows and header_index is not None:
+                            # v2.42: a printed row with only a description, right
+                            # under the header, can be the end of the last item
+                            # of the previous page. The document pass decides.
+                            column = next(position for position, cell in enumerate(row) if cell and cell.strip())
+                            source_column = source_indexes[column] if source_indexes else column
+                            printed = multiline_rows[index] if index < len(multiline_rows) else []
+                            lines = str(printed[source_column] if source_column < len(printed) else "").splitlines()
+                            context["above_first_item"] = True
+                            context["column_index"] = column
+                            context["line_count"] = max(1, sum(bool(line.strip()) for line in lines))
+                        context_rows.append(context)
                     continue
                 if row_bbox:
                     row_height = max(0.0, row_bbox[3] - row_bbox[1])
@@ -1262,6 +1291,23 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                 if drop_context:
                     context_rows[:] = [row for position, row in enumerate(context_rows) if position not in drop_context]
 
+            if not item_rows and (candidate.get("open_rows") or {}).get("wrapped_text_only"):
+                # v2.42: the sheet only holds the end of the last description.
+                index = len(rows) - 1
+                raw_row = rows[index]
+                item_rows.append(
+                    [raw_row[cell_index] if cell_index < len(raw_row) else "" for cell_index in source_indexes]
+                    if source_indexes else list(raw_row)
+                )
+                kept_source_rows.append(index)
+                row_bbox = candidate["row_bboxes"][index]
+                item_bboxes.append(row_bbox)
+                item_bbox_records.append([round(float(value), 2) for value in row_bbox])
+                source_boxes.append(row_bbox)
+                context_rows[:] = [
+                    context for context in context_rows if context.get("type") not in
+                    {"possible_section_heading", "unclassified_context"}
+                ]
             if not item_rows:
                 continue
 
@@ -1327,6 +1373,8 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                 "metadata_items": [],
                 "detection_confidence": round(min(0.97, 0.68 + len(item_rows) * 0.02 + min(logical_column_count, 12) * 0.008), 2),
             }
+            _attach_open_row_context(table_payload, candidate.get("open_rows"), source_indexes)
+            _attach_value_line_note(table_payload, candidate.get("value_line"), source_indexes, kept_source_rows)
             if _looks_like_label_value_region(table_payload) or _looks_like_sparse_form_band(
                 headers, item_rows, logical_column_count
             ):
@@ -1357,6 +1405,85 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
         '_native_header_layout': _native_header_layout,
         '_build_document_form_table': _build_document_form_table,
         '_extract_from_native_candidates': _extract_from_native_candidates,
+    }
+
+
+def _attach_open_row_context(
+    table: dict[str, Any], info: Any, source_indexes: list[int],
+) -> None:
+    """Keep the text that was taken out of the items of an open grid (v2.42).
+
+    ``open_rows.split_open_rows`` gives every item its own row. Text above the
+    first item, notes between items and everything below the last item stay
+    with the table as positioned context, so nothing printed there is lost.
+    """
+    if not isinstance(info, dict):
+        return
+    contexts = table.setdefault("context_rows", [])
+    for entry in info.get("leading") or []:
+        column = entry.get("column")
+        if column is not None and source_indexes:
+            column = source_indexes.index(column) if column in source_indexes else None
+        context = {
+            "type": "text_above_first_item",
+            "cells": [entry["text"]],
+            "text": entry["text"],
+            "source_bbox": entry.get("source_bbox"),
+            "line_count": int(entry.get("lines") or 1),
+        }
+        if column is not None:
+            context["column_index"] = column
+        if entry.get("apart"):
+            context["stands_apart"] = True
+        elif entry.get("tight"):
+            context["keeps_item_spacing"] = True
+        contexts.append(context)
+    for entry in info.get("sections") or []:
+        contexts.append({
+            "type": "section_context",
+            "cells": [entry["text"]],
+            "text": entry["text"],
+            "section_between_items": True,
+            "source_bbox": entry.get("source_bbox"),
+        })
+    for entry in info.get("footer") or []:
+        contexts.append({
+            "type": "table_footer_text",
+            "cells": [entry["text"]],
+            "text": entry["text"],
+            "source_bbox": entry.get("source_bbox"),
+        })
+    if info.get("wrapped_text_only"):
+        table["continues_previous_row"] = True
+    table["items_from_open_grid"] = table["item_count"] = int(info.get("item_rows") or 0) or 1
+    table["items_on_several_lines"] = int(info.get("wrapped_items") or 0)
+    if info.get("carries_forward"):
+        table["carries_forward"] = True
+    if info.get("values_on_first_line"):
+        table["values_on_first_line"] = True
+    if info.get("grid_bottom"):
+        table["grid_bottom"] = info["grid_bottom"]
+
+
+def _attach_value_line_note(
+    table: dict[str, Any], note: Any, source_indexes: list[int], kept_source_rows: list[Any],
+) -> None:
+    """Pass on what a sheet with a single item leaves open (v2.42)."""
+    if not isinstance(note, dict) or note.get("row") not in kept_source_rows:
+        return
+    if note.get("values_on_first_line"):
+        table["values_on_first_line"] = True
+    above = note.get("above")
+    if not isinstance(above, dict):
+        return
+    column = above["column"]
+    if source_indexes:
+        if column not in source_indexes:
+            return
+        column = source_indexes.index(column)
+    table["text_above_values"] = {
+        "row_index": kept_source_rows.index(note["row"]), "column_index": column, "text": above["text"],
+        "line_count": above["lines"], "source_bbox": above["source_bbox"], "rest_top": above["rest_top"],
     }
 
 

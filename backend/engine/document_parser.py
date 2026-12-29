@@ -6,6 +6,7 @@ import logging
 import hashlib
 import math
 import re
+import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
@@ -762,6 +763,8 @@ def _link_continued_tables(pages: list[dict[str, Any]]) -> None:
     current: list[tuple[int, dict[str, Any]]] = []
     for index, page in enumerate(pages):
         tables = data_tables(page)
+        if tables and current and current[-1][0] == index - 1:
+            _take_columns_of(current[-1][1], tables[0])
         if not tables:
             if len(current) > 1:
                 chains.append(current)
@@ -782,7 +785,10 @@ def _link_continued_tables(pages: list[dict[str, Any]]) -> None:
     for chain in chains:
         first_page = int(pages[chain[0][0]].get("page_number") or chain[0][0] + 1)
         group_pages = [int(pages[index].get("page_number") or index + 1) for index, _table in chain]
-        total_rows = sum(len(table.get("rows") or []) for _index, table in chain)
+        # A sheet with only the end of a description adds no item (v2.42).
+        total_rows = sum(
+            len(table.get("rows") or []) - (1 if table.get("continues_previous_row") else 0) for _index, table in chain
+        )
         group_id = f"lanjutan-{first_page}-{int(chain[0][1].get('table_index') or 1)}"
         for position, (_index, table) in enumerate(chain):
             table["continuation_group"] = {
@@ -793,6 +799,243 @@ def _link_continued_tables(pages: list[dict[str, Any]]) -> None:
                 "first_page": first_page,
                 "total_rows": total_rows,
             }
+    _link_text_continued_from_previous_page(pages, chains)
+
+
+def _link_text_continued_from_previous_page(
+    pages: list[dict[str, Any]], chains: list[list[tuple[int, dict[str, Any]]]],
+) -> None:
+    """Tie the text above the first item of a page to the item it finishes (v2.42).
+
+    A long description breaks at the page edge and goes on under the header of
+    the next page, before the first item there. Each page keeps what is
+    printed on it, so it can still be compared side by side; the text only
+    gets a pointer to the last row of the previous page. Views show it as such
+    and the export of the whole document joins it to that item.
+
+    One loose line can also be a heading ("SPARE PARTS"). It is joined only
+    when something says the item goes on: a "carried forward" note, a second
+    line, a last line that is visibly unfinished, or a line at the usual line
+    distance in a list whose items take several lines and that shows no
+    headings of its own anywhere. A line set in bold is always a heading.
+    """
+    from backend.engine.table_extraction.open_rows import is_carry_note
+
+    def goes_on(previous: dict[str, Any], context: dict[str, Any], lines: int, headed: bool, wraps: bool) -> bool:
+        if context.get("stands_apart"):
+            return False
+        if previous.get("carries_forward") or any(
+            isinstance(item, dict) and item.get("type") in {"post_table_context", "table_footer_text"}
+            and is_carry_note(item.get("text"))
+            for item in previous.get("context_rows") or []
+        ):
+            return True
+        text = str(context.get("text") or "").strip()
+        column = context.get("column_index")
+        rows = previous.get("rows") or []
+        cell = str(rows[-1][column] if rows and isinstance(column, int) and 0 <= column < len(rows[-1]) else "").strip()
+        if not text or not re.search(r"[A-Za-zÀ-ž]", cell):
+            return False
+        unfinished = cell.endswith(("-", ",", "/", "&", "+", ":", "(")) or cell.count("(") > cell.count(")")
+        if lines >= 2 or unfinished or text[:1].islower():
+            return True
+        if context.get("keeps_item_spacing") and (headed or wraps):
+            # The headings of this list, if there are any, stand apart from
+            # the items. This line does not.
+            return True
+        # "OFFER: ..." is one line, but other items carry the same label
+        # inside their text, so it belongs to an item here as well.
+        label = re.match(r"[^\W\d_][\w /.&-]{1,24}?\s*:", text)
+        if label is None:
+            return False
+        wanted = re.sub(r"\s+", " ", label.group(0)).casefold()
+        carrying = sum(
+            wanted in re.sub(r"\s+", " ", str(row[column] if column < len(row) else "")).casefold()
+            for row in rows
+        )
+        return carrying >= 2
+
+    previous_of: dict[int, tuple[int, dict[str, Any], bool, bool, set[str]]] = {}
+    for chain in chains:
+        contexts = [
+            context for _index, table in chain for context in table.get("context_rows") or [] if isinstance(context, dict)
+        ]
+        headed = any(context.get("section_between_items") or context.get("stands_apart") for context in contexts)
+        items = sum(int(table.get("item_count") or 0) for _index, table in chain)
+        long_items = sum(int(table.get("items_on_several_lines") or 0) for _index, table in chain)
+        wraps = items >= 4 and long_items >= items * 0.4
+        # A line printed above the first item of several pages is a banner.
+        seen: dict[str, int] = {}
+        for context in contexts:
+            if context.get("type") == "text_above_first_item" or context.get("above_first_item"):
+                key = re.sub(r"\s+", " ", str(context.get("text") or "")).strip().casefold()
+                seen[key] = seen.get(key, 0) + 1
+        repeated = {key for key, count in seen.items() if count > 1}
+        for (index, previous), (_next_index, current) in zip(chain, chain[1:]):
+            previous_of[id(current)] = (int(pages[index].get("page_number") or index + 1), previous, headed, wraps, repeated)
+    for page in pages:
+        unproven: list[dict[str, Any]] = []
+        for table in page.get("tables") or []:
+            if not isinstance(table, dict):
+                continue
+            page_number, previous, headed, wraps, repeated = previous_of.get(id(table), (None, None, False, False, set()))
+            pointer = None
+            if previous is not None and previous.get("rows"):
+                pointer = {
+                    "page_number": page_number,
+                    "table_index": previous.get("table_index"),
+                    "row_index": len(previous["rows"]) - 1,
+                }
+            if table.get("needs_previous_page") and not (pointer and _finishes_description_of(previous, table)):
+                unproven.append(table)
+                continue
+            if table.get("continues_previous_row"):
+                table["continues_previous_row"] = pointer or True
+            above = table.pop("text_above_values", None)
+            if pointer and above and previous.get("values_on_first_line"):
+                _split_text_above_values(table, above)
+            leading = [
+                context for context in table.get("context_rows") or []
+                if isinstance(context, dict)
+                and (context.get("type") == "text_above_first_item" or context.get("above_first_item"))
+            ]
+            for context in leading:
+                lines = [line for line in str(context.get("text") or "").splitlines() if line.strip()]
+                count = max(int(context.get("line_count") or 0), len(lines))
+                banner = re.sub(r"\s+", " ", str(context.get("text") or "")).strip().casefold() in repeated
+                if (
+                    pointer and not banner and context.get("column_index") is not None
+                    and goes_on(previous, context, count, headed, wraps)
+                ):
+                    context["type"] = "previous_page_continuation"
+                    context["text"] = " ".join(line.strip() for line in lines)
+                    context["cells"] = [context["text"]]
+                    context["continues"] = pointer
+                    context.pop("review_required", None)
+                elif context.get("type") == "text_above_first_item":
+                    context["type"] = "section_context"
+        if unproven:
+            _drop_tables(page, unproven)
+
+
+def _take_columns_of(previous: dict[str, Any], table: dict[str, Any]) -> None:
+    """Use the previous page's columns on a sheet that has no item of its own (v2.42).
+
+    Two labels printed close together are read as one ("CTN NO PART NUMBER"),
+    and only items show that they are two columns. The words of the header are
+    the same, so the header is the same.
+    """
+    headers = [str(value or "") for value in previous.get("headers") or []]
+    own = [str(value or "") for value in table.get("headers") or []]
+    if (
+        not table.get("needs_previous_page") or len(own) == len(headers) or not any(headers)
+        or "".join(map(_header_cell_key, own)) != "".join(map(_header_cell_key, headers))
+    ):
+        return
+    text = next((value for value in table["rows"][0] if value), "")
+    box = next((cell for cell in (table.get("cell_source_bboxes") or [[]])[0] if cell), None)
+    count = len(headers)
+    table.update({
+        "headers": headers,
+        "header_rows": [list(headers)],
+        "header_cells": [
+            {"row": 0, "column": index, "text": label, "rowspan": 1, "colspan": 1, "source_bbox": None}
+            for index, label in enumerate(headers)
+        ],
+        "column_count": count,
+        "rows": [[text, *[""] * (count - 1)]],
+        "cell_source_bboxes": [[box, *[None] * (count - 1)]],
+    })
+    for key in ("cell_confidence", "cell_word_evidence", "cell_ocr_data", "cell_review_flags"):
+        table.pop(key, None)
+
+
+def _finishes_description_of(previous: dict[str, Any], table: dict[str, Any]) -> bool:
+    """The loose lines start exactly under a description of the page before.
+
+    The header labels alone do not tell the column: a centred label stands far
+    from the text below it. The descriptions of the previous page do.
+    """
+    box = (table.get("row_source_bboxes") or [None])[0]
+    if not box:
+        return False
+    starts: dict[int, list[float]] = {}
+    for evidence in previous.get("row_continuation_evidence") or []:
+        for entry in evidence or []:
+            if isinstance(entry, dict) and entry.get("source_bbox") and entry.get("column_index") is not None:
+                starts.setdefault(int(entry["column_index"]), []).append(float(entry["source_bbox"][0]))
+    for row, cells in zip(previous.get("rows") or [], previous.get("cell_source_bboxes") or []):
+        for column, cell in enumerate(cells or []):
+            if cell and re.search(r"[A-Za-zÀ-ž]{3,}", str(row[column] if column < len(row) else "")):
+                starts.setdefault(column, []).append(float(cell[0]))
+    for column, lane in enumerate(previous.get("observed_data_lanes") or []):
+        starts.setdefault(column, []).append(float(lane))
+    distances = {column: abs(statistics.median(lefts) - float(box[0])) for column, lefts in starts.items()}
+    values = table["rows"][0]
+    column = min(distances, key=distances.get, default=None)
+    if column is None or distances[column] > 6.0 or column >= len(values):
+        return False
+    filled = next((index for index, value in enumerate(values) if value), column)
+    if filled != column:
+        values[filled], values[column] = values[column], values[filled]
+        for key in ("cell_source_bboxes", "cell_confidence", "cell_word_evidence", "cell_ocr_data"):
+            record = (table.get(key) or [None])[0]
+            if isinstance(record, list) and max(filled, column) < len(record):
+                record[filled], record[column] = record[column], record[filled]
+    return True
+
+
+def _drop_tables(page: dict[str, Any], unwanted: list[dict[str, Any]]) -> None:
+    """Remove tables from a finished page and keep its counts right."""
+    gone = {id(table) for table in unwanted}
+    page["tables"] = [table for table in page.get("tables") or [] if id(table) not in gone]
+    for index, table in enumerate(page["tables"], start=1):
+        table["table_index"] = index
+    page["source_table_count"] = max(0, int(page.get("source_table_count") or 0) - len(gone))
+    page["data_table_count"] = max(0, int(page.get("data_table_count") or 0) - len(gone))
+    if not page["tables"] and page.get("table_extraction_status") == "table_found":
+        page["table_extraction_status"] = "no_table_detected"
+
+
+def _split_text_above_values(table: dict[str, Any], above: dict[str, Any]) -> None:
+    """Take the lines above a page's only item out of its description.
+
+    They were left in place because one item does not show where its text
+    starts. The previous page of the same table prints the values of every
+    item beside its first line, so these lines finish the item before it.
+    """
+    row_index, column = above["row_index"], above["column_index"]
+    rows = table.get("rows") or []
+    if row_index >= len(rows) or column >= len(rows[row_index]):
+        return
+    cell = str(rows[row_index][column] or "")
+    wanted = re.sub(r"\s+", "", above["text"]).casefold()
+    position = matched = 0
+    while position < len(cell) and matched < len(wanted):
+        if not cell[position].isspace():
+            if cell[position].casefold() != wanted[matched]:
+                return
+            matched += 1
+        position += 1
+    rest = cell[position:].strip()
+    if matched < len(wanted) or not rest:
+        return
+    rows[row_index][column] = rest
+    for key in ("row_source_bboxes", "cell_source_bboxes"):
+        boxes = table.get(key) or []
+        if row_index >= len(boxes) or not boxes[row_index]:
+            continue
+        for box in [boxes[row_index]] if key == "row_source_bboxes" else boxes[row_index]:
+            if isinstance(box, list) and len(box) == 4 and box[1] < above["rest_top"] < box[3]:
+                box[1] = above["rest_top"]
+    table.setdefault("context_rows", []).append({
+        "type": "text_above_first_item",
+        "cells": [above["text"]],
+        "text": above["text"],
+        "column_index": column,
+        "line_count": above["line_count"],
+        "source_bbox": above["source_bbox"],
+    })
 
 
 def _normalized_financial_value(value: Any) -> str:

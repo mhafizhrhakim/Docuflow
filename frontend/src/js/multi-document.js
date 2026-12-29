@@ -1,7 +1,9 @@
 import { createPdfViewer } from "./pdf-viewer.js";
 import { createAreaSelector } from "./area-select.js";
+import { createLineArranger } from "./line-arrange.js";
 import { convertDocumentToPdf, inspectPdfDocument } from "./api.js";
 import { addTableMaximizeButton } from "./table-maximize.js";
+import { addTableZoom } from "./table-zoom.js";
 import {
   SUPPORTED_FORMATS_TEXT,
   describePdfOpenError,
@@ -182,6 +184,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   const tableWrap = createElement("div", "data-table-wrap multi-data-table-wrap");
   const footer = createElement("div", "table-footnote", `Sumber: ${file.name} · halaman 1`);
   extractionSection.append(extractionHeader, extractionActions, tableWrap, footer);
+  addTableZoom({ panel: extractionSection, container: tableWrap, footer });
   // v2.36: "Saran (n)" for this document; filled once its result is in.
   const suggestions = createSuggestionPanel({
     actions: extractionActions,
@@ -217,6 +220,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
   let historyId = null;
   let inspectionResult = null;
   let areaSelector = null;
+  let lineArranger = null;
   let cardState = "pending";
   let abortController = null;
   let previewLoaded = false;
@@ -301,6 +305,11 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       extractionSubtitle.textContent = `Halaman PDF ${page.page_number} · pratinjau area pilihan`;
       return;
     }
+    if (inspectionResult && page && lineArranger?.isActive()) {
+      lineArranger.paint();
+      extractionSubtitle.textContent = `Halaman PDF ${page.page_number} · mengatur garis tabel`;
+      return;
+    }
     if (!inspectionResult || !page) {
       copyButton.disabled = true;
       csvButton.disabled = true;
@@ -335,6 +344,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
       onTablesChanged: () => renderCurrentPage(),
       emptyAction: areaSelector ? { onClick: () => areaSelector.start() } : null,
       onRetakeTable: areaSelector ? (table) => areaSelector.start({ replaceTable: table }) : null,
+      onArrangeTable: lineArranger ? (table) => lineArranger.start(table) : null,
       subtitle: extractionSubtitle,
       footer,
     });
@@ -469,6 +479,7 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     },
     onPageChange: ({ page, totalPages }) => {
       areaSelector?.syncPage(page);
+      lineArranger?.syncPage(page);
       currentPage = page;
       pageLabel.textContent = `Halaman ${page} / ${totalPages}`;
       fileMeta.textContent = `${formatBytes(file.size)} · ${totalPages} halaman`;
@@ -479,16 +490,26 @@ export function createDocumentCard(sourceFile, index, { onState = () => {}, save
     },
   });
   const pane = registerPane({ elements: [article], viewer });
+  const pageContext = () => {
+    const page = inspectionResult && ["completed", "needs_review", "failed"].includes(cardState) ? getPageResult() : null;
+    return page ? { page, pageNumber: Number(page.page_number), sourceName: file.name } : null;
+  };
   areaSelector = createAreaSelector({
     viewer,
     button: areaButton,
     toolbar,
     tableContainer: tableWrap,
-    getContext: () => {
-      const page = inspectionResult && ["completed", "needs_review", "failed"].includes(cardState) ? getPageResult() : null;
-      return page ? { page, pageNumber: Number(page.page_number), sourceName: file.name } : null;
-    },
+    getContext: () => (lineArranger?.isActive() ? null : pageContext()),
     onExit: () => renderCurrentPage(),
+  });
+  // v2.43: "Atur garis". One of the two at a time.
+  lineArranger = createLineArranger({
+    viewer,
+    toolbar,
+    tableContainer: tableWrap,
+    getContext: () => (areaSelector.isActive() ? null : pageContext()),
+    onExit: () => renderCurrentPage(),
+    onToggle: () => { areaSelector.refresh(); if (lineArranger.isActive()) renderCurrentPage(); },
   });
 
   async function preparePreview({ isCurrent = () => true } = {}) {
@@ -680,6 +701,7 @@ export function createMultiDocumentWorkflow({
 } = {}) {
   let cards = [];
   let selectionToken = 0;
+  let queue = Promise.resolve();
   const overallElapsedTimer = createElapsedTimer(overallElapsedLabel);
 
   function refreshOverallProgress() {
@@ -816,6 +838,7 @@ export function createMultiDocumentWorkflow({
     overallElapsedTimer.reset();
     const oldCards = cards;
     cards = [];
+    queue = Promise.resolve();
     await Promise.all(oldCards.map((card) => card.clear().catch(() => {})));
     container.replaceChildren();
   }
@@ -830,10 +853,18 @@ export function createMultiDocumentWorkflow({
     onDocumentInfo("Belum ada dokumen", "Pilih beberapa PDF untuk memulai · file diproses lokal");
   }
 
-  async function handleFiles(fileList) {
-    const token = ++selectionToken;
+  /**
+   * Open documents. ``append`` (v2.42, files dropped on the page) keeps the
+   * documents that are open and adds the new ones below them.
+   */
+  async function handleFiles(fileList, { append = false } = {}) {
     const incoming = [...(fileList ?? [])];
     const pdfs = incoming.filter(isSupportedDocument);
+    if (append && cards.length) {
+      if (pdfs.length) await openCards(pdfs, selectionToken);
+      return;
+    }
+    const token = ++selectionToken;
 
     await disposeCards();
     if (token !== selectionToken) return;
@@ -849,17 +880,25 @@ export function createMultiDocumentWorkflow({
     }
 
     emptyState.hidden = true;
-    statusElement.textContent = `${pdfs.length} dokumen dipilih`;
-    statusElement.className = "status-pill status-pending";
-    onDocumentInfo(`${pdfs.length} dokumen dipilih`, `${pdfs.length} kartu · diproses lokal`);
+    await openCards(pdfs, token);
+  }
 
-    cards = pdfs.map((file, index) => createDocumentCard(file, index, {
+  async function openCards(files, token) {
+    const total = cards.length + files.length;
+    statusElement.textContent = `${total} dokumen dipilih`;
+    statusElement.className = "status-pill status-pending";
+    onDocumentInfo(`${total} dokumen dipilih`, `${total} kartu · diproses lokal`);
+
+    // Documents added to a finished list are timed on their own.
+    if (cards.every((card) => ["completed", "needs_review", "failed"].includes(card.getState()))) overallElapsedTimer.reset();
+    const added = files.map((file, index) => createDocumentCard(file, cards.length + index, {
       onState: () => refreshWorkflowStatus(),
     }));
+    cards = [...cards, ...added];
     overallElapsedTimer.start();
     refreshWorkflowStatus();
     const fragment = document.createDocumentFragment();
-    cards.forEach((card) => fragment.append(card.element));
+    added.forEach((card) => fragment.append(card.element));
     container.append(fragment);
 
     // Prepare each browser preview first so the overall page denominator is
@@ -867,16 +906,31 @@ export function createMultiDocumentWorkflow({
     // document requests at once; the backend still serializes shared OCR-model
     // inference, avoiding duplicate model memory while allowing native work
     // and per-request setup to overlap.
-    await Promise.all(cards.map((card) => card.preparePreview({
+    await Promise.all(added.map((card) => card.preparePreview({
       isCurrent: () => token === selectionToken,
     })));
     if (token !== selectionToken) return;
 
-    await runBounded(cards, 2, async (card) => {
+    // Added documents wait for the ones before them: still two at once.
+    const before = queue;
+    queue = (async () => {
+      await before;
       if (token !== selectionToken) return;
-      await card.processDocument({ isCurrent: () => token === selectionToken });
-    });
+      await runBounded(added, 2, async (card) => {
+        if (token !== selectionToken) return;
+        await card.processDocument({ isCurrent: () => token === selectionToken });
+      });
+    })();
+    await queue;
   }
 
-  return { handleFiles, clear };
+  return {
+    handleFiles,
+    clear,
+    /** v2.42: what is open here, for a file drop: { count, busy } or null. */
+    getOpenState: () => (cards.length ? {
+      count: cards.length,
+      busy: cards.some((card) => !["completed", "needs_review", "failed"].includes(card.getState())),
+    } : null),
+  };
 }
