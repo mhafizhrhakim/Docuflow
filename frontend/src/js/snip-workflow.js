@@ -209,6 +209,11 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
       if (cell && textPanel.contains(cell)) return { kind: "cell", source: "snip", field: cell.dataset.field, doc: cell.dataset.doc };
       return null;
     },
+    /** v2.45.1: the column or document is no longer in the session. */
+    isGone(ref) {
+      return [ref.field, ref.fieldEnd].some((id) => id !== undefined && !session.field(id))
+        || [ref.doc, ref.docEnd].some((key) => key !== undefined && !session.doc(key));
+    },
     readCell(ref) {
       const entry = session.doc(ref.doc);
       if (!entry || !session.field(ref.field)) return null;
@@ -286,6 +291,7 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
     // The column name in a Text snip header is a button (rename); with Hitung on it gives a label.
     passThrough: (target) => Boolean(target?.closest?.("input, select, a, summary, .snip-field-remove, .snip-doc-remove, .snip-add-column, .snip-doc-name, .table-maximize-button, .extracted-table-title button")),
     readCell: (ref) => pick(ref).readCell(ref),
+    isGone: (ref) => pick(ref).isGone(ref),
     readColumn: (ref) => pick(ref).readColumn(ref),
     describe: (ref) => pick(ref).describe(ref),
     kindOf: (ref) => pick(ref).kindOf(ref),

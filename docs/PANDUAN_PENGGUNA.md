@@ -76,7 +76,8 @@ Dipakai kalau kolom atau baris hasilnya tidak pas dengan dokumen: dua kolom terg
 1. Klik **▦ Atur garis** di judul tabel (atau klik kanan tabelnya → *Atur garis tabel di PDF*). Garis tabel muncul di atas PDF, persis seperti susunan hasil sekarang.
 2. Geser garis yang salah. Tabel di panel langsung ikut berubah, dan sel yang isinya berubah diberi warna biru.
 3. Klik **＋ Garis kolom** atau **＋ Garis baris**, lalu klik di tabel pada PDF untuk memecah kolom atau baris. Untuk menyatukan, klik garisnya lalu tekan Delete (atau klik ✕).
-4. Klik **Selesai**. Semuanya tercatat sebagai satu perubahan, jadi bisa diurungkan dengan Ctrl+Z.
+4. Salah geser: Ctrl+Z atau **↶** membatalkan langkah terakhir, Ctrl+Y atau **↷** mengulanginya.
+5. Klik **Selesai**. Semuanya tercatat sebagai satu perubahan, jadi bisa diurungkan dengan Ctrl+Z.
 
 **Header.** Garis kuning tebal adalah batas header: semua di atasnya jadi header, semua di bawahnya jadi data. Tarik ke bawah kalau header-nya lebih dari satu baris, atau ke tepi atas kalau tabelnya tanpa header.
 
@@ -176,11 +177,28 @@ Tombol **🧮 Hitung** ada di atas tabel halaman digital dan scan (Single PDF, D
 
 - **Satu kolom**: klik judul kolomnya. Kolom itu mendapat label berikutnya (A, B, C, dan seterusnya) dan berwarna.
 - **Satu sel**: klik selnya, misalnya angka Subtotal.
+- **Total satu kolom**: klik judul kolomnya, lalu **Σ Jumlahkan** (lihat *Menjumlah satu kolom* di bawah).
 - **Jumlah rentang**: tarik dari sel awal ke sel akhir (lihat *Menjumlah dari sel ini sampai sel itu* di bawah).
 - **Beberapa sel jadi satu label**: tahan Ctrl lalu klik sel-selnya satu per satu. Selama masih memilih, Ctrl + klik lagi sel yang sama untuk mengeluarkannya.
 - **Total yang tercetak di bawah tabel** juga bisa diklik dan dipakai seperti sel biasa.
 - Di tab Snip, kolom Text snip berarti satu nilai per dokumen, jadi Total dari 10 penawaran bisa dijumlah atau dicocokkan.
 - Label bisa diambil dari tabel mana saja dan halaman mana saja di dokumen yang sama. Daftar label ada di panel Hitung; klik label untuk memasukkannya ke rumus, ✕ untuk menghapusnya.
+
+### Salah klik: urungkan dan ulangi
+
+Selama Hitung aktif, Ctrl+Z (atau tombol **↶** di panel) membatalkan langkah terakhir: label yang baru dibuat, tanda di rumus, cek yang disimpan atau dihapus, dan centang di **Rincian**. Ctrl+Y, Ctrl+Shift+Z, atau tombol **↷** mengulanginya. Bisa ditekan berkali-kali sampai kembali ke awal.
+
+Perubahan isi tabel tidak ikut terurungkan. Untuk itu, matikan Hitung dulu, baru tekan Ctrl+Z.
+
+### Menjumlah satu kolom
+
+1. Klik judul kolomnya, misalnya Qty. Di dekat judul itu muncul tombol **Σ Jumlahkan** beserta jumlahnya, misalnya *54 angka, jumlah 3,344*. Kalau tabelnya bersambung, yang dihitung semua halamannya.
+2. Klik tombol itu, atau **Σ Jumlahkan** di panel. Rumusnya menjadi `Σ(A)`, dan kotak **cocokkan dengan** langsung aktif.
+3. Klik angka yang seharusnya sama, misalnya Total yang tercetak, lalu **Simpan cek** atau Enter.
+
+- Tombol di panel juga menjumlah rumus yang sudah disusun: `A × B` menjadi `Σ(A × B)`. Angka tunggal tidak ikut dikalikan jumlah baris: `D + A` menjadi `D + Σ(A)`.
+- Kalau jumlah satu kolom perlu ditambah kolom lain, tekan **+**, klik judul kolom berikutnya, lalu **Σ Jumlahkan** lagi.
+- Cara lama tetap bisa: klik **Σ Jumlahkan** dulu, baru kolomnya, lalu tutup kurungnya.
 
 ### Menjumlah dari sel ini sampai sel itu
 
@@ -191,11 +209,11 @@ Tombol **🧮 Hitung** ada di atas tabel halaman digital dan scan (Single PDF, D
 - Rentang boleh berlanjut ke halaman berikutnya kalau tabelnya bersambung: klik sel awal, pindah halaman, lalu Shift + klik sel akhir.
 - Untuk menambah angka dari tempat lain ke jumlah yang sama, tahan Ctrl lalu tarik sel-selnya. Sel yang terpilih dua kali tetap dihitung sekali.
 - Kalau yang dibutuhkan jumlah dari beberapa rentang, tekan tombol + setelah rentang pertama; rumusnya dilanjutkan di sisi kiri.
-- Sel berisi teks di dalam rentang tidak dianggap 0. Cek ditandai *tidak bisa dicek* sampai centang sel itu dihilangkan di **Angka**.
+- Sel berisi teks di dalam rentang tidak dianggap 0. Cek ditandai *tidak bisa dicek* sampai centang sel itu dihilangkan di **Rincian**.
 
 ### Tabel yang bersambung ke halaman berikutnya
 
-Kalau DocuFlow membaca tabel itu sebagai satu tabel bersambung (judul tabelnya menyebut *tabel bersambung hal. 1–2*), cukup klik judul kolomnya sekali di halaman mana saja. Labelnya langsung berisi kolom itu dari semua halaman, misalnya *Kolom Amount · Tabel 1 · hal. 1–2*, dan pesan di panel menyebut jumlah barisnya. Cek per baris dan Σ menghitung semua baris dari semua halaman itu; nomor barisnya berlanjut (baris pertama di halaman 2 menjadi Baris 6 kalau halaman 1 berisi 5 baris), dan di **Angka** daftarnya dikelompokkan per halaman.
+Kalau DocuFlow membaca tabel itu sebagai satu tabel bersambung (judul tabelnya menyebut *tabel bersambung hal. 1–2*), cukup klik judul kolomnya sekali di halaman mana saja. Labelnya langsung berisi kolom itu dari semua halaman, misalnya *Kolom Amount · Tabel 1 · hal. 1–2*, dan pesan di panel menyebut jumlah barisnya. Cek per baris dan Σ menghitung semua baris dari semua halaman itu; nomor barisnya berlanjut (baris pertama di halaman 2 menjadi Baris 6 kalau halaman 1 berisi 5 baris), dan di **Rincian** daftarnya dikelompokkan per halaman.
 
 Kalau sambungannya tidak terbaca, sambung sendiri: beri label kolomnya di halaman pertama, buka halaman berikutnya, lalu tahan Ctrl dan klik judul kolom yang sama. Kolom itu masuk ke label yang judul kolomnya sama. Ctrl + klik lagi judul kolom itu untuk melepasnya. Kalau setelah disambung jumlah barisnya tidak sama dengan label lain di cek yang sama, pesan di cek itu menyebut label mana yang belum mencakup halaman mana.
 
@@ -203,9 +221,9 @@ Selama Hitung aktif, klik di tabel dipakai untuk memberi label, jadi isi sel tid
 
 ### Menyusun cek
 
-1. Klik kotak **Rumus**, lalu klik kolom atau sel dan tombol **+ − × ÷ ( ) Σ %**. Bisa juga diketik: huruf label, angka, dan tanda `+ - * /`. Contoh: `D*11%`.
+1. Klik kotak **Rumus**, lalu klik kolom atau sel dan tombol **+ − × ÷ ( ) %** atau **Σ Jumlahkan**. Bisa juga diketik: huruf label, angka, dan tanda `+ - * /`. Contoh: `D*11%`.
 2. Klik kotak **cocokkan dengan** (atau tekan Tab), lalu isi sisi yang dicocokkan, biasanya angka yang tercetak di dokumen. Kotak ini boleh dikosongkan kalau hanya ingin melihat hasil hitungnya.
-3. Hasilnya langsung terlihat di bawah rumus. Klik **Simpan cek** atau tekan Enter.
+3. Hasilnya langsung terlihat di bawah rumus. Petunjuk singkat di panel bisa dibuka lagi lewat tombol **?**. Klik **Simpan cek** atau tekan Enter.
 
 Aturan hitungnya:
 
@@ -233,9 +251,13 @@ Di tab Snip, kolom bertipe Teks selalu dicocokkan sebagai teks, walaupun isinya 
 
 Setiap cek yang disimpan muncul di daftar **Hasil hitung** dengan tanda ✓ cocok, ✗ beda, ≈ mirip, atau ! tidak bisa dicek.
 
-- **Lihat**: menandai cek itu di tabel dan di PDF (baris yang beda diberi kotak merah), dan membuka halaman tempat bedanya.
-- **Angka**: membuka angka yang dipakai beserta cara bacanya, misalnya *"145,000" dibaca 145,000*. Hilangkan centang pada angka atau baris yang tidak seharusnya ikut, misalnya baris Total yang ikut terbaca di dalam kolom.
-- **✕**: menghapus cek, bisa diurungkan dari pesan di atas daftar.
+- **Klik ceknya** untuk melihat letaknya: kolomnya diwarnai di tabel dan di PDF, baris yang beda diberi kotak merah, dan halaman tempat bedanya terbuka. Rumus yang sedang disusun tidak hilang.
+- **Rincian**: membuka angka yang dipakai beserta cara bacanya, misalnya *"145,000" dibaca 145,000*. Hilangkan centang pada angka atau baris yang tidak seharusnya ikut, misalnya baris Total yang ikut terbaca di dalam kolom.
+- **✕**: menghapus cek, bisa diurungkan dari pesan di atas daftar atau dengan Ctrl+Z.
+
+Label menempel ke kolom, baris, atau selnya. Kalau tabelnya diedit sesudah label dibuat (kolom atau baris disisipkan, dihapus, digabung, dipisah, atau diatur lewat *Atur garis*), hasil ceknya mengikuti, dan centang yang dihilangkan tetap di baris yang sama. Setelah *Ambil ulang tabel*, kolomnya dicari lagi dari judulnya.
+
+Kalau label sebuah cek dihapus, atau kolomnya sudah tidak ada di tabel, cek itu bertanda **!** dan menyebut label mana yang hilang. Klik **Pilih ulang**, lalu klik kolom atau sel untuk label itu; urutannya ditunjukkan di panel. Kalau ceknya memang tidak dipakai lagi, hapus dengan **✕**.
 
 Cek ikut tersimpan bersama dokumennya: di Riwayat untuk Single PDF, dan di sesi Snip untuk tab Snip.
 
@@ -269,6 +291,7 @@ Klik pratinjau atau tabel untuk memilih panel. Panel yang aktif diberi garis bir
 | Home / End | halaman pertama / terakhir di kelompok itu (digital, scan, atau dokumen) |
 | Ctrl + = / Ctrl + − | perbesar / perkecil pratinjau (25%–800%) |
 | Ctrl + 0 | kembali pas selebar panel (100%) |
+| Ctrl + Z / Ctrl + Y | urungkan / ulangi perubahan di tabel; selama Hitung atau Atur garis aktif, langkah di mode itu |
 | Esc | menutup menu atau popup ⤢ Perbesar; di layar penuh, tahan untuk keluar |
 
 - **Mouse**: tarik pratinjau untuk menggeser, Ctrl + scroll untuk zoom di posisi kursor.

@@ -11,10 +11,17 @@
  * range label covers a block of cells: { kind: "range", source: "table",
  * table, row, column, rowEnd, columnEnd }, one per page. The total printed
  * under a table ({ kind: "cell", table, summary }) can be picked like a cell.
+ *
+ * v2.45.1: row and column in a label are ids (table-places.js), not numbers, so
+ * the label stays on its column when the table is edited. Everything inside
+ * this file works with positions; refs are translated on the way in and out.
+ * Only ``cellRef``, which says where a value is on screen and in the export,
+ * holds positions.
  */
 
 import { orderedSourceTables } from "./extraction-table.js";
 import { pageRange } from "./hitung-formula.js";
+import { idAt, lastPlaceOf, placeOf } from "./table-places.js";
 
 export { pageRange };
 
@@ -92,25 +99,43 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
       .filter((block) => block.__docuflowTable?.hitung_key === key);
   }
 
-  function item(found, ref, row) {
+  /** The value at a position. */
+  function item(found, key, row, column) {
     const { table, pageNumber } = found;
-    const text = cellText(table, row, ref.column);
-    const bbox = cellBox(table, row, ref.column);
+    const bbox = cellBox(table, row, column);
     return {
-      key: `${ref.table}:${row}:${ref.column}`,
-      text,
-      rowLabel: rowLabel(table, row, ref.column),
+      key: `${key}:${idAt(table, "rows", row)}:${idAt(table, "columns", column)}`,
+      text: cellText(table, row, column),
+      rowLabel: rowLabel(table, row, column),
       page: Number(pageNumber) || null,
       location: bbox ? location(pageNumber, bbox, found) : null,
-      cellRef: { kind: "cell", source: "table", table: ref.table, row, column: ref.column },
+      cellRef: { kind: "cell", source: "table", table: key, row, column },
     };
   }
 
+  const columnOf = (found, ref) => (found ? placeOf(found.table, "columns", ref.column) : -1);
+
+  /** A range as positions, or null when one of its ends is gone. */
+  function blockOf(table, ref) {
+    const rows = [placeOf(table, "rows", ref.row), lastPlaceOf(table, "rows", ref.rowEnd)];
+    const columns = [placeOf(table, "columns", ref.column), placeOf(table, "columns", ref.columnEnd)];
+    if ([...rows, ...columns].some((place) => place < 0)) return null;
+    return { row: Math.min(...rows), rowEnd: Math.max(...rows), column: Math.min(...columns), columnEnd: Math.max(...columns) };
+  }
+
+  /** Positions back to a range ref. */
+  const rangeRef = (table, key, block) => ({
+    kind: "range", source: "table", table: key,
+    row: idAt(table, "rows", block.row), rowEnd: idAt(table, "rows", block.rowEnd),
+    column: idAt(table, "columns", block.column), columnEnd: idAt(table, "columns", block.columnEnd),
+  });
+
   const printedTotals = (table) => (Array.isArray(table?.financial_summary_items) ? table.financial_summary_items : []);
+  const totalNumber = (total, index) => total?.hitung_number ?? index;
 
   /** The total printed under a table, shown as its last row. */
   function totalItem({ table, pageNumber, ...found }, ref) {
-    const total = printedTotals(table)[ref.summary];
+    const total = printedTotals(table).find((entry, index) => totalNumber(entry, index) === ref.summary);
     if (!total) return null;
     const bbox = Array.isArray(total.source_bbox) && total.source_bbox.length === 4 ? total.source_bbox.map(Number) : null;
     return {
@@ -124,14 +149,14 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
   }
 
   /** "Amount", or "Qty–Amount" for a block several columns wide. */
-  function columnsText(table, ref) {
+  function columnsText(table, block) {
     const name = (column) => headerText(table, column) || `ke-${column + 1}`;
-    return ref.columnEnd > ref.column ? `${name(ref.column)}–${name(ref.columnEnd)}` : name(ref.column);
+    return block.columnEnd > block.column ? `${name(block.column)}–${name(block.columnEnd)}` : name(block.column);
   }
 
-  const rowsText = (ref) => (ref.rowEnd > ref.row ? `${ref.row + 1}–${ref.rowEnd + 1}` : `${ref.row + 1}`);
+  const rowsText = (block) => (block.rowEnd > block.row ? `${block.row + 1}–${block.rowEnd + 1}` : `${block.row + 1}`);
 
-  const inBlock = (ref, row, column) => row >= ref.row && row <= ref.rowEnd && column >= ref.column && column <= ref.columnEnd;
+  const inBlock = (block, row, column) => row >= block.row && row <= block.rowEnd && column >= block.column && column <= block.columnEnd;
 
   return {
     refAt(target) {
@@ -141,22 +166,35 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
       const block = cell.closest(".extracted-table-block");
       const table = block?.__docuflowTable;
       if (!table) return null;
-      if (total) return { kind: "cell", source: "table", table: tableKey(table), summary: Number(total.dataset.summaryIndex) };
+      if (total) {
+        const index = Number(total.dataset.summaryIndex);
+        return { kind: "cell", source: "table", table: tableKey(table), summary: totalNumber(printedTotals(table)[index], index) };
+      }
       if (cell.tagName === "TH") {
         const column = Number(cell.dataset.sourceColumn);
-        return Number.isInteger(column) ? { kind: "column", source: "table", table: tableKey(table), column } : null;
+        return Number.isInteger(column) ? { kind: "column", source: "table", table: tableKey(table), column: idAt(table, "columns", column) } : null;
       }
       const tr = cell.closest("tr[data-row-index]");
       const row = Number(tr?.dataset.rowIndex);
       const column = Number(cell.dataset.columnIndex);
       if (!Number.isInteger(row) || !Number.isInteger(column)) return null;
-      return { kind: "cell", source: "table", table: tableKey(table), row, column };
+      return { kind: "cell", source: "table", table: tableKey(table), row: idAt(table, "rows", row), column: idAt(table, "columns", column) };
     },
     handles: (ref) => ref?.source === "table",
+    /** v2.45.1: the table, row or column this stood for is no longer there. */
+    isGone(ref) {
+      const found = find(ref?.table);
+      if (!found) return true;
+      if (Number.isInteger(ref.summary)) return !totalItem(found, ref);
+      if (ref.kind === "range") return !blockOf(found.table, ref);
+      return columnOf(found, ref) < 0 || (ref.kind === "cell" && placeOf(found.table, "rows", ref.row) < 0);
+    },
     readCell(ref) {
       const found = find(ref.table);
       if (found && Number.isInteger(ref.summary)) return totalItem(found, ref);
-      return found && ref.row < (found.table.rows?.length ?? 0) ? item(found, ref, ref.row) : null;
+      const row = found ? placeOf(found.table, "rows", ref.row) : -1;
+      const column = columnOf(found, ref);
+      return row >= 0 && column >= 0 ? item(found, ref.table, row, column) : null;
     },
     /**
      * v2.42: the block between two cells, as one ref per table. The second
@@ -167,14 +205,20 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
     rangeBetween(a, b) {
       const body = (ref) => ref?.source === "table" && Number.isInteger(ref.row) && Number.isInteger(ref.column);
       if (!body(a) || !body(b)) return null;
-      const block = (table, rows, columns) => ({
-        kind: "range", source: "table", table, row: Math.min(...rows), rowEnd: Math.max(...rows), column: Math.min(...columns), columnEnd: Math.max(...columns),
+      const block = (table, key, rows, columns) => rangeRef(table, key, {
+        row: Math.min(...rows), rowEnd: Math.max(...rows), column: Math.min(...columns), columnEnd: Math.max(...columns),
       });
-      if (a.table === b.table) return [block(a.table, [a.row, b.row], [a.column, b.column])];
+      const position = (ref) => {
+        const found = find(ref.table);
+        return found ? { table: ref.table, row: placeOf(found.table, "rows", ref.row), column: columnOf(found, ref), found } : null;
+      };
+      const [from, to] = [position(a), position(b)];
+      if (!from || !to || [from.row, from.column, to.row, to.column].some((place) => place < 0)) return null;
+      if (a.table === b.table) return [block(from.found.table, a.table, [from.row, to.row], [from.column, to.column])];
       const members = typeof siblings === "function" ? siblings(a.table) : [];
       const at = (ref) => members.findIndex((member) => member.key === ref.table);
       if (at(a) < 0 || at(b) < 0) return null;
-      const [first, last] = at(a) < at(b) ? [a, b] : [b, a];
+      const [first, last] = at(a) < at(b) ? [from, to] : [to, from];
       const start = members[at(first)].table;
       const lastColumn = matchingColumn(members[at(last)].table, last.column, start);
       if (lastColumn < 0) return null;
@@ -182,15 +226,19 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
         const end = (member.table.rows?.length ?? 0) - 1;
         const columns = [first.column, lastColumn].map((column) => (member.key === first.table ? column : matchingColumn(start, column, member.table)));
         const rows = [member.key === first.table ? first.row : 0, member.key === last.table ? last.row : end];
-        return columns.some((column) => column < 0) || end < 0 ? null : block(member.key, rows, columns);
+        return columns.some((column) => column < 0) || end < 0 ? null : block(member.table, member.key, rows, columns);
       });
       return refs.every(Boolean) ? refs : null;
     },
     /** Blocks of the same columns that overlap or follow each other become one block. */
     tidyRanges(refs) {
       const blocks = [];
+      const lost = [];
       refs.forEach((ref) => {
-        let block = { ...ref };
+        const found = find(ref.table);
+        const place = found ? blockOf(found.table, ref) : null;
+        if (!place) { lost.push(ref); return; }
+        let block = { ...place, table: ref.table, found };
         for (let index = blocks.length - 1; index >= 0; index -= 1) {
           const other = blocks[index];
           if (other.table !== block.table || other.column !== block.column || other.columnEnd !== block.columnEnd
@@ -203,17 +251,18 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
       const order = (ref) => this.orderOf(ref);
       return blocks.map((block, index) => ({ block, index, at: order(block) }))
         .sort((a, b) => (a.at[0] - b.at[0]) || (a.at[1] - b.at[1]) || (a.block.table === b.block.table ? a.block.row - b.block.row : a.index - b.index))
-        .map((entry) => entry.block);
+        .map(({ block }) => rangeRef(block.found.table, block.table, block)).concat(lost);
     },
     readRange(ref) {
       const found = find(ref.table);
-      if (!found) return null;
+      const block = found ? blockOf(found.table, ref) : null;
+      if (!block) return null;
       const items = [];
-      for (let row = ref.row; row <= Math.min(ref.rowEnd, (found.table.rows?.length ?? 0) - 1); row += 1) {
-        for (let column = ref.column; column <= ref.columnEnd; column += 1) {
-          const value = item(found, { table: ref.table, column }, row);
+      for (let row = block.row; row <= block.rowEnd; row += 1) {
+        for (let column = block.column; column <= block.columnEnd; column += 1) {
+          const value = item(found, ref.table, row, column);
           // Several columns: the column says more than the item's name does.
-          if (ref.columnEnd > ref.column) value.rowLabel = `Baris ${row + 1} · ${headerText(found.table, column) || `kolom ${column + 1}`}`;
+          if (block.columnEnd > block.column) value.rowLabel = `Baris ${row + 1} · ${headerText(found.table, column) || `kolom ${column + 1}`}`;
           items.push(value);
         }
       }
@@ -221,8 +270,12 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
     },
     /** "Kolom Amount baris 3–8 · Tabel 1 · hal. 1", or over pages "Kolom Amount baris 3 (hal. 1) sampai baris 4 (hal. 2)". */
     describeRange(refs) {
-      const parts = refs.map((ref) => ({ ref, found: find(ref.table) })).filter((part) => part.found);
-      if (!parts.length) return "Tabel tidak ditemukan";
+      const parts = refs.map((ref) => {
+        const found = find(ref.table);
+        const block = found ? blockOf(found.table, ref) : null;
+        return { found, ref: block && { ...block, table: ref.table } };
+      }).filter((part) => part.ref);
+      if (!parts.length) return "Rentang tidak ditemukan";
       const [first] = parts;
       const last = parts[parts.length - 1];
       const joined = parts.length > 1 && new Set(parts.map((part) => part.ref.table)).size === parts.length
@@ -238,44 +291,51 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
     },
     readColumn(ref) {
       const found = find(ref.table);
-      if (!found) return null;
-      return { items: (found.table.rows ?? []).map((_, row) => item(found, ref, row)) };
+      const column = columnOf(found, ref);
+      if (column < 0) return null;
+      return { items: (found.table.rows ?? []).map((_, row) => item(found, ref.table, row, column)) };
     },
     describe(ref) {
       const found = find(ref.table);
       if (!found) return "Tabel tidak ditemukan";
+      const column = Number.isInteger(ref.summary) ? 0 : columnOf(found, ref);
+      if (column < 0) return "Kolom tidak ditemukan";
       if (ref.kind === "column") {
-        const header = headerText(found.table, ref.column);
-        return `Kolom ${header || `ke-${ref.column + 1}`} · ${found.where}`;
+        const header = headerText(found.table, column);
+        return `Kolom ${header || `ke-${column + 1}`} · ${found.where}`;
       }
       if (Number.isInteger(ref.summary)) {
         const total = totalItem(found, ref);
         return total ? `${total.rowLabel}: ${total.text || "(kosong)"} · ${found.where}` : "Total tidak ditemukan";
       }
-      const label = rowLabel(found.table, ref.row, ref.column).replace(/^Baris \d+ · /, "");
-      const text = cellText(found.table, ref.row, ref.column) || "(kosong)";
-      return `${label && label !== `Baris ${ref.row + 1}` ? `${label}: ` : ""}${text} · ${found.where}`;
+      const row = placeOf(found.table, "rows", ref.row);
+      if (row < 0) return "Sel tidak ditemukan";
+      const label = rowLabel(found.table, row, column).replace(/^Baris \d+ · /, "");
+      const text = cellText(found.table, row, column) || "(kosong)";
+      return `${label && label !== `Baris ${row + 1}` ? `${label}: ` : ""}${text} · ${found.where}`;
     },
     kindOf: () => null,
     /** v2.42: the same column in every part of a table continued over several pages. */
     linkedColumns(ref) {
       if (ref?.kind !== "column" || typeof siblings !== "function") return [ref];
       const found = find(ref.table);
-      const members = found ? siblings(ref.table) : [];
+      const own = columnOf(found, ref);
+      const members = own >= 0 ? siblings(ref.table) : [];
       if (!Array.isArray(members) || members.length < 2) return [ref];
       const refs = members.map((member) => {
         if (member.key === ref.table) return ref;
-        const column = matchingColumn(found.table, ref.column, member.table);
-        return column >= 0 ? { kind: "column", source: "table", table: member.key, column } : null;
+        const column = matchingColumn(found.table, own, member.table);
+        return column >= 0 ? { kind: "column", source: "table", table: member.key, column: idAt(member.table, "columns", column) } : null;
       }).filter(Boolean);
       return refs.some((item) => item === ref) ? refs : [ref];
     },
     /** "Kolom Amount · Tabel 1 · hal. 1–2" for a column label that spans pages. */
     describeColumns(refs) {
-      const found = refs.map((ref) => find(ref.table)).filter(Boolean);
-      if (!found.length) return "Tabel tidak ditemukan";
-      const header = headerText(found[0].table, refs[0].column);
-      const name = `Kolom ${header || `ke-${refs[0].column + 1}`}`;
+      const parts = refs.map((ref) => ({ found: find(ref.table), ref })).filter((part) => columnOf(part.found, part.ref) >= 0);
+      if (!parts.length) return "Kolom tidak ditemukan";
+      const found = parts.map((part) => part.found);
+      const column = columnOf(parts[0].found, parts[0].ref);
+      const name = `Kolom ${headerText(found[0].table, column) || `ke-${column + 1}`}`;
       if (found.length === 1) return `${name} · ${found[0].where}`;
       if (found.every((entry) => /^Tabel \d+ · hal\. \d+$/.test(entry.where))) {
         return `${name} · ${found[0].where.replace(/ · hal\. \d+$/, "")} · hal. ${pageRange(found.map((entry) => entry.pageNumber))}`;
@@ -289,27 +349,37 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
     },
     headerOf(ref) {
       const found = find(ref?.table);
-      return found && ref?.kind === "column" ? headerText(found.table, ref.column) : "";
+      const column = ref?.kind === "column" ? columnOf(found, ref) : -1;
+      return column >= 0 ? headerText(found.table, column) : "";
     },
     pageOf(ref) {
       return Number(find(ref?.table)?.pageNumber) || null;
     },
     cellsFor(ref) {
-      if (Number.isInteger(ref.summary)) return blocksFor(ref.table).flatMap((block) => [...block.querySelectorAll(`tfoot td[data-summary-index="${ref.summary}"]`)]);
-      if (ref.kind === "range") {
-        return blocksFor(ref.table).flatMap((block) => [...block.querySelectorAll("tbody tr[data-row-index] > td[data-column-index]")])
-          .filter((cell) => inBlock(ref, Number(cell.parentElement.dataset.rowIndex), Number(cell.dataset.columnIndex)));
+      const table = find(ref.table)?.table;
+      if (!table) return [];
+      if (Number.isInteger(ref.summary)) {
+        const index = printedTotals(table).findIndex((entry, at) => totalNumber(entry, at) === ref.summary);
+        return blocksFor(ref.table).flatMap((block) => [...block.querySelectorAll(`tfoot td[data-summary-index="${index}"]`)]);
       }
+      if (ref.kind === "range") {
+        const place = blockOf(table, ref);
+        if (!place) return [];
+        return blocksFor(ref.table).flatMap((block) => [...block.querySelectorAll("tbody tr[data-row-index] > td[data-column-index]")])
+          .filter((cell) => inBlock(place, Number(cell.parentElement.dataset.rowIndex), Number(cell.dataset.columnIndex)));
+      }
+      const column = placeOf(table, "columns", ref.column);
       return blocksFor(ref.table).flatMap((block) => (ref.kind === "column"
-        ? [...block.querySelectorAll(`tbody tr[data-row-index] > td[data-column-index="${ref.column}"]`)]
-        : [...block.querySelectorAll(`tbody tr[data-row-index="${ref.row}"] > td[data-column-index="${ref.column}"]`)]));
+        ? [...block.querySelectorAll(`tbody tr[data-row-index] > td[data-column-index="${column}"]`)]
+        : [...block.querySelectorAll(`tbody tr[data-row-index="${placeOf(table, "rows", ref.row)}"] > td[data-column-index="${column}"]`)]));
     },
     headerFor(ref) {
       const block = blocksFor(ref.table)[0];
       if (!block) return null;
-      const headers = [...block.querySelectorAll(`thead th[data-source-column="${ref.column}"]`)];
+      const headers = [...block.querySelectorAll(`thead th[data-source-column="${columnOf(find(ref.table), ref)}"]`)];
       return headers[headers.length - 1] ?? null;
     },
+    /** The row on screen of a ``cellRef`` (a position, not a label's ref). */
     rowFor(ref) {
       return blocksFor(ref.table)[0]?.querySelector(`tbody tr[data-row-index="${ref.row}"]`) ?? null;
     },

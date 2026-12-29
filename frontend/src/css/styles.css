@@ -1516,7 +1516,7 @@ body.has-cell-drag .table-cell-more { display: none; }
 .hitung-host[hidden] { display: none; }
 .hitung-box { margin: 10px 0 8px; padding: 10px 12px; border: 1px solid #cfdcf5; border-radius: 10px; background: #f4f8ff; display: flex; flex-direction: column; gap: 8px; }
 .hitung-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.hitung-keys-row { align-items: flex-start; flex-wrap: nowrap; }
+.hitung-keys-row { align-items: flex-start; }
 .hitung-caption { font-size: 12px; font-weight: 700; color: #22406f; white-space: nowrap; }
 .hitung-spacer { flex: 1 1 0; }
 .hitung-field { min-width: 120px; min-height: 34px; max-width: 100%; padding: 4px 10px; display: inline-flex; align-items: center; border: 1px solid #b8cbe9; border-radius: 8px; background: #fff; font-size: 14px; font-weight: 600; cursor: text; }
@@ -1529,10 +1529,14 @@ body.has-cell-drag .table-cell-more { display: none; }
 .hitung-op { color: #4b5b75; font-weight: 700; }
 .hitung-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 5px; background: var(--hitung-color, #1264f5); color: #fff; font-size: 11.5px; font-weight: 800; line-height: 1; vertical-align: middle; }
 .hitung-chip { padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--muted); font-size: 12px; white-space: nowrap; }
-.hitung-keys { display: inline-flex; gap: 4px; flex: 0 0 auto; }
+.hitung-keys { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .hitung-key { width: 30px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); font-size: 13px; font-weight: 700; cursor: pointer; }
 .hitung-key:hover { border-color: #9db9ea; background: #f7faff; }
-.hitung-hint { margin: 0; color: #22406f; font-size: 12px; line-height: 1.45; }
+.hitung-key:disabled { opacity: .4; cursor: default; }
+.hitung-key:disabled:hover { border-color: var(--line); background: #fff; }
+.hitung-key-sum { width: auto; padding: 0 10px; border-color: #9db9ea; background: #eaf1ff; color: var(--accent); font-size: 12.5px; white-space: nowrap; }
+.hitung-key-sum:hover { background: #dfeaff; }
+.hitung-hint { flex: 1 1 480px; margin: 0; color: #22406f; font-size: 12px; line-height: 1.45; }
 .hitung-preview { display: flex; align-items: center; gap: 8px; margin: 0; padding: 6px 10px; border-radius: 8px; background: #fff; border: 1px solid var(--line); font-size: 12.5px; }
 .hitung-preview.is-pending { color: var(--muted); }
 .hitung-preview.is-bad, .hitung-preview.is-error { border-color: #f3c1bd; background: #fff1f0; color: #7a1c15; }
@@ -1544,6 +1548,8 @@ body.has-cell-drag .table-cell-more { display: none; }
 .hitung-labels { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .hitung-label-chip { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; background: #fff; overflow: hidden; }
 .hitung-label-chip.is-building { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(18, 100, 245, .15); }
+.hitung-label-chip.is-gone { border-color: #f1d58a; background: #fff8e1; }
+.hitung-relink { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0; padding: 7px 10px; border: 1px solid #9db9ea; border-radius: 8px; background: #eaf1ff; color: #17324f; font-size: 12.5px; font-weight: 600; }
 .hitung-label-pick { display: inline-flex; align-items: center; gap: 6px; max-width: 320px; padding: 2px 4px 2px 3px; border: 0; background: none; font-size: 11.5px; color: var(--ink); cursor: pointer; }
 .hitung-label-pick > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hitung-label-remove { width: 22px; height: 22px; padding: 0; border: 0; background: none; color: var(--soft-muted); font-size: 10px; cursor: pointer; }
@@ -1560,6 +1566,9 @@ body.has-cell-drag .table-cell-more { display: none; }
 .hitung-status.is-similar { background: #c98a00; }
 .hitung-status.is-error { background: #6b778c; }
 .hitung-status.is-calc { background: var(--accent); }
+.hitung-item-head.is-clickable { border-radius: 9px; cursor: pointer; }
+.hitung-item-head.is-clickable:hover { background: #f7faff; }
+.hitung-item-head.is-clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .hitung-item-expr { font-weight: 700; white-space: nowrap; }
 .hitung-item-summary { color: var(--muted); min-width: 0; }
 .hitung-item.is-bad .hitung-item-summary { color: #7a1c15; }
@@ -1597,6 +1606,10 @@ td.hitung-tint.is-hitung-building { box-shadow: inset 0 0 0 2px var(--hitung-col
 .is-hitung-on td[data-summary-index] { cursor: cell; }
 .is-hitung-on td[data-summary-index]:hover { box-shadow: inset 0 0 0 2px rgba(18, 100, 245, .35); }
 .is-hitung-on td.is-hitung-range { background-color: #dfeaff !important; box-shadow: inset 0 0 0 1px rgba(18, 100, 245, .45); }
+.hitung-sum-tip { position: fixed; z-index: 970; display: inline-flex; align-items: baseline; gap: 8px; padding: 6px 11px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; font-size: 12.5px; white-space: nowrap; box-shadow: 0 6px 18px rgba(15, 35, 75, .25); cursor: pointer; }
+.hitung-sum-tip[hidden] { display: none; }
+.hitung-sum-tip:hover { background: #0756de; }
+.hitung-sum-tip span { font-size: 12px; opacity: .88; }
 .hitung-range-tip { position: fixed; z-index: 970; padding: 6px 10px; border-radius: 7px; background: #1f2a3f; color: #fff; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; box-shadow: 0 6px 18px rgba(23, 32, 51, .25); }
 .hitung-cell-badge { margin-left: 5px; min-width: 17px; height: 17px; font-size: 10.5px; }
 tr.hitung-row-bad > td { background-color: #fff1f0 !important; }

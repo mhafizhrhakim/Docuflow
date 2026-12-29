@@ -865,3 +865,31 @@ Keluhan pengguna: di popup ⤢ Perbesar kolom paling kanan baru terlihat setelah
 - Popup ⤢ Perbesar langsung memakai *Pas*, tetapi tidak otomatis di bawah 70% supaya tetap terbaca. Panel biasa tetap mulai dari 100%. Pilihan pengguna di masing-masing tempat dipertahankan selama halaman terbuka, juga saat pindah halaman dokumen.
 - Zoom memakai properti CSS `zoom`, jadi teks di sel ikut dibungkus ulang dan judul kolom tetap menempel di atas. Memilih sel, menu klik kanan, dan *Atur garis* tetap bekerja di semua ukuran. Salin dan ekspor tidak berubah.
 - Ctrl + scroll di atas tabel mengubah ukuran tabel, bukan ukuran seluruh halaman, sama seperti di pratinjau PDF.
+
+## Urungkan di Hitung dan total satu kolom (v2.45.0, 2026-12-29)
+Tiga permintaan dari pemakaian: label yang salah pilih di Hitung harus bisa dibatalkan dengan Ctrl+Z, ada juga Ulangi, dan menjumlah satu kolom tidak perlu menarik sel sampai bawah.
+
+- **Total satu kolom: klik judul, lalu Σ.** Sebelumnya Σ hanya bekerja kalau diklik sebelum kolomnya; diklik sesudahnya, rumusnya menjadi `A Σ(` dan tidak bisa dihitung. Sekarang Σ memasang dirinya pada kolom yang sudah ada di rumus (`sumUp`). Tombolnya muncul di dekat judul yang baru diklik, lengkap dengan jumlahnya, karena panel Hitung bisa jauh di atas tabel.
+- **Setiap kolom mendapat Σ sendiri.** `A × B` menjadi `Σ(A × B)`, tetapi `D + A` dengan D satu sel menjadi `D + Σ(A)`. Kalau seluruh rumus dibungkus sekaligus, D ikut dijumlah sebanyak jumlah baris dan totalnya salah tanpa terlihat.
+- **Satu langkah adalah satu klik atau satu tombol.** Yang dicatat label, rumus, dan cek; berpindah kotak atau membuka *Angka* tidak dihitung sebagai langkah. Angka yang diketik beberapa digit dihitung satu langkah. Langkah tidak ikut disimpan ke Riwayat.
+- **Selama Hitung aktif, Ctrl+Z hanya untuk Hitung.** Dulu Ctrl+Z bisa mengurungkan perubahan tabel di bawahnya tanpa terlihat, padahal tabel tidak bisa diedit selama Hitung aktif. Kalau panelnya tidak sedang tampil (tab lain), Ctrl+Z kembali ke tab itu.
+- **Atur garis** mendapat Ulangi (Ctrl+Y dan tombol ↷). Tabel dan Text snip sudah punya sejak sebelumnya.
+- Ikut dirapikan: satu kolom yang baru diklik tidak lagi menampilkan kolom hasil yang isinya sama dengan kolom itu, petunjuk panjang di panel hanya tampil sebelum ada label (sesudahnya lewat tombol ?) supaya tabel di popup ⤢ Perbesar tidak terdesak, dan dua label tanpa tanda di antaranya diberi pesan yang jelas.
+
+Ditemukan saat pengujian, sudah ada sejak v2.41: label menunjuk nomor kolom dan baris, jadi bisa bergeser kalau tabelnya diedit sesudahnya. Diperbaiki di v2.45.1.
+
+Hasil: node 225 lulus (11 baru) dan pytest 999 lulus. Di browser dengan backend asli: total kolom di satu halaman dan di tabel tiga halaman, dicocokkan dengan total yang tercetak, urungkan dan ulangi sampai habis, Riwayat, Table snip dan Text snip, popup ⤢ Perbesar di layar 1366 × 768, serta Hitung dan Atur garis yang aktif bersamaan.
+
+## Label Hitung menempel ke kolomnya, daftar cek lebih ringkas (v2.45.1, 2026-12-29)
+Label Hitung menyimpan nomor kolom dan baris. Kalau setelah itu sebuah kolom disisipkan di depannya, label "Jumlah" diam-diam menjumlah kolom Harga: di dokumen uji hasilnya 608.000, padahal seharusnya 1.297.000. Untuk alat audit ini lebih buruk daripada pesan error, karena tidak ada tandanya.
+
+- **Setiap baris dan kolom punya pengenal** (`table-places.js`, field `hitung_places` di tabel) yang ikut berpindah di `remapRows` dan `remapColumns`. Semua perubahan susunan lewat dua fungsi itu, termasuk Atur garis, jadi tidak ada operasi yang terlewat. Selama susunan tabel belum pernah diubah, pengenalnya sama dengan nomor urut dan tidak ada yang disimpan, sehingga label dari versi sebelumnya tetap terbaca.
+- **Disimpan di tabel, bukan di Hitung**, supaya Urungkan, Ulangi, Kembalikan ke hasil asli, dan Riwayat otomatis mengembalikan pengenal yang sesuai dengan keadaan tabel saat itu.
+- **Yang hilang dilaporkan, tidak ditebak.** Kolom yang dihapus membuat ceknya *tidak bisa dicek* dan menyebut nama kolomnya. Baris yang digabung ke baris lain diikuti ke baris itu, dan baris yang dipecah tetap ikut di rentangnya. Setelah *Ambil ulang tabel*, kolom dicari dari judulnya dan baris dari isinya; yang tidak ketemu dilaporkan hilang.
+- **Centang di Rincian** juga disimpan menurut barisnya, bukan nomornya. Centang dari versi sebelumnya masih terbaca.
+- **Pilih ulang** meminta kolom untuk label yang hilang satu per satu. Tanpa itu pengguna harus menebak bahwa huruf yang kosong diisi berurutan, dan urutan yang terbalik menghasilkan rumus yang salah.
+- **Daftar cek**: tombol *Lihat* diganti dengan mengklik ceknya, dan *Angka* menjadi *Rincian*, karena pengguna menanyakan arti kedua tombol itu. Melihat sebuah cek tidak lagi mengosongkan rumus yang sedang disusun.
+
+Batasan: *Geser sel* di satu baris memindahkan isi sel, sedangkan label untuk satu sel tetap di kolomnya semula. Nama label di panel menampilkan isi sel yang sekarang ditunjuk.
+
+Hasil: node 240 lulus (15 baru) dan pytest 999 lulus. Salah satu tes barunya menjalankan 4.000 perubahan tabel acak (sisip, hapus, gabung, pecah, urungkan, ulangi) dan memastikan label sel dan rentang selalu menunjuk isinya sendiri atau melaporkan hilang. Di browser dengan backend asli: sisip dan hapus kolom, Atur garis, Ambil ulang tabel, hapus tabel, Riwayat, tab Snip, dan Excel dengan rumus yang tetap di kolom yang benar.

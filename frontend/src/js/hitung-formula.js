@@ -139,6 +139,10 @@ export function parse(tokens) {
 
   if (!list.length) return null;
   const tree = expression();
+  // Two values next to each other: a column clicked by mistake, or a sign that is missing.
+  if (isLabel(list[position]) || isNumberToken(list[position]) || ["Σ", "("].includes(list[position])) {
+    fail(`Belum ada tanda sebelum "${list[position]}". Klik + − × ÷ dulu, atau Ctrl+Z kalau salah klik.`);
+  }
   if (position < list.length) fail(`"${DISPLAY[list[position]] ?? list[position]}" tidak bisa di sini.`);
   return tree;
 }

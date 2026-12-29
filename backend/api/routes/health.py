@@ -10,7 +10,7 @@ from backend.runtime.resource_scheduler import scheduler
 router = APIRouter(tags=["health"])
 
 # Release shown to operators, so IT can see which version is running.
-APP_VERSION = "2.44.0"
+APP_VERSION = "2.45.1"
 
 
 @router.get("/health")

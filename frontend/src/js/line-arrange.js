@@ -63,10 +63,12 @@ export function createLineArranger({ viewer, toolbar, tableContainer, getContext
   const removeButton = button("Hapus garis", "Pilih garisnya dulu. Bisa juga dengan tombol Delete.", () => removeSelected());
   const undoButton = button("↶", "Urungkan langkah terakhir (Ctrl+Z)", () => stepBack());
   undoButton.setAttribute("aria-label", "Urungkan langkah terakhir");
+  const redoButton = button("↷", "Ulangi langkah yang diurungkan (Ctrl+Y)", () => stepForward());
+  redoButton.setAttribute("aria-label", "Ulangi langkah yang diurungkan");
   const cancelButton = button("Batal", "Tutup tanpa mengubah tabel", () => cancel());
   const doneButton = button("Selesai", "Simpan susunan ini ke tabel. Masih bisa diurungkan.", () => commit(), "button-primary");
   const tools = element("div", "line-mode-tools");
-  tools.append(addColumn, addRow, removeButton, undoButton);
+  tools.append(addColumn, addRow, removeButton, undoButton, redoButton);
   const actions = element("div", "area-mode-actions");
   actions.append(tools, cancelButton, doneButton);
   bar.append(info, actions);
@@ -83,6 +85,7 @@ export function createLineArranger({ viewer, toolbar, tableContainer, getContext
     addRow.setAttribute("aria-pressed", String(active.placing === "row"));
     removeButton.disabled = !active.selected || active.selected === active.state.limit;
     undoButton.disabled = !active.history.length;
+    redoButton.disabled = !active.undone.length;
   }
 
   // ---- drawing the lines --------------------------------------------------------
@@ -196,19 +199,25 @@ export function createLineArranger({ viewer, toolbar, tableContainer, getContext
     if (!active || next === before) { refresh(); return; }
     active.history.push(before);
     if (active.history.length > 60) active.history.shift();
+    active.undone.length = 0;
     active.state = next;
     if (active.selected && !kindOfLine(next, active.selected)) active.selected = null;
     refresh();
   }
 
-  function stepBack() {
-    const before = active?.history.pop();
-    if (!before) return;
-    active.state = before;
+  /** Take the lines of one step from one list and keep the present ones in the other. */
+  function travel(from, to) {
+    const target = active.drag ? null : from.pop();
+    if (!target) return;
+    to.push(active.state);
+    active.state = target;
     active.placing = null;
-    if (active.selected && !kindOfLine(before, active.selected)) active.selected = null;
+    if (active.selected && !kindOfLine(target, active.selected)) active.selected = null;
     refresh();
   }
+
+  const stepBack = () => { if (active && !active.pending) travel(active.history, active.undone); };
+  const stepForward = () => { if (active && !active.pending) travel(active.undone, active.history); };
 
   function removeSelected() {
     if (!active?.selected) return;
@@ -337,6 +346,7 @@ export function createLineArranger({ viewer, toolbar, tableContainer, getContext
     } else if ((event.ctrlKey || event.metaKey) && !event.altKey && ["z", "y"].includes(key.toLowerCase())) {
       stop();
       if (key.toLowerCase() === "z" && !event.shiftKey) stepBack();
+      else stepForward();
     } else if (active.selected && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key)) {
       // Half a point per key press, for lines that sit close together.
       const kind = kindOfLine(active.state, active.selected);
@@ -471,7 +481,7 @@ export function createLineArranger({ viewer, toolbar, tableContainer, getContext
     dismissTableToast();
     Object.assign(session, {
       pending: false, table, number, source: read.source, state: read.state, first: read.state, plan: null,
-      history: [], selected: null, placing: null, ghost: null, drag: null,
+      history: [], undone: [], selected: null, placing: null, ghost: null, drag: null,
     });
     session.layer = viewer.openOverlay("line-layer", draw);
     const layer = session.layer.element;

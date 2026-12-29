@@ -11,9 +11,13 @@
  *
  * v2.42: a block of cells can be joined into one (see cell-merge.js), and a
  * header cell can cover several columns or rows.
+ *
+ * v2.45.1: rows and columns keep an id through all of this, so a 🧮 Hitung
+ * label stays on the column it was given to (see table-places.js).
  */
 
 import { expandRange, planJoin, rangeBetween, rangeSize } from "./cell-merge.js";
+import { moveIds, placesAfterRetake } from "./table-places.js";
 
 export const UNDO_LIMIT = 40;
 
@@ -63,12 +67,14 @@ export function snapshotTable(table) {
 
 /** Put a snapshot back into the same object (views keep their reference). */
 export function restoreTable(table, snapshot) {
-  const keep = { manual_original: table.manual_original, user_title: table.user_title };
+  const keep = { manual_original: table.manual_original, user_title: table.user_title, hitung_key: table.hitung_key };
   Object.keys(table).forEach((key) => { delete table[key]; });
   Object.assign(table, clone(snapshot));
   if (keep.manual_original !== undefined) table.manual_original = keep.manual_original;
   if (keep.user_title !== undefined) table.user_title = keep.user_title;
   else delete table.user_title;
+  // The name Hitung knows the table by; it may be younger than the snapshot.
+  if (keep.hitung_key !== undefined) table.hitung_key = keep.hitung_key;
 }
 
 /** Keep the extracted table once, before the first change of any kind. */
@@ -114,8 +120,10 @@ export function replaceTableContent(table, content, keepKeys = ["table_index", "
   keepKeys.forEach((key) => { if (table[key] !== undefined) kept[key] = table[key]; });
   const original = table.manual_original;
   const count = Number(table.manual_edit_count) || 0;
+  const places = placesAfterRetake(table, content);
+  if (table.hitung_key !== undefined) kept.hitung_key = table.hitung_key;
   Object.keys(table).forEach((key) => { delete table[key]; });
-  Object.assign(table, clone(content), kept);
+  Object.assign(table, clone(content), kept, { hitung_places: places });
   delete table.manual_cell_marks;
   delete table.manual_header_marks;
   table.manual_original = original;
@@ -219,9 +227,10 @@ function inverse(sources) {
   return map;
 }
 
-/** Rebuild every column-parallel field from new→old column sources. */
-function remapColumns(table, sources) {
+/** Rebuild every column-parallel field from new→old column sources; ``joined``: see moveIds. */
+function remapColumns(table, sources, joined = []) {
   const width = normalize(table);
+  moveIds(table, "columns", sources, joined);
   const newIndex = inverse(sources);
   table.rows = table.rows.map((row) => mapList(row, sources, ""));
   MATRIX_FIELDS.forEach(([field, fallback]) => {
@@ -267,9 +276,10 @@ function remapColumns(table, sources) {
   table.column_count = sources.length;
 }
 
-/** Rebuild every row-parallel field from new→old row sources. */
-function remapRows(table, sources) {
+/** Rebuild every row-parallel field from new→old row sources; ``joined``: see moveIds. */
+function remapRows(table, sources, joined = []) {
   const width = normalize(table);
+  moveIds(table, "rows", sources, joined);
   const newIndex = inverse(sources);
   table.rows = sources.map((source) => (source === null || source === undefined
     ? Array(width).fill("")
@@ -744,7 +754,7 @@ export function mergeColumnRight(table, columnIndex) {
       cell.source_bbox = unionBox(cell.source_bbox, partner.source_bbox);
     }
   });
-  remapColumns(table, range(width).filter((index) => index !== right));
+  remapColumns(table, range(width).filter((index) => index !== right), [[right, columnIndex]]);
   table.rows.forEach((row, rowIndex) => {
     row[columnIndex] = merged[rowIndex];
     markCellEdited(table, rowIndex, columnIndex);
@@ -850,7 +860,7 @@ export function mergeRowUp(table, rowIndex) {
     : null;
   const review = Array.isArray(table.rows_need_review)
     ? Boolean(table.rows_need_review[above] || table.rows_need_review[rowIndex]) : null;
-  remapRows(table, range(count).filter((index) => index !== rowIndex));
+  remapRows(table, range(count).filter((index) => index !== rowIndex), [[rowIndex, above]]);
   table.rows[above] = merged;
   if (rowBox && Array.isArray(table.row_source_bboxes)) table.row_source_bboxes[above] = rowBox;
   if (boxes && Array.isArray(table.cell_source_bboxes?.[above])) table.cell_source_bboxes[above] = boxes;
@@ -909,7 +919,7 @@ export function joinCells(table, from, to = from) {
   }));
   table.rows[target.row][target.column] = text;
   markCellEdited(table, target.row, target.column);
-  if (removed.length) remapRows(table, range(count).filter((index) => !removed.includes(index)));
+  if (removed.length) remapRows(table, range(count).filter((index) => !removed.includes(index)), removed.map((row) => [row, target.row]));
   finishEdit(table);
   // Row numbers as they are after the change.
   const now = kept.map((row) => row - removed.filter((gone) => gone < row).length + 1);
@@ -1024,7 +1034,10 @@ export function applyArrangement(table, plan) {
   // A line of the page or a total that is in a cell now is not shown apart too.
   const without = (list, kind) => {
     const gone = new Set(plan.used.filter((item) => item.kind === kind).map((item) => item.index));
-    return gone.size && Array.isArray(list) ? list.filter((_item, index) => !gone.has(index)) : list;
+    if (!gone.size || !Array.isArray(list)) return list;
+    // A printed total keeps its number for Hitung when one before it leaves.
+    return list.map((item, index) => (kind === "summary" && item && typeof item === "object" ? { hitung_number: index, ...item } : item))
+      .filter((_item, index) => !gone.has(index));
   };
   if (Array.isArray(table.context_rows)) table.context_rows = without(table.context_rows, "context");
   if (Array.isArray(table.financial_summary_items)) table.financial_summary_items = without(table.financial_summary_items, "summary");
@@ -1035,7 +1048,7 @@ export function applyArrangement(table, plan) {
     if (item && Number.isInteger(item.row_index) && moved.has(item.row_index)) item.row_index = moved.get(item.row_index);
   });
   const reviewed = Array.isArray(table.rows_need_review) ? table.rows_need_review.slice() : null;
-  remapRows(table, plan.rowSources);
+  remapRows(table, plan.rowSources, plan.joinedRows.filter(({ to }) => to !== null).map(({ from, to }) => [from, to]));
   remapColumns(table, plan.columnSources);
 
   const width = plan.columnSources.length;

@@ -16,6 +16,7 @@
  *   setMarks(marks)     boxes on the PDF
  *   locate(location)    show a place in the PDF
  *   load() / save(state)
+ *   isGone(ref)         the cell or column is no longer there (v2.45.1)
  * Optional (v2.42, a column label over several pages):
  *   linkedColumns(ref)  the same column in every part of a continued table
  *   describeColumns(refs), orderOf(ref), headerOf(ref), pageOf(ref)
@@ -23,6 +24,10 @@
  *   rangeBetween(a, b)  refs of the block between two cells, or null
  *   tidyRanges(refs)    overlapping blocks joined
  *   readRange(ref), describeRange(refs)
+ *
+ * v2.45: every change to the labels, the formula or the checks is a step that
+ * Ctrl+Z takes back and Ctrl+Y brings again (see "undo and redo"), and Σ
+ * after a column adds that column up: click its header, then Σ.
  */
 
 import {
@@ -41,7 +46,8 @@ import {
 } from "./hitung-formula.js";
 import { followCellDrag } from "./cell-drag.js";
 
-const KEYPAD = [["+", "+"], ["-", "−"], ["*", "×"], ["/", "÷"], ["(", "("], [")", ")"], ["Σ", "Σ"], ["%", "%"]];
+const KEYPAD = [["+", "+"], ["-", "−"], ["*", "×"], ["/", "÷"], ["(", "("], [")", ")"], ["%", "%"]];
+const UNDO_LIMIT = 200;
 const STATUS = {
   ok: { icon: "✓", label: "cocok" },
   bad: { icon: "✗", label: "beda" },
@@ -120,6 +126,72 @@ function sumSlices(tokens) {
   return slices;
 }
 
+const isOperator = (token) => ["+", "-", "*", "/"].includes(token);
+
+/** Where the "(" that are still open stand; { at, sum } with sum = part of "Σ(". */
+function openParens(tokens) {
+  const stack = [];
+  tokens.forEach((token, index) => {
+    if (token === "(") stack.push({ at: index, sum: tokens[index - 1] === "Σ" });
+    else if (token === ")") stack.pop();
+  });
+  return stack;
+}
+
+/** Cut a token list at the given operators, outside parentheses: [{ start, end }]. */
+function splitAt(tokens, start, end, operators) {
+  const parts = [];
+  let depth = 0;
+  let from = start;
+  for (let index = start; index < end; index += 1) {
+    const token = tokens[index];
+    if (token === "(") depth += 1;
+    if (token === ")") depth -= 1;
+    // A sign ("× −B") belongs to the value behind it.
+    if (depth === 0 && index > from && operators.includes(token) && !isOperator(tokens[index - 1])) {
+      parts.push({ start: from, end: index });
+      from = index + 1;
+    }
+  }
+  parts.push({ start: from, end });
+  return parts;
+}
+
+/**
+ * v2.45: Σ pressed after what it should add up. Every term that still has a
+ * list of values in it gets its own Σ: "A" becomes Σ(A), "A × B" becomes
+ * Σ(A × B), and "D + A" with a single value D becomes D + Σ(A), so D is not
+ * counted once per row. A "Σ(" that is still open is closed. Null when there
+ * is nothing left to add up.
+ */
+export function sumUp(tokens, isList) {
+  const open = openParens(tokens);
+  const outer = open.findIndex((paren) => paren.sum);
+  if (outer >= 0) return [...tokens, ...open.slice(outer).map(() => ")")];
+  const lists = (part) => {
+    let depth = 0;
+    const inside = [];
+    for (let index = part.start; index < part.end; index += 1) {
+      if (tokens[index] === "(") { depth += 1; inside.push(tokens[index - 1] === "Σ"); }
+      if (tokens[index] === ")") { depth -= 1; inside.pop(); }
+      if (isLabel(tokens[index]) && !inside.includes(true) && isList(tokens[index])) return true;
+    }
+    return false;
+  };
+  const start = open.length ? open[open.length - 1].at + 1 : 0;
+  const wrap = splitAt(tokens, start, tokens.length, ["+", "-"])
+    // Next to a sum ("Σ(A) × B") only the other factors are added up.
+    .flatMap((term) => (tokens.slice(term.start, term.end).includes("Σ") ? splitAt(tokens, term.start, term.end, ["*", "/"]) : [term]))
+    .filter(lists);
+  if (!wrap.length) return null;
+  const out = [...tokens];
+  wrap.reverse().forEach((part) => {
+    out.splice(part.end, 0, ")");
+    out.splice(part.start, 0, "Σ", "(");
+  });
+  return out;
+}
+
 /** Labels used outside every Σ (they are per row, or single values). */
 function labelsOutsideSums(tree, out = [], inSum = false) {
   if (!tree) return out;
@@ -143,11 +215,20 @@ export function createHitungPanel(adapter) {
   let lastRange = null;
   let autoSide = false;
   let rangeTip = null;
+  // v2.45: "Σ Jumlahkan" next to the header that was just clicked.
+  let sumTip = null;
   let focusId = null;
   const open = new Set();
   let message = "";
   let messageTimer = null;
-  let removed = null;
+  let stepMessage = false;
+  // v2.45: the instructions show until the first label, then behind "?".
+  let hintOpen = null;
+  // v2.45.1: a saved check that is being looked at, also while a new formula
+  // is half finished; and the labels that are waiting to be picked again.
+  let looking = false;
+  let relink = null;
+  let removed = false;
   let observer = null;
   let redecorateQueued = false;
   const listeners = new Set();
@@ -165,14 +246,93 @@ export function createHitungPanel(adapter) {
 
   function say(text) {
     message = text;
+    stepMessage = false;
     clearTimeout(messageTimer);
     messageTimer = setTimeout(() => { message = ""; renderBox(); }, 6000);
     renderBox();
   }
 
+  // ---- undo and redo (v2.45) ------------------------------------------------------
+
+  // A step is what one click or key changed in the labels, the formula or the
+  // checks. update() runs after every change, so it notices steps by itself.
+  const past = [];
+  const future = [];
+  let current = "";
+  let joinStep = false;
+
+  const takeSnapshot = () => JSON.stringify({ state, draft, group, lastColumn, lastPick, lastRange, autoSide, focusId });
+
+  /** What counts as a change: not which field is active, or which check is marked. */
+  function contentOf(snapshot) {
+    const { state: { labels, checks }, draft: { left, right } } = JSON.parse(snapshot);
+    return JSON.stringify([labels, checks, left, right]);
+  }
+
+  function forgetSteps() {
+    past.length = 0;
+    future.length = 0;
+    current = takeSnapshot();
+  }
+
+  function noteStep() {
+    const now = takeSnapshot();
+    if (contentOf(now) !== contentOf(current)) {
+      // The digits of one number are one step.
+      if (!joinStep || !past.length) past.push(current);
+      if (past.length > UNDO_LIMIT) past.shift();
+      future.length = 0;
+      removed = false;
+      looking = false;
+      if (stepMessage) message = "";
+    }
+    joinStep = false;
+    current = now;
+  }
+
+  function travel(from, to) {
+    const target = from.pop();
+    if (!target) return false;
+    to.push(takeSnapshot());
+    const labelsAndChecks = JSON.stringify(state);
+    ({ state, draft, group, lastColumn, lastPick, lastRange, autoSide, focusId } = JSON.parse(target));
+    removed = false;
+    looking = false;
+    relink = null;
+    current = target;
+    if (JSON.stringify(state) !== labelsAndChecks) save();
+    update();
+    return true;
+  }
+
+  function undo() {
+    say(travel(past, future) ? "Diurungkan. Ctrl+Y untuk mengulangi." : "Tidak ada lagi yang bisa diurungkan di Hitung.");
+    stepMessage = true;
+  }
+
+  function redo() {
+    say(travel(future, past) ? "Diulangi." : "Tidak ada lagi yang bisa diulangi di Hitung.");
+    stepMessage = true;
+  }
+
   // ---- labels and values ----------------------------------------------------------
 
   const label = (letter) => state.labels.find((entry) => entry.letter === letter) ?? null;
+
+  /** v2.45.1: what the label stood for was deleted, or its table was. */
+  const isGone = (entry) => Boolean(adapter.isGone) && entry.refs.some((ref) => adapter.isGone(ref));
+
+  /** The name as the table is now; the stored one when there is nothing to name any more. */
+  function nameOf(entry) {
+    if (!adapter.isGone || isGone(entry)) return entry.name;
+    return nameFor(entry.type, entry.refs);
+  }
+
+  function nameFor(type, refs) {
+    if (type === "group") return `${refs.length} sel`;
+    if (type === "column") return columnName(refs);
+    return type === "range" ? adapter.describeRange(refs) : adapter.describe(refs[0]);
+  }
 
   function resolve(letter) {
     const entry = label(letter);
@@ -202,7 +362,11 @@ export function createHitungPanel(adapter) {
       const item = adapter.readCell(entry.refs[0]);
       return { kind: "scalar", item: item ?? { key: "missing", text: "", rowLabel: entry.name } };
     }
-    return { kind: "vector", items: entry.refs.map((ref, index) => adapter.readCell(ref) ?? { key: `g${index}`, text: "", rowLabel: entry.name }) };
+    // Two cells of a group that were joined in the table are one value now.
+    const seen = new Set();
+    const items = entry.refs.map((ref, index) => adapter.readCell(ref) ?? { key: `g${index}`, text: "", rowLabel: entry.name })
+      .filter((item) => !seen.has(item.key) && seen.add(item.key));
+    return { kind: "vector", items };
   }
 
   const kinds = () => Object.fromEntries(state.labels.map((entry) => [entry.letter, entry.type === "cell" || entry.type === "column" ? adapter.kindOf?.(entry.refs[0]) ?? null : null]));
@@ -218,10 +382,79 @@ export function createHitungPanel(adapter) {
   function addLabel(type, refs) {
     const letter = nextLetter();
     if (!letter) { say("Label sudah 26 (A sampai Z). Hapus label yang tidak dipakai dulu."); return null; }
-    const name = type === "group" ? `${refs.length} sel` : type === "column" ? columnName(refs)
-      : type === "range" ? adapter.describeRange(refs) : adapter.describe(refs[0]);
-    state.labels.push({ letter, type, refs, name });
+    state.labels.push({ letter, type, refs, name: nameFor(type, refs) });
     return letter;
+  }
+
+  /**
+   * v2.42: a table continued on other pages brings the same column of those
+   * pages along (parts already in another label stay there).
+   */
+  function linkedRefs(ref, letter = null) {
+    const taken = (item) => state.labels.some((entry) => entry.letter !== letter && entry.type === "column" && entry.refs.some((other) => sameRef(other, item)));
+    const linked = (adapter.linkedColumns?.(ref) ?? [ref]).filter((item) => sameRef(item, ref) || !taken(item));
+    return linked.length ? linked : [ref];
+  }
+
+  // ---- labels that lost their column (v2.45.1) --------------------------------------
+
+  /** Labels of a check that stand for nothing: deleted by hand, or gone with their column. */
+  function brokenLabels(check) {
+    const letters = checkLetters(check);
+    return {
+      deleted: letters.filter((letter) => !label(letter)),
+      gone: letters.filter((letter) => label(letter) && isGone(label(letter))),
+    };
+  }
+
+  /** "B (Kolom Harga · Tabel 1 · hal. 1) dan C" */
+  function lettersText(check, letters) {
+    const texts = letters.map((letter) => {
+      const name = label(letter)?.name ?? check.names?.[letter];
+      return name ? `${letter} (${name})` : letter;
+    });
+    return texts.length > 1 ? `${texts.slice(0, -1).join(", ")} dan ${texts[texts.length - 1]}` : texts[0];
+  }
+
+  function brokenText(check, { deleted, gone }) {
+    const parts = [];
+    if (deleted.length) parts.push(`Label ${lettersText(check, deleted)} sudah dihapus.`);
+    if (gone.length) parts.push(`Isi label ${lettersText(check, gone)} sudah tidak ada di tabel.`);
+    return parts.join(" ");
+  }
+
+  /** The next column, cell or range that is clicked gets the letter that is missing. */
+  function startRelink(check) {
+    const { deleted, gone } = brokenLabels(check);
+    relink = { letters: [...deleted, ...gone].sort(), names: Object.fromEntries([...deleted, ...gone].map((letter) => [letter, label(letter)?.name ?? check.names?.[letter] ?? ""])) };
+    focusId = check.id;
+    looking = true;
+    group = null;
+    update();
+    refocus();
+  }
+
+  function relinkTo(type, refs) {
+    const letter = relink.letters.shift();
+    const entry = { letter, type, refs, name: nameFor(type, refs) };
+    const at = state.labels.findIndex((item) => item.letter >= letter);
+    if (at < 0) state.labels.push(entry);
+    else state.labels.splice(at, label(letter) ? 1 : 0, entry);
+    const done = !relink.letters.length;
+    if (done) relink = null;
+    lastPick = null;
+    save();
+    update();
+    // The check that was repaired stays marked.
+    looking = true;
+    if (done) say(`Label ${letter} sekarang ${entry.name}.`);
+    decorate();
+  }
+
+  function stopRelink() {
+    relink = null;
+    looking = false;
+    update();
   }
 
   /** Pages of a label's values: [1, 2] for a column over two pages. */
@@ -305,7 +538,10 @@ export function createHitungPanel(adapter) {
 
   function removeLabel(letter) {
     const using = usedBy(letter);
-    if (using.length && !globalThis.confirm?.(`Label ${letter} dipakai di ${using.length} cek. Kalau dihapus, cek itu tidak bisa dihitung sampai labelnya dibuat lagi. Hapus?`)) return;
+    if (using.length && !globalThis.confirm?.(`Label ${letter} dipakai di ${using.length} cek. Kalau dihapus, cek itu tidak bisa dihitung sampai kolom atau selnya dipilih ulang. Hapus?`)) return;
+    // So the check can still say what it is missing.
+    const name = label(letter) ? nameOf(label(letter)) : "";
+    using.forEach((check) => { check.names = { ...check.names, [letter]: name }; });
     state.labels = state.labels.filter((entry) => entry.letter !== letter);
     draft.left = draft.left.filter((token) => token !== letter);
     draft.right = draft.right.filter((token) => token !== letter);
@@ -317,6 +553,10 @@ export function createHitungPanel(adapter) {
   /** A click on a cell or column header while Hitung is on. */
   function onPick(ref, { add = false } = {}) {
     if (!ref) return;
+    if (relink) {
+      relinkTo(ref.kind === "column" ? "column" : "cell", ref.kind === "column" ? linkedRefs(ref, relink.letters[0]) : [ref]);
+      return;
+    }
     lastPick = null;
     if (ref.kind === "column") {
       group = null;
@@ -326,13 +566,11 @@ export function createHitungPanel(adapter) {
         lastColumn = existing.letter;
         insertColumn(existing.letter);
         update();
+        offerSum(existing.letter, ref);
         return;
       }
-      // v2.42: a table continued on other pages brings the same column of
-      // those pages along (parts already in another label stay there).
-      const taken = (item) => state.labels.some((entry) => entry.type === "column" && entry.refs.some((other) => sameRef(other, item)));
-      const linked = (adapter.linkedColumns?.(ref) ?? [ref]).filter((item) => sameRef(item, ref) || !taken(item));
-      const letter = addLabel("column", linked.length ? linked : [ref]);
+      const linked = linkedRefs(ref);
+      const letter = addLabel("column", linked);
       if (letter) {
         lastColumn = letter;
         insertColumn(letter);
@@ -342,6 +580,7 @@ export function createHitungPanel(adapter) {
         }
       }
       update();
+      if (letter) offerSum(letter, ref);
       return;
     }
     if (add) {
@@ -391,6 +630,7 @@ export function createHitungPanel(adapter) {
    * added to the range used last, so one total can cover several places.
    */
   function pickRange(refs, { add = false } = {}) {
+    if (relink) { relinkTo("range", refs); return; }
     group = null;
     const target = add && label(lastRange)?.type === "range" ? label(lastRange) : null;
     if (target) {
@@ -441,8 +681,12 @@ export function createHitungPanel(adapter) {
   /** "6 angka, jumlah 499.48", for a range that is being dragged or was made. */
   function rangeText(refs) {
     const seen = new Set();
-    const items = refs.flatMap((ref) => adapter.readRange(ref)?.items ?? [])
-      .filter((item) => !seen.has(item.key) && seen.add(item.key)).map(readItem).filter((item) => !item.empty);
+    return itemsText(refs.flatMap((ref) => adapter.readRange(ref)?.items ?? [])
+      .filter((item) => !seen.has(item.key) && seen.add(item.key)));
+  }
+
+  function itemsText(values) {
+    const items = values.map(readItem).filter((item) => !item.empty);
     const numbers = items.filter((item) => item.number !== null);
     const total = Math.round(numbers.reduce((sum, item) => sum + item.number, 0) * 1e9) / 1e9;
     const other = items.length - numbers.length;
@@ -515,6 +759,80 @@ export function createHitungPanel(adapter) {
     if (autoSide) draft.side = "right";
   }
 
+  /**
+   * The Σ key. Behind a column it adds that column up (v2.45), so clicking the
+   * Qty header and then Σ gives Σ(A); in an empty field or behind an operator
+   * it opens "Σ(" for what is clicked next.
+   */
+  function pressSum() {
+    const tokens = draft[draft.side];
+    const last = tokens[tokens.length - 1];
+    if (!tokens.length || last === "(" || isOperator(last)) { insert("Σ"); return; }
+    const summed = sumUp(tokens, (letter) => Boolean(label(letter)) && label(letter).type !== "cell");
+    if (!summed) {
+      say(sumSlices(tokens).length ? "Bagian ini sudah dijumlah."
+        : "Belum ada yang bisa dijumlah. Klik judul kolomnya dulu, lalu Σ Jumlahkan.");
+      return;
+    }
+    draft[draft.side] = summed;
+    lastPick = null;
+    // The total is there: what it should match is next.
+    autoSide = draft.side === "left" && !draft.right.length && isTotal(summed);
+    if (autoSide) draft.side = "right";
+  }
+
+  /** Σ next to the header just clicked, with the total it will give. */
+  function offerSum(letter, ref) {
+    const tokens = draft[draft.side];
+    const before = tokens[tokens.length - 2];
+    // Only where Σ adds up this column alone; "A × B" is a check per row, and
+    // so is its other side.
+    if (!active || tokens[tokens.length - 1] !== letter || (before && !["(", "+", "-"].includes(before))) return;
+    if (draft.side === "right" && draft.left.length) return;
+    const items = resolve(letter)?.items ?? [];
+    if (!mostlyNumbers(items)) return;
+    const node = btn("", "hitung-sum-tip", "Jumlahkan seluruh kolom ini");
+    node.append(el("b", "", "Σ Jumlahkan"), el("span", "", itemsText(items)));
+    node.addEventListener("mousedown", (event) => event.preventDefault());
+    node.addEventListener("click", () => { pressSum(); update(); refocus(); });
+    document.body.append(node);
+    sumTip = { node, ref };
+    placeSumTip();
+  }
+
+  function mostlyNumbers(items) {
+    const filled = items.map(readItem).filter((item) => !item.empty);
+    return filled.filter((item) => item.number !== null).length * 2 > filled.length;
+  }
+
+  /** The label when the formula is one column and nothing else yet. */
+  function loneColumn(check) {
+    const entry = check.left.length === 1 && !check.right.length ? label(check.left[0]) : null;
+    return entry && entry.type !== "cell" ? entry : null;
+  }
+
+  function hideSumTip() {
+    sumTip?.node.remove();
+    sumTip = null;
+  }
+
+  /** Above the header, also after scrolling; gone when the header is out of view. */
+  function placeSumTip() {
+    if (!sumTip) return;
+    const header = adapter.headerFor?.(sumTip.ref);
+    const box = header?.getBoundingClientRect();
+    if (!box?.width) { hideSumTip(); return; }
+    const { node } = sumTip;
+    const frame = header.closest?.(".data-table-wrap, .snip-grid-scroll")?.getBoundingClientRect();
+    const left = Math.max(0, frame?.left ?? 0);
+    const right = Math.min(window.innerWidth, frame?.right ?? window.innerWidth);
+    node.hidden = box.bottom < 0 || box.top > window.innerHeight || box.right < left || box.left > right;
+    if (node.hidden) return;
+    const above = box.top - node.offsetHeight - 6;
+    node.style.top = `${Math.round(above >= 4 ? above : box.bottom + 6)}px`;
+    node.style.left = `${Math.round(Math.max(8, Math.min(Math.max(box.left, left), window.innerWidth - node.offsetWidth - 8)))}px`;
+  }
+
   /** Is this side one total, like Σ(A) or Σ(A) × 11%? */
   function isTotal(tokens) {
     const tree = safeTree(tokens);
@@ -547,12 +865,13 @@ export function createHitungPanel(adapter) {
     const tokens = draft[draft.side];
     const last = tokens[tokens.length - 1];
     if (/^[0-9]$/.test(key) || ((key === "." || key === ",") && last && numberish(last))) {
-      if (last && numberish(last)) tokens[tokens.length - 1] = last + key;
+      joinStep = Boolean(last && numberish(last));
+      if (joinStep) tokens[tokens.length - 1] = last + key;
       else tokens.push(key);
       return true;
     }
     const op = { "+": "+", "-": "-", "*": "*", "/": "/", "(": "(", ")": ")", "%": "%", "×": "*", "÷": "/", "Σ": "Σ" }[key];
-    if (op) { insert(op); return true; }
+    if (op) { if (op === "Σ") pressSum(); else insert(op); return true; }
     if (/^[a-zA-Z]$/.test(key)) {
       const letter = key.toUpperCase();
       if (!label(letter)) { say(`Label ${letter} belum ada. Klik judul kolom atau sel di tabel untuk membuat label.`); return false; }
@@ -618,8 +937,34 @@ export function createHitungPanel(adapter) {
     return ` Label ${widest.entry.letter} berisi halaman ${pageRange(widest.pages)}, label ${short.map((part) => part.entry.letter).join(", ")} hanya halaman ${pageRange(short[0].pages)}. Ctrl + klik judul kolom ${short[0].entry.letter} di halaman ${pageRange(missing)} untuk menyambungnya.`;
   }
 
+  /**
+   * v2.45.1: a value whose tick was taken away is remembered by its row
+   * ("row@…"), not by its number ("row#4"), so it stays the same value when
+   * rows are added or deleted. Numbers of checks saved before that still work.
+   */
+  function tickedItems(check, prefix) {
+    if (prefix === "row") return anchorItems(check);
+    const slice = sumSlices([...check.left, ...check.right])[Number(prefix.slice(1))];
+    const letter = labelsIn(safeTree(slice)).find((candidate) => resolve(candidate)?.kind === "vector");
+    return letter ? resolve(letter).items : [];
+  }
+
+  function excludedNow(check) {
+    return (check.excluded ?? []).flatMap((key) => {
+      const at = key.indexOf("@");
+      if (at < 0) return [key];
+      const prefix = key.slice(0, at);
+      const index = tickedItems(check, prefix).findIndex((item) => item.key === key.slice(at + 1));
+      return index < 0 ? [] : [`${prefix}#${index}`];
+    });
+  }
+
   function result(check) {
-    const res = runCheck(check, resolve, { kinds: kinds() });
+    const broken = brokenLabels(check);
+    if (broken.deleted.length || broken.gone.length) {
+      return { status: "error", error: brokenText(check, broken), broken, rows: [], notes: [] };
+    }
+    const res = runCheck({ ...check, excluded: excludedNow(check) }, resolve, { kinds: kinds() });
     if (res.status === "error" && /^Jumlah baris berbeda/.test(res.error ?? "")) res.error += lengthHint(check);
     return res;
   }
@@ -654,7 +999,7 @@ export function createHitungPanel(adapter) {
   }
 
   function focusCheck() {
-    const pending = draftCheck();
+    const pending = looking ? null : draftCheck();
     if (pending && !pending.error) {
       try {
         parse(pending.left);
@@ -667,9 +1012,12 @@ export function createHitungPanel(adapter) {
   }
 
   function toggleExcluded(check, key) {
+    const [prefix, index] = key.split("#");
+    const item = tickedItems(check, prefix)[Number(index)];
+    const stable = item?.key ? `${prefix}@${item.key}` : key;
     const list = new Set(check.excluded ?? []);
-    if (list.has(key)) list.delete(key);
-    else list.add(key);
+    if (excludedNow(check).includes(key)) { list.delete(key); list.delete(stable); }
+    else list.add(stable);
     check.excluded = [...list];
     save();
     update();
@@ -705,20 +1053,45 @@ export function createHitungPanel(adapter) {
     const keys = el("div", "hitung-row hitung-keys-row");
     const pad = el("span", "hitung-keys");
     KEYPAD.forEach(([token, shown]) => {
-      const key = btn(shown, "hitung-key", token === "Σ" ? "Jumlahkan satu kolom: Σ(C)" : token === "%" ? "Persen: 11% = 0,11" : "");
+      const key = btn(shown, "hitung-key", token === "%" ? "Persen: 11% = 0,11" : "");
       key.addEventListener("mousedown", (event) => event.preventDefault());
       key.addEventListener("click", () => { insert(token); update(); refocus(); });
       pad.append(key);
     });
-    const back = btn("⌫", "hitung-key", "Hapus tanda terakhir (Backspace)");
-    back.addEventListener("mousedown", (event) => event.preventDefault());
-    back.addEventListener("click", () => { backspace(); update(); refocus(); });
-    pad.append(back);
-    keys.append(pad, el("p", "hitung-hint",
-      "Klik judul kolom atau sel untuk memberi label; tabel yang bersambung ke halaman lain ikut otomatis. Tarik dari sel awal ke sel akhir, atau klik lalu Shift + klik = jumlah rentang. Ctrl + klik beberapa sel = satu label; Ctrl + klik judul kolom di halaman lain = sambung atau lepas. Kolom dengan kolom dihitung per baris, Σ menjumlah satu kolom. Esc untuk keluar."));
+    const tool = (text, className, title, action) => {
+      const node = btn(text, `hitung-key ${className}`.trim(), title);
+      node.addEventListener("mousedown", (event) => event.preventDefault());
+      node.addEventListener("click", action);
+      pad.append(node);
+      return node;
+    };
+    tool("Σ Jumlahkan", "hitung-key-sum", "Klik judul kolomnya dulu, lalu tombol ini: Σ(A). Bisa juga diklik lebih dulu, sebelum kolomnya.", (event) => {
+      // The second half of a double click would open another Σ( on the other side.
+      if (event.detail > 1) return;
+      pressSum();
+      update();
+      refocus();
+    });
+    tool("⌫", "", "Hapus tanda terakhir (Backspace)", () => { backspace(); update(); refocus(); });
+    [["↶", "Urungkan", "Ctrl+Z", past, undo], ["↷", "Ulangi", "Ctrl+Y", future, redo]].forEach(([sign, name, keys, steps, action]) => {
+      const node = tool(sign, "", `${name} langkah terakhir di Hitung (${keys})`, () => { action(); refocus(); });
+      node.setAttribute("aria-label", name);
+      node.disabled = !steps.length;
+    });
+    const showHint = hintOpen ?? !(state.labels.length || state.checks.length || draft.left.length || draft.right.length);
+    const help = tool("?", "", showHint ? "Tutup cara pakai" : "Cara pakai Hitung", () => { hintOpen = !showHint; renderBox(); refocus(); });
+    help.setAttribute("aria-label", "Cara pakai Hitung");
+    help.setAttribute("aria-expanded", String(showHint));
+    keys.append(pad);
+    if (showHint) keys.append(el("p", "hitung-hint",
+      "Klik judul kolom atau sel untuk memberi label; tabel yang bersambung ke halaman lain ikut otomatis. Total satu kolom: klik judul kolomnya, lalu Σ Jumlahkan. Kolom dengan kolom (A × B) dihitung per baris. Tarik dari sel awal ke sel akhir, atau klik lalu Shift + klik = jumlah rentang. Ctrl + klik beberapa sel = satu label; Ctrl + klik judul kolom di halaman lain = sambung atau lepas. Salah klik: Ctrl+Z, ulangi dengan Ctrl+Y. Esc untuk keluar."));
     box.append(row, keys);
 
-    if (focus?.draft) box.append(previewLine(focus.result));
+    const lone = focus?.draft ? loneColumn(focus.check) : null;
+    if (lone && mostlyNumbers(resolve(lone.letter).items)) {
+      // v2.45: a column by itself is not a calculation yet; its total usually is what is wanted.
+      box.append(el("p", "hitung-preview", `${lone.letter}: ${itemsText(resolve(lone.letter).items)}. Klik Σ Jumlahkan untuk memakai jumlahnya, atau lanjutkan rumusnya.`));
+    } else if (focus?.draft) box.append(previewLine(focus.result));
     else if (draft.left.length) {
       const pending = draftCheck();
       let problem = pending?.error ?? "";
@@ -727,15 +1100,25 @@ export function createHitungPanel(adapter) {
       }
       if (problem) box.append(el("p", "hitung-preview is-pending", problem));
     }
+    if (relink) {
+      const [letter] = relink.letters;
+      const ask = el("p", "hitung-relink");
+      ask.append("Klik judul kolom atau sel di tabel untuk label ", badge(letter), relink.names[letter] ? ` (tadinya ${relink.names[letter]}). ` : ". ");
+      const cancel = btn("Batal", "hitung-link", "Esc");
+      cancel.addEventListener("click", () => { stopRelink(); refocus(); });
+      ask.append(cancel);
+      box.append(ask);
+    }
     if (message) box.append(el("p", "hitung-message", message));
 
     if (state.labels.length) {
       const strip = el("div", "hitung-labels");
       strip.append(el("span", "hitung-caption", "Label"));
       state.labels.forEach((entry) => {
-        const chip = el("span", `hitung-label-chip${group === entry.letter ? " is-building" : ""}`);
-        const pick = btn("", "hitung-label-pick", `Masukkan ${entry.letter} ke rumus`);
-        pick.append(badge(entry.letter), el("span", "", entry.name));
+        const gone = isGone(entry);
+        const chip = el("span", `hitung-label-chip${group === entry.letter ? " is-building" : ""}${gone ? " is-gone" : ""}`);
+        const pick = btn("", "hitung-label-pick", gone ? "Kolom atau selnya sudah tidak ada di tabel" : `Masukkan ${entry.letter} ke rumus`);
+        pick.append(badge(entry.letter), el("span", "", gone ? `${entry.name} (sudah tidak ada)` : nameOf(entry)));
         pick.addEventListener("mousedown", (event) => event.preventDefault());
         pick.addEventListener("click", () => { insert(entry.letter); update(); refocus(); });
         const remove = btn("✕", "hitung-label-remove", `Hapus label ${entry.letter}`);
@@ -775,7 +1158,7 @@ export function createHitungPanel(adapter) {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const key = event.key;
       if (key === "Enter") { event.preventDefault(); saveDraft(); return; }
-      if (key === "Escape") { event.preventDefault(); close(); return; }
+      if (key === "Escape") { event.preventDefault(); if (relink) { stopRelink(); refocus(); } else close(); return; }
       if (key === "Tab" || key === "=") {
         event.preventDefault();
         draft.side = key === "=" ? "right" : side === "left" ? "right" : "left";
@@ -813,16 +1196,11 @@ export function createHitungPanel(adapter) {
     }
     wrap.append(title);
     if (removed) {
-      const undo = el("p", "hitung-message");
+      const note = el("p", "hitung-message");
       const back = btn("Urungkan", "hitung-link");
-      back.addEventListener("click", () => {
-        state.checks.splice(Math.min(removed.index, state.checks.length), 0, removed.check);
-        removed = null;
-        save();
-        update();
-      });
-      undo.append("Cek dihapus. ", back);
-      wrap.append(undo);
+      back.addEventListener("click", undo);
+      note.append("Cek dihapus. ", back);
+      wrap.append(note);
     }
     results.forEach(({ check, res }) => {
       const item = el("div", `hitung-item is-${res.status}${focusId === check.id ? " is-focus" : ""}`);
@@ -831,29 +1209,48 @@ export function createHitungPanel(adapter) {
       const expr = el("span", "hitung-item-expr");
       expr.append(renderTokens(check.left));
       if (check.right.length) expr.append(el("span", "hitung-op", " = "), renderTokens(check.right));
-      head.append(expr, el("span", "hitung-item-summary", summaryOf(check, res)), el("span", "hitung-spacer"));
-      const look = btn("Lihat", "button button-small", "Tandai di tabel dan PDF");
-      look.addEventListener("click", () => { focusId = check.id; draft = { left: [], right: [], side: "left" }; update(); reveal(res); });
-      const numbers = btn(open.has(check.id) ? "Sembunyikan angka" : "Angka", "button button-small", "Angka yang dipakai");
-      numbers.addEventListener("click", () => {
-        if (open.has(check.id)) open.delete(check.id);
-        else open.add(check.id);
-        focusId = check.id;
-        update();
-      });
+      head.append(expr, el("span", "hitung-item-summary", res.broken ? `${summaryOf(check, res)} Klik Pilih ulang, atau hapus cek ini dengan ✕.` : summaryOf(check, res)), el("span", "hitung-spacer"));
+      const actions = [];
+      if (res.broken) {
+        const again = btn("Pilih ulang", "button button-small", "Klik lagi kolom atau sel untuk label yang hilang");
+        again.addEventListener("click", () => startRelink(check));
+        actions.push(again);
+      } else {
+        // The whole line shows where the check is (v2.45.1; it was a button "Lihat").
+        const look = () => { focusId = check.id; looking = true; update(); reveal(res); };
+        head.classList.add("is-clickable");
+        head.title = "Klik untuk melihat letaknya di tabel dan PDF";
+        head.tabIndex = 0;
+        head.addEventListener("click", (event) => { if (!event.target.closest?.("button")) look(); });
+        head.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter" || event.target !== head) return;
+          event.preventDefault();
+          look();
+        });
+        const numbers = btn(open.has(check.id) ? "Tutup rincian" : "Rincian", "button button-small", "Angka yang dipakai per baris, dan baris mana yang ikut dihitung");
+        numbers.setAttribute("aria-expanded", String(open.has(check.id)));
+        numbers.addEventListener("click", () => {
+          if (open.has(check.id)) open.delete(check.id);
+          else open.add(check.id);
+          focusId = check.id;
+          looking = true;
+          update();
+        });
+        actions.push(numbers);
+      }
       const remove = btn("✕", "hitung-item-remove", "Hapus cek ini");
       remove.setAttribute("aria-label", "Hapus cek ini");
       remove.addEventListener("click", () => {
-        const index = state.checks.indexOf(check);
-        state.checks.splice(index, 1);
-        removed = { check, index };
+        state.checks.splice(state.checks.indexOf(check), 1);
         if (focusId === check.id) focusId = null;
         save();
         update();
+        removed = true;
+        renderBox();
       });
-      head.append(look, numbers, remove);
+      head.append(...actions, remove);
       item.append(head);
-      if (open.has(check.id)) item.append(details(check, res));
+      if (open.has(check.id) && !res.broken) item.append(details(check, res));
       wrap.append(item);
     });
     return wrap;
@@ -1050,8 +1447,9 @@ export function createHitungPanel(adapter) {
 
   /** Per-row checks: rows coloured, plus the "Hitungan" and "Cek" columns of the mockup. */
   function decorateRows(focus) {
-    const { check, result: res } = focus;
-    if (res.mode !== "rows") return;
+    const { check, result: res, draft: pending } = focus;
+    // A column that was only just picked would be shown twice.
+    if (res.mode !== "rows" || (pending && loneColumn(check))) return;
     const anchorLetter = [...labelsIn(safeTree(check.right)), ...labelsIn(safeTree(check.left))]
       .find((letter) => resolve(letter)?.kind === "vector");
     if (!anchorLetter) return;
@@ -1107,6 +1505,8 @@ export function createHitungPanel(adapter) {
   }
 
   function update() {
+    noteStep();
+    hideSumTip();
     renderBox();
     decorate();
   }
@@ -1117,6 +1517,7 @@ export function createHitungPanel(adapter) {
     requestAnimationFrame(() => {
       redecorateQueued = false;
       if (active) decorate();
+      placeSumTip();
     });
   }
 
@@ -1163,8 +1564,27 @@ export function createHitungPanel(adapter) {
   function onKey(event) {
     if (!active || event.key !== "Escape" || event.defaultPrevented) return;
     if (document.querySelector("dialog[open]")) return;
+    if (relink) { event.preventDefault(); stopRelink(); return; }
     if (group) { group = null; update(); return; }
     close();
+  }
+
+  /**
+   * Ctrl+Z and Ctrl+Y belong to Hitung while it is on (v2.45): a table cannot
+   * be edited then, so its own undo must not run unseen underneath.
+   */
+  function onHistoryKey(event) {
+    if (!active || event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+    const key = String(event.key || "").toLowerCase();
+    if (key !== "z" && key !== "y") return;
+    if (!host || host.closest("[hidden]") || document.querySelector("dialog[open]")) return;
+    const typing = event.target?.closest?.("input, textarea, select, [contenteditable=true]");
+    if (typing && typing.type !== "checkbox") return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (key === "y" || event.shiftKey) redo();
+    else undo();
+    refocus();
   }
 
   // ---- public ----------------------------------------------------------------------------
@@ -1176,6 +1596,8 @@ export function createHitungPanel(adapter) {
     bindScopes();
     if (!observer && typeof MutationObserver === "function") observer = new MutationObserver(queueDecorate);
     document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onHistoryKey, true);
+    document.addEventListener("scroll", placeSumTip, true);
     update();
     listeners.forEach((listener) => listener());
     refocus();
@@ -1184,12 +1606,18 @@ export function createHitungPanel(adapter) {
   function close() {
     active = false;
     group = null;
+    relink = null;
     document.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onHistoryKey, true);
+    document.removeEventListener("scroll", placeSumTip, true);
+    hideSumTip();
     renderBox();
     decorate();
     observer?.disconnect();
     listeners.forEach((listener) => listener());
   }
+
+  forgetSteps();
 
   return {
     open: openIn,
@@ -1209,8 +1637,11 @@ export function createHitungPanel(adapter) {
       lastRange = null;
       autoSide = false;
       focusId = null;
-      removed = null;
+      removed = false;
+      looking = false;
+      relink = null;
       open.clear();
+      forgetSteps();
       if (active) update();
       listeners.forEach((listener) => listener());
     },
@@ -1258,7 +1689,7 @@ export function createHitungPanel(adapter) {
           const ref = resolve(letter).items[index]?.cellRef;
           if (ref?.source !== "table" || !Number.isInteger(ref.row) || !Number.isInteger(ref.column)) return null;
           // A block several columns wide has no single place in a table row.
-          if (label(letter)?.refs.some((part) => part.columnEnd > part.column)) return null;
+          if (label(letter)?.refs.some((part) => part.kind === "range" && part.columnEnd !== part.column)) return null;
           cells[letter] = { table: ref.table, row: ref.row, column: ref.column };
         }
         return vectors.length ? cells : null;
@@ -1299,7 +1730,7 @@ export function createHitungPanel(adapter) {
         compare: textual ? (res.compare ?? "text") : (check.right.length ? "number" : "calc"),
         status: res.status,
         summary: summaryOf(check, res),
-        labels: letters.map((letter) => ({ letter, name: label(letter)?.name ?? "", kind: kindMap[letter] ?? null })),
+        labels: letters.map((letter) => ({ letter, name: label(letter) ? nameOf(label(letter)) : check.names?.[letter] ?? "", kind: kindMap[letter] ?? null })),
         scalars: Object.fromEntries(scalars.map((letter) => [letter, { ...cellValue(resolve(letter).item), label: resolve(letter).item?.rowLabel ?? "" }])),
         rows,
         sums,
