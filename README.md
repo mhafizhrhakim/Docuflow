@@ -1,5 +1,7 @@
 # DocuFlow
 
+**Versi saat ini: v2.44.0** (29 Desember 2026)
+
 Aplikasi web internal untuk mengambil tabel dari invoice, PO, packing list, surat jalan, timesheet, dan dokumen sejenis. File yang bisa dibaca: PDF, Word (.docx), PNG, dan JPG. Tabel hasilnya bisa dicek, dikoreksi, disalin ke Excel, atau diekspor ke Excel/CSV.
 
 Awalnya dibuat untuk tim audit, tapi tidak terbatas di sana. Departemen lain yang sering memindahkan tabel dari dokumen ke Excel, misalnya finance, purchasing, HR, atau logistik, juga bisa memakainya. Tidak ada batas jumlah pemakai. Dokumen yang masuk bersamaan diantre dan dikerjakan sesuai kemampuan server, jadi makin banyak yang memakai, makin terasa pengaruh CPU dan RAM server pada lama proses. Pengaturannya ada di [DEPLOYMENT.md](DEPLOYMENT.md). Semua proses berjalan di server kantor. Aplikasi ini tidak memakai layanan cloud, API dari luar, atau model bahasa (LLM).
@@ -7,6 +9,17 @@ Awalnya dibuat untuk tim audit, tapi tidak terbatas di sana. Departemen lain yan
 Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan dibaca dengan OCR yang berjalan di CPU server (RapidOCR dan ONNX Runtime). Satu PDF boleh berisi halaman digital dan scan sekaligus; setiap halaman diproses sesuai jenisnya. File Word diubah dulu menjadi PDF lewat LibreOffice, dan gambar diubah menjadi halaman scan. Setelah itu prosesnya sama dengan PDF biasa.
 
 > Hasil DocuFlow membantu membaca dokumen, tetapi tidak menggantikan pemeriksaan. Sel yang meragukan diberi tanda kuning dan harus dicocokkan dengan dokumen aslinya. Panduan untuk pengguna ada di [docs/PANDUAN_PENGGUNA.md](docs/PANDUAN_PENGGUNA.md) dan bisa dibuka di aplikasi lewat tombol **? Panduan**.
+
+## Yang baru
+
+| Versi | Perubahan |
+|---|---|
+| v2.44.0 | Zoom tabel di kanan bawah panel. Tombol *Pas* menampilkan semua kolom sekaligus, dan popup ⤢ Perbesar langsung memakainya. |
+| v2.43.1 | Tombol *Layar penuh* di kanan atas dan di popup ⤢ Perbesar. |
+| v2.43.0 | *▦ Atur garis*: garis kolom, baris, dan header digeser langsung di atas PDF, termasuk header bertingkat. |
+| v2.42.0 | Tabel tanpa garis antar barang dipisah per barang, sel yang dipilih bisa digabungkan, jumlah rentang di Hitung, dan file bisa ditarik ke halaman. |
+
+Versi yang sedang berjalan bisa dilihat di `/api/health` (bagian `version`). Riwayat lengkap per versi dan alasan teknisnya ada di [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Fitur
 
@@ -25,7 +38,7 @@ Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan 
 | Scan | Stempel berwarna dihapus sebelum OCR, halaman miring diluruskan, dan sel kosong yang mencurigakan dibaca ulang dari potongan gambar yang lebih tajam. |
 | Tanda kuning | Baris dan sel yang meragukan ditandai. Ada juga pemeriksaan silang otomatis, misalnya Qty × harga yang tidak sama dengan jumlah, atau kata yang nyasar ke kolom angka. Alasan tiap tanda muncul saat kursor diarahkan ke sel. |
 | Koreksi | Klik dua kali sel atau header untuk mengubahnya. Koreksi ikut ke ekspor dan riwayat. Nama tabel juga bisa diganti. |
-| Ubah struktur tabel | Klik kanan sel (atau tombol ⋯ di pojok sel) untuk menyisipkan dan menghapus baris atau kolom, menjadikan baris sebagai header, memisah isi satu kolom menjadi dua, menggabung kolom, menggeser sel yang meleset, serta memisah atau menggabung baris. Beberapa sel yang dipilih dengan menarik mouse bisa digabungkan jadi satu tanpa ada isi yang hilang. *Atur garis* menampilkan garis tabel di atas PDF untuk digeser, ditambah, atau dihapus, termasuk batas header dan header bertingkat. Sel yang diubah diberi segitiga biru, dan setiap perubahan bisa diurungkan (Ctrl+Z) atau dikembalikan ke hasil asli. |
+| Ubah struktur tabel | Klik kanan sel (atau tombol ⋯ di pojok sel) untuk menyisipkan dan menghapus baris atau kolom, menjadikan baris sebagai header, memisah isi satu kolom menjadi dua, menggabung kolom, menggeser sel yang meleset, serta memisah atau menggabung baris. Beberapa sel yang dipilih dengan menarik mouse bisa digabungkan jadi satu (tombol *Gabungkan N sel*) tanpa ada isi yang hilang. *▦ Atur garis* menampilkan garis tabel di atas PDF untuk digeser, ditambah, atau dihapus, termasuk batas header dan header bertingkat. Sel yang diubah diberi segitiga biru, dan setiap perubahan bisa diurungkan (Ctrl+Z) atau dikembalikan ke hasil asli. |
 | Pilih area tabel | Untuk tabel yang tidak terdeteksi atau terbaca berantakan: tarik kotak di sekeliling tabel pada pratinjau, atur garis kolom, lalu klik Ambil tabel. Tabel disusun dari teks yang sudah dibaca (OCR atau teks PDF), jadi tidak ada OCR ulang. Sel yang dibaca OCR dengan yakin rendah tetap ditandai kuning. |
 | Ambil ulang tabel | Untuk tabel yang terdeteksi tapi kolomnya salah: klik kanan → *Ambil ulang tabel ini dari PDF*. Kotak dan garis kolom langsung terpasang dari tabel lama, dan hasilnya mengganti tabel itu di tempat yang sama (bukan menambah), jadi tidak ada data dobel. Kotak dari toolbar yang menimpa tabel lama juga menawarkan Ganti atau Tambah. Penggantian bisa diurungkan. |
 | Saran | Kata yang kemungkinan salah baca OCR, dicari dari teks yang berulang di dokumen yang sama. Contoh: satu baris "Ordered trom catalog" di antara puluhan baris "Ordered from catalog". Angka tidak pernah disarankan, dan tidak ada yang berubah sebelum pengguna memilih Ganti. |
@@ -33,9 +46,8 @@ Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan 
 | Baris bernomor | Baris yang hanya berisi nomor (misalnya hari libur berarsir di formulir lembur) tetap menjadi baris sendiri, dan nomor baris tidak pernah ditumpuk dalam satu sel. |
 | Ekspor | Per halaman (CSV, atau Excel yang mirip dokumen ditambah sheet data), semua halaman (Excel satu sheet per halaman dengan Daftar Isi, atau CSV per halaman dalam ZIP), gabungan Multi-document (satu sheet per dokumen), dan hasil Snip (sheet Text snip ditambah satu sheet per Table snip). Kalau ada cek Hitung, Excel-nya mendapat sheet Pengecekan dan kolom rumus di samping tabel (bisa dimatikan dengan centang *Sertakan hasil Hitung*). |
 | Pratinjau | Zoom 25–800% dengan Ctrl + scroll atau cubit touchpad, geser dengan menarik, dan tombol keyboard seperti di Adobe Acrobat. Klik baris tabel untuk melihat asalnya di PDF. Tombol ⤢ Perbesar membuka tabel dan halaman PDF-nya berdampingan. |
+| Ukuran tampilan | Tabel punya zoom sendiri (50–200%) di kanan bawah panel, dengan tombol *Pas* supaya semua kolom terlihat. *Layar penuh* memakai seluruh layar tanpa bar browser; digabung dengan ⤢ Perbesar, PDF dan tabel masing-masing mendapat setengah layar. Ukuran di layar tidak memengaruhi salinan dan ekspor. |
 | Pesan halaman | Halaman scan kosong, halaman yang terputar 90°, PDF rusak atau terpotong, PDF berpassword, dan gambar yang terlalu besar diberi pesan yang menjelaskan apa yang harus dilakukan. |
-
-Riwayat perubahan per versi dan alasan teknisnya ada di [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Cara kerja
 
@@ -52,7 +64,8 @@ progres (polling) <------------------------ per halaman:
                                                        OCR (RapidOCR, PP-OCRv6)
                                             susun tabel, judul, tanda kuning
 hasil JSON (gzip) <------------------------ hasil job, dihapus dari server setelah diambil
-tabel, koreksi, Saran, riwayat (IndexedDB)
+tabel, koreksi, Atur garis, Hitung,
+Saran, riwayat (IndexedDB)
 Excel <-- POST tabel dari browser --------> openpyxl
 ```
 
@@ -60,18 +73,25 @@ Penjelasan lebih lengkap ada di [docs/architecture.md](docs/architecture.md).
 
 ## Struktur repo
 
-- `frontend/`: Vite, HTML/CSS/JavaScript tanpa framework, PDF.js. Titik masuknya `src/js/app.js`. Tampilan tabel, koreksi, dan ekspor ada di `extraction-table.js`; alur kerja di `single-pdf.js`, `multi-document.js`, dan `history-view.js`.
+- `frontend/`: Vite, HTML/CSS/JavaScript tanpa framework, PDF.js. Titik masuknya `src/js/app.js`.
+  - `single-pdf.js`, `multi-document.js`, `snip-workflow.js`, `history-view.js`: alur kerja tiap tab.
+  - `extraction-table.js`: tampilan tabel, koreksi, salin, dan ekspor.
+  - `table-edit.js`, `cell-merge.js`, `table-lines.js`, `line-arrange.js`: ubah struktur tabel, gabungkan sel, dan Atur garis.
+  - `area-select.js`: Pilih area tabel dan Ambil ulang tabel.
+  - `hitung-*.js`: rumus, sumber nilai, dan panel Hitung.
+  - `pdf-viewer.js`, `table-maximize.js`, `table-zoom.js`, `full-screen.js`: pratinjau PDF, popup Perbesar, zoom tabel, dan layar penuh.
 - `backend/`: FastAPI, PyMuPDF, RapidOCR + ONNX Runtime, OpenCV, openpyxl, Pillow, dan LibreOffice untuk Word.
   - `api/routes/`: endpoint dokumen, ekspor, sesi, dan health.
   - `engine/document_parser.py`: mengatur proses per halaman.
   - `engine/ocr_adapter.py`: OCR, cache OCR, pelurusan dan rotasi halaman.
   - `engine/table_extraction/`: deteksi dan penyusunan tabel.
-  - `engine/book_xlsx.py`, `engine/layout_xlsx.py`: pembuatan file Excel.
+  - `engine/area_table.py`: menyusun tabel dari kotak yang ditarik pengguna.
+  - `engine/book_xlsx.py`, `engine/layout_xlsx.py`, `engine/hitung_xlsx.py`, `engine/snip_xlsx.py`: pembuatan file Excel.
   - `engine/document_conversion.py`: konversi Word dan gambar ke PDF.
   - `runtime/`: antrean job dan pembagian CPU/RAM.
   - `cache/`, `sessions/`: cache hasil, sesi browser, dan status job (SQLite).
 - `tests/`: pytest untuk backend dan `node --test` untuk frontend.
-- `tools/`: alat pendukung yang tidak ikut berjalan di aplikasi, antara lain pemasang model OCR, benchmark, audit header, rekam ulang OCR, dan cek keamanan repo.
+- `tools/`: alat pendukung yang tidak ikut berjalan di aplikasi, antara lain pemasang model OCR, benchmark, audit header, audit barang, rekam ulang OCR, dan cek keamanan repo.
 - `Dockerfile`, `docker-compose.yml`, `nginx.conf`: deployment.
 - `docs/`: panduan pengguna, arsitektur, catatan keputusan, dan laporan audit.
 
@@ -114,6 +134,16 @@ npm run dev
 - API: http://127.0.0.1:8000 (dokumentasi API di `/docs`, status di `/api/health`)
 
 Saat start, log backend menulis sumber daya yang dipakai, misalnya `DocuFlow resources: adaptive (cpu_cores=12, document_workers=6, ocr_threads_per_page=3); no fixed caps`.
+
+Untuk memperbarui ke versi terbaru:
+
+```powershell
+git pull
+npm ci
+python -m pip install -r backend\requirements-dev.txt -c backend\requirements.lock
+```
+
+Kalau memakai Docker, cukup `git pull` lalu `docker compose up --build -d`. Data di volume `docuflow-data` tetap ada.
 
 Versi semua dependency dikunci di `backend/requirements.txt`, `backend/requirements.lock`, dan `package-lock.json`. PyMuPDF sengaja ditahan di 1.27.2.3 karena versi 1.28 jauh lebih lambat untuk PDF yang berisi banyak garis vektor. Jangan menaikkan versi tanpa menjalankan tes dan benchmark.
 
@@ -163,7 +193,7 @@ Kecepatan internet hanya berpengaruh ke upload dan unduhan hasil. OCR dan ekstra
 - Cookie sesi bersifat HttpOnly, semua endpoint yang mengubah data memakai token CSRF, dan mode production mewajibkan alamat frontend yang ditulis jelas.
 - Riwayat disimpan di browser. Kalau satu akun Windows dipakai bergantian, pengguna lain di PC itu bisa membuka riwayatnya. Minta pengguna menghapus dokumen rahasia setelah selesai.
 - Nginx mengirim Content-Security-Policy, sehingga halaman hanya memuat skrip, style, worker, dan API dari server sendiri.
-- Hasil ekspor tidak pernah berisi rumus. Sel yang diawali `=`, `+`, `-`, atau `@` disimpan sebagai teks. Angka lebih dari 15 digit (NIK, NPWP, nomor rekening) juga disimpan sebagai teks supaya digit terakhirnya tidak dibulatkan Excel.
+- Isi dokumen tidak pernah menjadi rumus di file ekspor: sel yang diawali `=`, `+`, `-`, atau `@` disimpan sebagai teks. Satu-satunya rumus di Excel adalah rumus pengecekan yang dibuat DocuFlow sendiri dari cek Hitung, dan bisa dimatikan saat ekspor. Angka lebih dari 15 digit (NIK, NPWP, nomor rekening) juga disimpan sebagai teks supaya digit terakhirnya tidak dibulatkan Excel.
 - Repo ini publik dan tidak boleh berisi PDF asli, rekaman OCR, kunci jawaban, nomor rekening, nomor dokumen asli, atau nama vendor. Jalankan `python tools/repo_safety_check.py` sebelum commit (`--all` untuk memeriksa seluruh repo). Daftar nomor dokumen dan nama vendor yang dicek disimpan di `.docuflow-sensitive-terms.txt`, yang hanya ada di laptop. Tes yang memakai PDF asli juga hanya lokal, di folder `tests_local/` (`python -m pytest tests_local -q`).
 
 ## Konfigurasi
@@ -191,7 +221,7 @@ node --test tests/*.mjs
 npm run build
 ```
 
-Beberapa tes scan butuh model OCR dari `python tools/fetch_ocr_models.py`.
+Beberapa tes scan butuh model OCR dari `python tools/fetch_ocr_models.py`. Hasil di v2.44.0: 999 tes backend dan 214 tes frontend lulus, 3 dilewati karena berkas ujinya hanya ada di laptop pengembang.
 
 Aturan saat mengubah mesin ekstraksi:
 
@@ -238,6 +268,7 @@ Aturan saat mengubah mesin ekstraksi:
 - Foto HP yang diambil dari samping, gelap, atau kertasnya melengkung bisa berantakan. Foto yang lurus dari atas dan terang hasilnya setara scan.
 - Word dengan font yang tidak ada di server bisa sedikit bergeser tata letaknya setelah diubah ke PDF, tetapi isi tabelnya tetap terbaca.
 - Halaman yang lebih besar dari A0 (misalnya gambar teknik sepanjang beberapa meter) dirender dengan resolusi lebih rendah, sehingga kata yang kecil bisa hilang.
+- *Atur garis* memisahkan kata, tidak memotong kata. Garisnya lurus, jadi pada scan yang miring sebuah garis bisa mengenai sebagian teks baris sebelahnya. Mode ini belum ada di Table snip.
 - Koreksi dan riwayat tersimpan per browser. Tidak ada sinkronisasi antarpengguna.
 
 Hasil uji lengkapnya ada di [docs/AUDIT_SERAH_TERIMA_v2.32.md](docs/AUDIT_SERAH_TERIMA_v2.32.md) (keandalan dan operasional) dan [docs/AUDIT_RILIS_v2.37.md](docs/AUDIT_RILIS_v2.37.md) (akurasi header dan kolom).
