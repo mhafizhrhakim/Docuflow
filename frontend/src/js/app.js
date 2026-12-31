@@ -88,6 +88,7 @@ async function setMode(mode) {
   pageFilterBar.hidden = mode !== "pages";
   const filter = mode === "pages" ? selectedPageFilter() : "all";
   singleWorkflowElement.dataset.pageFilter = filter;
+  singleWorkflow.refreshLayout();
   multiWorkflowElement.hidden = mode !== "multi";
   historyWorkflowElement.hidden = mode !== "history";
   snipWorkflowElement.hidden = mode !== "snip";
@@ -129,6 +130,7 @@ pageFilterInputs.forEach((input) => {
     if (currentMode !== "pages") return;
     const filter = selectedPageFilter();
     singleWorkflowElement.dataset.pageFilter = filter;
+    singleWorkflow.refreshLayout();
     void singleWorkflow.setPageFilter(filter);
   });
 });

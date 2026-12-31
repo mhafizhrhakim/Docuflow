@@ -21,6 +21,7 @@
 
 import { orderedSourceTables } from "./extraction-table.js";
 import { pageRange } from "./hitung-formula.js";
+import { markCellEdited, recordEdit, snapshotTable, undoTableEdit } from "./table-edit.js";
 import { idAt, lastPlaceOf, placeOf } from "./table-places.js";
 
 export { pageRange };
@@ -93,7 +94,7 @@ export function cellBox(table, row, column) {
  * number, where } (where = "Tabel 1 · hal. 2", "Table snip 3"), ``location``
  * turns a page and box into what the viewer needs.
  */
-export function tableSource({ find, scopes, siblings = null, location = (pageNumber, bbox) => ({ pageNumber, bbox }) }) {
+export function tableSource({ find, scopes, siblings = null, onEdited = null, location = (pageNumber, bbox) => ({ pageNumber, bbox }) }) {
   function blocksFor(key) {
     return scopes().filter(Boolean).flatMap((scope) => [...scope.querySelectorAll(".extracted-table-block")])
       .filter((block) => block.__docuflowTable?.hitung_key === key);
@@ -110,6 +111,7 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
       page: Number(pageNumber) || null,
       location: bbox ? location(pageNumber, bbox, found) : null,
       cellRef: { kind: "cell", source: "table", table: key, row, column },
+      ref: { kind: "cell", source: "table", table: key, row: idAt(table, "rows", row), column: idAt(table, "columns", column) },
     };
   }
 
@@ -188,6 +190,28 @@ export function tableSource({ find, scopes, siblings = null, location = (pageNum
       if (Number.isInteger(ref.summary)) return !totalItem(found, ref);
       if (ref.kind === "range") return !blockOf(found.table, ref);
       return columnOf(found, ref) < 0 || (ref.kind === "cell" && placeOf(found.table, "rows", ref.row) < 0);
+    },
+    /**
+     * v2.46: put a corrected value in a cell of the table, as an edit like a
+     * typed one. ``back`` takes the last correction out again. False when the
+     * cell no longer holds ``from``.
+     */
+    writeCell(ref, { from, to, back = false }) {
+      const found = find(ref.table);
+      const table = found?.table;
+      const row = table ? placeOf(table, "rows", ref.row) : -1;
+      const column = columnOf(found, ref);
+      if (row < 0 || column < 0 || !Array.isArray(table.rows[row]) || cellText(table, row, column) !== from) return false;
+      if (back) {
+        undoTableEdit(table);
+        if (cellText(table, row, column) === to) { onEdited?.(table); return true; }
+      }
+      const before = snapshotTable(table);
+      table.rows[row][column] = to;
+      recordEdit(table, before);
+      markCellEdited(table, row, column);
+      onEdited?.(table);
+      return true;
     },
     readCell(ref) {
       const found = find(ref.table);

@@ -6,9 +6,11 @@ DocuFlow mengambil tabel dari PDF (digital maupun hasil scan), file Word (.docx)
 
 ## 1. Mode kerja dan format file
 
-- **Single PDF**: satu dokumen. Halaman digital dan halaman scan ditampilkan terpisah.
+- **Single PDF**: satu dokumen. Halaman digital dan halaman scan ditampilkan terpisah. Tampilannya bisa dipilih di kanan atas:
+  - **Kiri–kanan**: halaman digital di kiri, halaman scan di kanan.
+  - **Atas–bawah**: pratinjau di atas dan hasilnya tepat di bawahnya, selebar kertasnya. Kalau dokumennya campuran, pilih tab *Digital* atau *Scan* di atas pratinjau. Tabel dengan banyak kolom otomatis dilebarkan. Pilihan ini diingat untuk dokumen berikutnya.
 - **Multi-document**: beberapa dokumen sekaligus, masing-masing dalam satu kartu.
-- **Digital / Scan**: satu dokumen, tetapi hanya halaman digital (paling cepat, tanpa OCR) atau hanya halaman scan.
+- **Digital / Scan**: satu dokumen, tetapi hanya halaman digital (paling cepat, tanpa OCR) atau hanya halaman scan. Dokumen campuran boleh dipakai: yang muncul hanya jenis yang dipilih, dan di atasnya tertulis berapa halaman yang tidak ditampilkan beserta tombol untuk membukanya.
 - **🧮 Hitung** (tombol di atas tabel dan di tab Snip): beri label pada kolom atau sel, lalu cek perhitungan dan cocokkan dengan angka atau teks di dokumen. Lihat bagian 5.
 - **✂ Snip**: mengambil isian tertentu (nomor dokumen, tanggal, total, dan lainnya) atau tabel tertentu dari banyak dokumen dengan menarik kotak di PDF. Lihat bagian 4.
 - **Riwayat**: membuka lagi hasil 24 jam terakhir tanpa ekstraksi ulang.
@@ -209,7 +211,7 @@ Perubahan isi tabel tidak ikut terurungkan. Untuk itu, matikan Hitung dulu, baru
 - Rentang boleh berlanjut ke halaman berikutnya kalau tabelnya bersambung: klik sel awal, pindah halaman, lalu Shift + klik sel akhir.
 - Untuk menambah angka dari tempat lain ke jumlah yang sama, tahan Ctrl lalu tarik sel-selnya. Sel yang terpilih dua kali tetap dihitung sekali.
 - Kalau yang dibutuhkan jumlah dari beberapa rentang, tekan tombol + setelah rentang pertama; rumusnya dilanjutkan di sisi kiri.
-- Sel berisi teks di dalam rentang tidak dianggap 0. Cek ditandai *tidak bisa dicek* sampai centang sel itu dihilangkan di **Rincian**.
+- Sel berisi teks di dalam rentang tidak dianggap 0. Lihat *Isi yang bukan angka* di bawah.
 
 ### Tabel yang bersambung ke halaman berikutnya
 
@@ -246,6 +248,21 @@ Kalau kedua sisi hanya satu label (`B = C`) dan isinya bukan angka, isinya dicoc
 - Tanggal yang ditulis berbeda tetapi harinya sama dianggap cocok, misalnya "14 Nov 2026" dan "14/11/2026".
 
 Di tab Snip, kolom bertipe Teks selalu dicocokkan sebagai teks, walaupun isinya berupa angka (misalnya nomor PO "00123").
+
+### Isi yang bukan angka
+
+Kalau ada isi yang bukan angka, misalnya `5.O` atau `N/A`, daftarnya langsung muncul di bawah rumus dan selnya diberi kotak kuning di tabel. Untuk setiap isi ada dua pilihan:
+
+- **Betulkan**: kalau OCR salah baca. Isi angka yang benar di kotaknya (kalau bisa ditebak, usulannya sudah terisi), lalu klik **Betulkan**. Isi selnya di tabel ikut berubah. Klik nama barisnya untuk melihat tempatnya di PDF.
+- **Jangan dihitung**: kalau isinya memang bukan angka. Isi sel tetap ada di tabel, hanya tidak ikut dihitung, dan tampil dicoret.
+
+Kalau jumlahnya banyak, klik **Jangan hitung semua yang bukan angka**. Daftarnya ditampilkan dulu untuk diperiksa sebelum dikeluarkan.
+
+Angka yang hanya ketempelan titik atau koma di ujungnya, misalnya `5.`, langsung dibaca 5. Di bawah rumus tertulis *Dirapikan otomatis* supaya bisa dicocokkan dengan PDF.
+
+### Memilih angka yang ikut dihitung
+
+Klik **Pilih yang dihitung** di sebelah hasil rumus, lalu hilangkan centang pada baris yang tidak seharusnya ikut, misalnya barang yang dicoret di dokumen karena tidak diterima. DocuFlow tidak mengenali coretan seperti itu, jadi baris seperti ini perlu dikeluarkan sendiri. Di bawah rumus tertulis apa saja yang *Tidak dihitung*, dan **Hitung lagi** memasukkannya kembali. Semua langkah ini bisa dibatalkan dengan Ctrl+Z.
 
 ### Hasil hitung
 
@@ -308,7 +325,7 @@ Klik pratinjau atau tabel untuk memilih panel. Panel yang aktif diberi garis bir
 
 ## 9. Batasan yang perlu dicek manual
 
-- **Tulisan tangan** tidak dibaca. Di kolom Paraf/TTD, aplikasi hanya menandai ada (✓) atau tidaknya coretan.
+- **Tulisan tangan** sering salah baca, karena OCR-nya dibuat untuk teks cetak. Bentuk tabelnya bisa mengikuti kertas, tetapi isinya, terutama nominal, harus dicocokkan satu per satu. Salah baca bisa menghasilkan angka yang kelihatan wajar (misalnya 750.000 menjadi 150.000) tanpa tanda kuning. Di kolom Paraf/TTD, aplikasi biasanya hanya menandai ada (✓) atau tidaknya coretan.
 - **Teks yang tertutup stempel atau coretan** bisa tidak terbaca. Stempel biru atau merah pada scan berwarna dihapus sebelum dibaca, tetapi pada scan hitam-putih atau grayscale stempel menyatu dengan teks. Baris yang terkena stempel atau coretan selalu ditandai kuning, dan nomor barangnya tetap muncul walaupun isinya tidak terbaca.
 - **Tabel tanpa garis yang barisnya diawali teks biasa** (bukan nomor atau kode) hanya terdeteksi kalau header-nya bergaris bawah atau berwarna latar. Kalau header-nya juga polos, tabel seperti itu tidak bisa dibedakan dari teks biasa yang kebetulan sejajar.
 - **Sisa deskripsi yang hanya satu baris di awal halaman** kadang tidak bisa dibedakan dari judul kelompok (misalnya "DECK STORES"). Kalau tidak ada petunjuk lain di dokumennya, barisnya tetap ditampilkan di tempatnya sebagai baris sendiri. Pindahkan sendiri isinya kalau memang milik barang di halaman sebelumnya. Sebaliknya, judul kelompok yang tercetak di baris paling bawah halaman bisa terbaca sebagai baris terakhir deskripsi barang di atasnya.

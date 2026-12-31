@@ -107,7 +107,7 @@ _OCR_CACHE_DIR = (
     else settings.data_dir / "ocr-cache"
 )
 _LEGACY_OCR_CACHE_DIR = Path(__file__).resolve().parents[1] / "storage" / "work" / "ocr-cache"
-_OCR_CACHE_VERSION = 8  # 8: v2.29 colored stamp ink (ring/box stamps) removed before OCR; 6: v2.22 glued words split at visible gaps; 5: perspective-rectified frame + matrix
+_OCR_CACHE_VERSION = 9  # 9: v2.47 pen writing no longer erased as a stamp; 8: v2.29 colored stamp ink (ring/box stamps) removed before OCR; 6: v2.22 glued words split at visible gaps; 5: perspective-rectified frame + matrix
 _STAMP_DETECTOR_VERSION = 2
 # Size backstop only (age limits below do most of the cleaning): the budget
 # follows free disk space, never below this floor. DOCUFLOW_OCR_CACHE_MAX_MB
@@ -1174,6 +1174,11 @@ def _has_stamp_border(region_mask: Any) -> bool:
 
     Round and rectangular stamps have a printed border. Colored printed text
     (a blue form template, a red heading) has none, and is never erased.
+
+    v2.47: the outline has to be drawn, not only suggested. Lines of blue pen
+    writing close together also touch the edge of their own block all the way
+    round, letter by letter, and six written amounts were erased as a "stamp".
+    A printed border is one stroke that runs around the whole mark.
     """
     import cv2
     import numpy as np
@@ -1190,13 +1195,27 @@ def _has_stamp_border(region_mask: Any) -> bool:
     if len(largest) < 20:
         return False
 
+    # Small gaps of a worn border are bridged, the space between text lines is not.
+    pieces = cv2.morphologyEx(region_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    _count, labels, stats, _centers = cv2.connectedComponentsWithStats((pieces > 0).astype(np.uint8), connectivity=8)
+    around = (stats[:, cv2.CC_STAT_WIDTH] >= 0.6 * width) & (stats[:, cv2.CC_STAT_HEIGHT] >= 0.6 * height)
+    around[0] = False
+    # A borderless mark of large printed capitals ("RECEIVED" with a tall first
+    # letter over the date) has one letter about as high as the whole mark.
+    tall_letter = bool((
+        (stats[1:, cv2.CC_STAT_HEIGHT] >= 0.7 * height) & (stats[1:, cv2.CC_STAT_WIDTH] <= 0.35 * width)
+        & (stats[1:, cv2.CC_STAT_AREA] >= 0.25 * stats[1:, cv2.CC_STAT_HEIGHT] * stats[1:, cv2.CC_STAT_WIDTH])
+    ).any())
+    drawn = cv2.dilate(around[labels].astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
     def coverage(points: list[tuple[float, float]]) -> float:
-        hits = 0
+        hits = border = 0
         for x, y in points:
             xi, yi = int(round(x)), int(round(y))
             if 0 <= xi < width and 0 <= yi < height and near[yi, xi]:
                 hits += 1
-        return hits / max(1, len(points))
+                border += int(drawn[yi, xi] > 0)
+        return hits / max(1, len(points)) if tall_letter or border >= 0.6 * hits else 0.0
 
     (cx, cy), (major, minor), angle = cv2.fitEllipse(largest)
     theta = np.deg2rad(angle)

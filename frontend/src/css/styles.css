@@ -944,12 +944,33 @@ button:disabled { opacity: .47; cursor: not-allowed !important; }
 .page-filter-bar[hidden] { display: none; }
 .page-filter-option { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 650; }
 .page-filter-option small { color: #64748b; font-weight: 500; }
-#single-workflow[data-page-filter="digital"] [data-page-kind="scan"],
-#single-workflow[data-page-filter="scan"] [data-page-kind="digital"] { display: none; }
-#single-workflow[data-page-filter="digital"] .preview-grid,
-#single-workflow[data-page-filter="scan"] .preview-grid,
-#single-workflow[data-page-filter="digital"] .extraction-grid,
-#single-workflow[data-page-filter="scan"] .extraction-grid { grid-template-columns: minmax(0, 1fr); }
+.page-filter-note { display: inline-flex; align-items: center; gap: 10px; margin: 0 0 0 auto; color: #4a5a75; }
+.page-filter-note[hidden] { display: none; }
+.page-filter-note.is-empty { color: #8a5200; font-weight: 650; }
+
+/* v2.47: "Atas–bawah" and Digital / Scan show one kind of page in one column,
+   as wide as the sheet; --sheet-width grows for a table with many columns. */
+#single-workflow[data-layout="stack"][data-view="digital"] [data-page-kind="scan"],
+#single-workflow[data-layout="stack"][data-view="scan"] [data-page-kind="digital"] { display: none; }
+#single-workflow[data-layout="stack"] .preview-grid,
+#single-workflow[data-layout="stack"] .extraction-grid { grid-template-columns: minmax(0, 1fr); }
+#single-workflow[data-layout="stack"] :is(.preview-grid, .extraction-grid, .view-tabs) {
+  width: 100%;
+  max-width: var(--sheet-width, 1000px);
+  margin-left: auto;
+  margin-right: auto;
+}
+#single-workflow[data-layout="stack"] .extraction-grid.is-hitung-wide { max-width: none; }
+.layout-switch { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: #f1f4f9; }
+.layout-switch[hidden] { display: none; }
+.layout-switch button { min-height: 28px; padding: 4px 11px; border: 0; border-radius: 7px; background: none; color: #52617a; font: inherit; font-size: 12px; font-weight: 650; white-space: nowrap; cursor: pointer; }
+.layout-switch button:hover { color: var(--ink); }
+.layout-switch button.active { background: #fff; color: #1a56db; box-shadow: 0 1px 3px rgba(23, 32, 51, .14); }
+.layout-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.view-tabs { display: flex; margin-bottom: 10px; border: 0; padding: 0; background: none; }
+.view-tabs button { border: 1px solid var(--line); background: #f8fafd; }
+.view-tabs button.active { border-color: #9db9ea; }
+@media (max-width: 900px) { #layout-switch { display: none; } }
 
 /* v2.33: "Perbesar" — the table panel opens as a popup over its own half of
    the screen (digital/left card on the left, scan/right card on the right);
@@ -1542,6 +1563,19 @@ body.has-cell-drag .table-cell-more { display: none; }
 .hitung-preview.is-bad, .hitung-preview.is-error { border-color: #f3c1bd; background: #fff1f0; color: #7a1c15; }
 .hitung-preview.is-ok { border-color: #bfe0c9; background: #f0f9f3; color: #1d5a35; }
 .hitung-preview.is-similar { border-color: #f1d58a; background: #fff8e1; color: #5f4300; }
+.hitung-fix { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid #f1d58a; border-radius: 8px; background: #fffaf0; font-size: 12.5px; }
+.hitung-item > .hitung-fix { margin: 0 10px 10px; }
+.hitung-fix-title { margin: 0; color: #5f4300; }
+.hitung-fix-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 6px 8px; border-radius: 7px; background: #fff; border: 1px solid var(--line-soft); }
+.hitung-fix-place { padding: 0; border: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
+.hitung-fix-place:hover { color: var(--accent); text-decoration: underline; }
+.hitung-fix-text { color: #9a3412; font-weight: 700; }
+.hitung-fix-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.hitung-fix-input { width: 92px; height: 30px; padding: 0 8px; border: 1px solid #b8cbe9; border-radius: 7px; font: inherit; text-align: right; }
+.hitung-fix-foot { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.hitung-out-note { margin: 0; color: #22406f; font-size: 12px; line-height: 1.6; }
+.hitung-box > .hitung-details { max-height: 260px; overflow: auto; padding: 0 10px 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.ask-dialog-list { max-height: 220px; margin: 0; padding: 8px 10px 8px 26px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; line-height: 1.6; }
 .hitung-status-dot { font-weight: 800; }
 .hitung-message { margin: 0; color: #22406f; font-size: 12px; }
 .hitung-link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; font-weight: 700; cursor: pointer; text-decoration: underline; }
@@ -1601,6 +1635,8 @@ td.hitung-verdict.is-error, td.hitung-verdict.is-skip { color: var(--muted); fon
 .is-hitung-on td[data-column-index], .is-hitung-on th[data-source-column], .is-hitung-on td.snip-cell, .is-hitung-on th[data-field] { cursor: cell; }
 .is-hitung-on td[data-column-index]:hover, .is-hitung-on th[data-source-column]:hover, .is-hitung-on td.snip-cell:hover { box-shadow: inset 0 0 0 2px rgba(18, 100, 245, .35); }
 td.hitung-tint, th.hitung-tint { background-color: color-mix(in srgb, var(--hitung-color) 11%, #fff) !important; }
+td.hitung-out { color: #8a94a6 !important; text-decoration: line-through; }
+td.hitung-not-number { box-shadow: inset 0 0 0 2px #e0a100; }
 td.hitung-tint.is-hitung-building { box-shadow: inset 0 0 0 2px var(--hitung-color); }
 /* v2.42: a range being dragged, with its running total. */
 .is-hitung-on td[data-summary-index] { cursor: cell; }

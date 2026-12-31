@@ -9,6 +9,22 @@ from .models import CellOCREvidence, TableResult, ValidationFinding
 from .text_utils import _NUMERIC_TOKEN_RE, _clean_cell, _is_numeric_token
 
 
+# Item numbers missing between two rows are named one by one up to here.
+_LONGEST_SEQUENCE_GAP = 200
+
+
+# "1.250.000", "Rp 1.250.000,-", "(1,250,000.00)": thousands set apart.
+_GROUPED_AMOUNT = re.compile(r"(?:rp\.?|idr)?[(+\-−]?\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?\)?(?:[.,]?-)?", re.I)
+
+
+# "850,00", "47.5", "120": an amount too small to have thousands.
+_SMALL_AMOUNT = re.compile(r"(?:rp\.?|idr)?[(+\-−]?(?:0|[1-9]\d{0,2})(?:[.,]\d{1,2})?\)?(?:[.,]?-)?", re.I)
+
+
+def _is_grouped_amount(value: str) -> bool:
+    return bool(_GROUPED_AMOUNT.fullmatch(re.sub(r"\s*([.,])\s*", r"\1", value).replace("Rp ", "Rp").strip()))
+
+
 def _ocr_confidence_for_bbox(page: Any, bbox: Any) -> float | None:
     """Average confidences of OCR word boxes intersecting a source region."""
     if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
@@ -35,8 +51,13 @@ def _ocr_confidence_for_bbox(page: Any, bbox: Any) -> float | None:
             confidences.append(max(0.0, min(1.0, confidence)))
     return round(sum(confidences) / len(confidences), 4) if confidences else None
 
-def _has_ocr_text_in_bbox(page: Any, bbox: Any) -> bool:
-    """Whether OCR actually returned a non-empty word inside a source cell."""
+def _has_ocr_text_in_bbox(page: Any, bbox: Any, *, centered: bool = False) -> bool:
+    """Whether OCR actually returned a non-empty word inside a source cell.
+
+    ``centered`` (v2.47) asks for a word whose middle lies in the cell. Pen
+    writing is taller than its line, and the boxes of a tilted page overlap a
+    little: a word of the row above is not text missing from this cell.
+    """
     if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
         return False
     try:
@@ -53,7 +74,10 @@ def _has_ocr_text_in_bbox(page: Any, bbox: Any) -> bool:
             ix1, iy1 = float(item["x1"]), float(item["y1"])
         except (KeyError, TypeError, ValueError):
             continue
-        if min(x1, ix1) > max(x0, ix0) and min(y1, iy1) > max(y0, iy0):
+        if centered:
+            if x0 <= (ix0 + ix1) / 2.0 <= x1 and y0 <= (iy0 + iy1) / 2.0 <= y1:
+                return True
+        elif min(x1, ix1) > max(x0, ix0) and min(y1, iy1) > max(y0, iy0):
             return True
     return False
 
@@ -80,6 +104,7 @@ def _annotate_ocr_table_review(page: Any, table: TableResult) -> None:
     cell_bboxes = table.get("cell_source_bboxes") or []
 
     numeric_lane_columns: set[int] = set()
+    amount_columns: set[int] = set()
     for column_index in range(column_count):
         column_values = [
             _clean_cell(row[column_index])
@@ -95,6 +120,12 @@ def _annotate_ocr_table_review(page: Any, table: TableResult) -> None:
             and numeric_count / len(column_values) >= 0.70
         ):
             numeric_lane_columns.add(column_index)
+            continue
+        # v2.47: a column of amounts written "1.250.000" is not seen as numbers
+        # above, so a misread amount ("2.400. C00") passed without a mark.
+        grouped = sum(_is_grouped_amount(value) for value in column_values)
+        if len(column_values) >= 5 and grouped / len(column_values) >= 0.60:
+            amount_columns.add(column_index)
 
     if table.get("header_source") == "partial_observed_labels":
         # A partially labelled source grid is not the same as OCR failing to
@@ -171,7 +202,7 @@ def _annotate_ocr_table_review(page: Any, table: TableResult) -> None:
             )
             confidence = _ocr_confidence_for_bbox(page, bbox)
             confidences.append(confidence)
-            if not value and _has_ocr_text_in_bbox(page, bbox):
+            if not value and _has_ocr_text_in_bbox(page, bbox, centered=bool(table.get("faint_rules"))):
                 flags[column_index] = True
                 row_flags[row_index] = True
                 if "ocr_text_not_assigned_to_cell" not in row_reasons[row_index]:
@@ -221,6 +252,24 @@ def _annotate_ocr_table_review(page: Any, table: TableResult) -> None:
                         "value": value,
                         "source_bbox": bbox or (row_bboxes[row_index] if row_index < len(row_bboxes) else None),
                     })
+            elif value and column_index in amount_columns and not (
+                _is_grouped_amount(value) or _SMALL_AMOUNT.fullmatch(value.replace("Rp ", "Rp").strip()) or value.isdigit()
+            ):
+                flags[column_index] = True
+                row_flags[row_index] = True
+                if "unexpected_text_in_numeric_lane" not in row_reasons[row_index]:
+                    row_reasons[row_index].append("unexpected_text_in_numeric_lane")
+                issues.append({
+                    "code": "unexpected_text_in_numeric_lane",
+                    "message": (
+                        f'"{value}" bukan nominal yang utuh, padahal kolom ini berisi nominal; '
+                        "cocokkan dengan PDF sumber."
+                    ),
+                    "row_index": row_index,
+                    "column_index": column_index,
+                    "value": value,
+                    "source_bbox": bbox or (row_bboxes[row_index] if row_index < len(row_bboxes) else None),
+                })
             elif confidence is not None and confidence < 0.75:
                 flags[column_index] = True
                 row_flags[row_index] = True
@@ -294,6 +343,11 @@ def _annotate_ocr_table_review(page: Any, table: TableResult) -> None:
             left_row, left_id = left
             right_row, right_id = right
             if right_id <= left_id + 1:
+                continue
+            if right_id - left_id > _LONGEST_SEQUENCE_GAP:
+                # v2.47: not the next item number but another kind of number, for
+                # example a date read as "15040126" under the numbers 1 to 9.
+                # Listing every number in between used up all memory.
                 continue
             suspected = list(range(left_id + 1, right_id))
             for row_index in (left_row, right_row):

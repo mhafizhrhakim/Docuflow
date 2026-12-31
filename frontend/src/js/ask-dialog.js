@@ -1,6 +1,6 @@
 /**
  * A short question with a few buttons, used where an action needs a choice
- * first. Resolves to the id of the chosen button, or null for Batal / Esc.
+ * first; ``items`` lists what it is about (v2.46). Resolves to the id of the chosen button, or null for Batal / Esc.
  */
 
 function element(tag, className, text) {
@@ -10,7 +10,7 @@ function element(tag, className, text) {
   return node;
 }
 
-export function askChoice({ title: heading, text, note = "", choices }) {
+export function askChoice({ title: heading, text, items = [], note = "", choices }) {
   return new Promise((resolve) => {
     const dialog = element("dialog", "split-dialog drop-dialog");
     const body = element("div", "split-dialog-form");
@@ -35,6 +35,11 @@ export function askChoice({ title: heading, text, note = "", choices }) {
       actions.append(button);
     });
     body.append(title, element("p", "drop-dialog-text", text));
+    if (items.length) {
+      const list = element("ul", "ask-dialog-list");
+      items.forEach((item) => list.append(element("li", null, item)));
+      body.append(list);
+    }
     if (note) body.append(element("p", "split-dialog-note", note));
     body.append(actions);
     dialog.append(body);

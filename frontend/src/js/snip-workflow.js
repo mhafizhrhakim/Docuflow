@@ -225,7 +225,15 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
         rowLabel: entry.name,
         location: value?.page && Array.isArray(value?.bbox) ? { docKey: ref.doc, pageNumber: value.page, bbox: value.bbox } : null,
         cellRef: { kind: "cell", source: "snip", field: ref.field, doc: ref.doc },
+        ref: { kind: "cell", source: "snip", field: ref.field, doc: ref.doc },
       };
+    },
+    writeCell(ref, { from, to }) {
+      if (String(session.cell(ref.doc, ref.field)?.text ?? "").trim() !== from) return false;
+      session.editCell(ref.doc, ref.field, to);
+      persist();
+      renderText();
+      return true;
     },
     readColumn(ref) {
       if (!session.field(ref.field)) return null;
@@ -282,6 +290,7 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
       return snip ? { table: snip.table, pageNumber: snip.pageNumber, where: `Table snip ${snip.number}`, docKey: snip.docKey } : null;
     },
     scopes: () => [tablePanel],
+    onEdited: () => { persist(); renderTables(); },
     location: (pageNumber, bbox, found) => ({ docKey: found.docKey, pageNumber, bbox }),
   });
   const pick = (ref) => (ref?.source === "snip" ? textSource : snipTables);
@@ -292,6 +301,7 @@ export function createSnipWorkflow({ root, getSingleDocument = () => null }) {
     passThrough: (target) => Boolean(target?.closest?.("input, select, a, summary, .snip-field-remove, .snip-doc-remove, .snip-add-column, .snip-doc-name, .table-maximize-button, .extracted-table-title button")),
     readCell: (ref) => pick(ref).readCell(ref),
     isGone: (ref) => pick(ref).isGone(ref),
+    writeCell: (ref, change) => pick(ref).writeCell(ref, change),
     readColumn: (ref) => pick(ref).readColumn(ref),
     describe: (ref) => pick(ref).describe(ref),
     kindOf: (ref) => pick(ref).kindOf(ref),

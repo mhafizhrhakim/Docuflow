@@ -1144,6 +1144,7 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                             "source_bbox": [round(float(value), 2) for value in pre_box],
                         })
 
+            entry_rows = _rows_with_blank_repeats(candidate, source_indexes, data_start, threshold)
             sparse_numbered_rows: list[tuple[int, list[str], Any, list[str]]] = []
             sparse_context_entry: dict[int, int] = {}
             for index in range(data_start, len(rows)):
@@ -1196,7 +1197,7 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                         if best_target is not None:
                             row[best_target[1]] = _clean_cell(source_text)
                 populated = [cell for cell in row if cell and cell.strip()]
-                sparse_number = len(populated) < threshold and bool(row) and row_number_value(row[0]) is not None
+                sparse_number = len(populated) < threshold and index not in entry_rows and bool(row) and row_number_value(row[0]) is not None
                 if sparse_number:
                     # v2.33: a numbered row with few filled cells (an empty
                     # weekend line, "3 | x | x | Izin Sakit") is decided after
@@ -1204,7 +1205,7 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
                     # Its usual context entry is kept until then.
                     sparse_numbered_rows.append((index, row, row_bbox, raw_row))
                     sparse_context_entry[index] = len(context_rows)
-                if len(populated) < threshold:
+                if len(populated) < threshold and index not in entry_rows:
                     if row_bbox and any(re.search(r"[A-Za-zÀ-ž]", cell) for cell in populated):
                         context = {
                             "type": "possible_section_heading" if len(populated) == 1 else "unclassified_context",
@@ -1406,6 +1407,97 @@ def build_native_detector(helpers: Mapping[str, Any]) -> dict[str, Callable[...,
         '_build_document_form_table': _build_document_form_table,
         '_extract_from_native_candidates': _extract_from_native_candidates,
     }
+
+
+_CLOSING_LABEL = re.compile(
+    r"\b(?:sub\s*-?\s*total|grand\s*total|total|jumlah|sum|dpp|ppn|pph|vat|gst|tax|pajak|disc(?:ount)?|diskon"
+    r"|potongan|ongkir|ongkos|freight|shipping|rounding|pembulatan|saldo|balance|carried|brought|terbilang"
+    r"|deposit|dp|down\s*payment|net(?:t|to)?|gross|bruto|materai|meterai)\b", re.I,
+)
+_AMOUNT = re.compile(r"\d{1,3}(?:[.,\s]{1,2}\d{3})+|\d{4,}")
+
+
+def _rows_with_blank_repeats(
+    candidate: dict[str, Any], source_indexes: list[int], data_start: int, threshold: int,
+) -> set[int]:
+    """Printed rows of a scan with too few filled cells that are entries all the same (v2.47).
+
+    In a register the repeated cells (vendor, invoice number) are often left
+    empty or bridged with a bracket: "Kamar tambahan | 740.000". Such a row
+    has too few cells to count as an item and its amount disappeared from the
+    table. It is an entry when it is as high as the other rows, uses the text
+    and the amount column the full rows use, does not read as a total, and the
+    table has at least two of them.
+
+    A pre-printed form with many equal lines and no item numbers goes further:
+    every written line is an entry there, also one with a single cell (the
+    second half of a long name, a corrected amount, a date), because the lines
+    are the rows. Marks in the signature column alone do not make an entry.
+    """
+    if candidate.get("strategy") != "ocr_raster_grid" or candidate.get("open_rows"):
+        return set()
+    rows = candidate.get("rows") or []
+    boxes = candidate.get("row_bboxes") or []
+    if len(boxes) < len(rows):
+        return set()
+    lanes = list(source_indexes) if source_indexes else list(range(max((len(row) for row in rows), default=0)))
+    if len(lanes) < 4:
+        return set()
+
+    def cells(index: int) -> dict[int, str]:
+        row = rows[index]
+        return {lane: str(row[lane]).strip() for lane in lanes if lane < len(row) and row[lane] and str(row[lane]).strip()}
+
+    def tall(index: int) -> float:
+        return float(boxes[index][3]) - float(boxes[index][1])
+
+    full = [index for index in range(data_start, len(rows)) if len(cells(index)) >= threshold]
+    if len(full) < 4:
+        return set()
+    height = median([tall(index) for index in full])
+
+    def share(lane: int, test: Callable[[str], Any], filled_only: bool = False) -> float:
+        values = [cells(index).get(lane, "") for index in full]
+        if filled_only:
+            values = [value for value in values if value]
+            if len(values) < max(3, 0.25 * len(full)):
+                return 0.0
+        return sum(bool(test(value)) for value in values) / len(values)
+
+    def words(value: str) -> bool:
+        return bool(re.search(r"[A-Za-zÀ-ž]{3,}", value))
+
+    amounts = {lane for lane in lanes if share(lane, _AMOUNT.search) >= 0.6}
+    texts = {lane for lane in lanes if lane not in amounts and share(lane, words) >= 0.6}
+    bands = [tall(index) for index in range(data_start, len(rows))] + [
+        float(band.get("row_bbox", (0, 0, 0, 0))[3]) - float(band.get("row_bbox", (0, 0, 0, 0))[1])
+        for band in candidate.get("empty_bands") or []
+    ]
+    numbered = share(lanes[0], lambda value: row_number_value(value) is not None)
+    form = (
+        len(bands) >= 15 and numbered < 0.3
+        and sum(abs(band - height) <= 0.15 * height for band in bands) >= 0.85 * len(bands)
+    )
+    written = texts | {lane for lane in lanes if lane not in amounts and share(lane, words, True) >= 0.6}
+    found, lone = set(), set()
+    for index in range(data_start, len(rows)):
+        filled = cells(index)
+        if not filled or len(filled) >= threshold or not 0.6 * height <= tall(index) <= 1.5 * height:
+            continue
+        if any(_CLOSING_LABEL.search(value) for value in filled.values()):
+            continue
+        text = [lane for lane in texts if words(filled.get(lane, ""))]
+        amount = [lane for lane in amounts if _AMOUNT.search(filled.get(lane, ""))]
+        if text and amount and min(text) < max(amount):
+            found.add(index)
+        elif form and (
+            amount or any(words(filled.get(lane, "")) for lane in written)
+            or len(re.findall(r"\w", filled.get(lanes[0], ""))) >= 4  # only the date
+        ):
+            lone.add(index)
+    if form:
+        return found | lone
+    return found if len(found) >= 2 else set()
 
 
 def _attach_open_row_context(

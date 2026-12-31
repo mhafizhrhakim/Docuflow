@@ -28,13 +28,19 @@
  * v2.45: every change to the labels, the formula or the checks is a step that
  * Ctrl+Z takes back and Ctrl+Y brings again (see "undo and redo"), and Σ
  * after a column adds that column up: click its header, then Σ.
+ *
+ * v2.46: a value that is no number is listed under the formula with what can
+ * be done about it (writeCell(ref, { from, to, back }) corrects the table), and
+ * values can be left out before the check is saved.
  */
 
+import { askChoice } from "./ask-dialog.js";
 import {
   LETTERS,
   describeResult,
   displayTokens,
   formatNumber,
+  guessNumber,
   isLabel,
   labelColor,
   labelsIn,
@@ -201,11 +207,14 @@ function labelsOutsideSums(tree, out = [], inSum = false) {
   return out;
 }
 
+/** ``excluded``: keys of values the formula being built leaves out (v2.46). */
+const emptyDraft = () => ({ left: [], right: [], side: "left", excluded: [] });
+
 export function createHitungPanel(adapter) {
   let state = normalizeState(adapter.load?.());
   let host = null;
   let active = false;
-  let draft = { left: [], right: [], side: "left" };
+  let draft = emptyDraft();
   let group = null;
   let lastColumn = null;
   // v2.42: what the last click on a cell put into the formula ({ ref, letter,
@@ -228,6 +237,13 @@ export function createHitungPanel(adapter) {
   // is half finished; and the labels that are waiting to be picked again.
   let looking = false;
   let relink = null;
+  // v2.46: corrected cells ({ ref, from, to }) in the order they were made, so
+  // Ctrl+Z can take them back; what is typed in a correction field; the open
+  // list of values under the formula; and long lists shown in full.
+  let fixes = [];
+  const typed = new Map();
+  let draftOpen = false;
+  const showAll = new Set();
   let removed = false;
   let observer = null;
   let redecorateQueued = false;
@@ -261,12 +277,12 @@ export function createHitungPanel(adapter) {
   let current = "";
   let joinStep = false;
 
-  const takeSnapshot = () => JSON.stringify({ state, draft, group, lastColumn, lastPick, lastRange, autoSide, focusId });
+  const takeSnapshot = () => JSON.stringify({ state, draft, fixes, group, lastColumn, lastPick, lastRange, autoSide, focusId });
 
   /** What counts as a change: not which field is active, or which check is marked. */
   function contentOf(snapshot) {
-    const { state: { labels, checks }, draft: { left, right } } = JSON.parse(snapshot);
-    return JSON.stringify([labels, checks, left, right]);
+    const { state: { labels, checks }, draft: { left, right, excluded }, fixes: corrected } = JSON.parse(snapshot);
+    return JSON.stringify([labels, checks, left, right, excluded, corrected]);
   }
 
   function forgetSteps() {
@@ -276,6 +292,7 @@ export function createHitungPanel(adapter) {
   }
 
   function noteStep() {
+    if (!draft.left.length && !draft.right.length) { draft.excluded = []; draftOpen = false; }
     const now = takeSnapshot();
     if (contentOf(now) !== contentOf(current)) {
       // The digits of one number are one step.
@@ -295,11 +312,15 @@ export function createHitungPanel(adapter) {
     if (!target) return false;
     to.push(takeSnapshot());
     const labelsAndChecks = JSON.stringify(state);
-    ({ state, draft, group, lastColumn, lastPick, lastRange, autoSide, focusId } = JSON.parse(target));
+    const made = fixes;
+    ({ state, draft, fixes, group, lastColumn, lastPick, lastRange, autoSide, focusId } = JSON.parse(target));
     removed = false;
     looking = false;
     relink = null;
     current = target;
+    // One of the two lists is the beginning of the other.
+    made.slice(fixes.length).reverse().forEach(({ ref, from: before, to: after }) => adapter.writeCell(ref, { from: after, to: before, back: true }));
+    fixes.slice(made.length).forEach(({ ref, from: before, to: after }) => adapter.writeCell(ref, { from: before, to: after }));
     if (JSON.stringify(state) !== labelsAndChecks) save();
     update();
     return true;
@@ -884,7 +905,10 @@ export function createHitungPanel(adapter) {
   function draftCheck() {
     if (!draft.left.length) return null;
     try {
-      return { left: prepare(draft.left), right: prepare(draft.right), excluded: [] };
+      const [left, right] = [prepare(draft.left), prepare(draft.right)];
+      // A value left out counts nowhere: not in any Σ, not as a row.
+      const places = ["row", ...sumSlices([...left, ...right]).map((_, index) => `Σ${index}`)];
+      return { left, right, excluded: draft.excluded.flatMap((key) => places.map((place) => `${place}@${key}`)), draft: true };
     } catch (error) {
       return { error: error.message };
     }
@@ -903,8 +927,10 @@ export function createHitungPanel(adapter) {
     }
     if (![...check.left, ...check.right].some(isLabel)) { say("Rumus harus memakai paling sedikit satu label."); return; }
     const id = `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    state.checks.push({ id, left: check.left, right: check.right, excluded: [] });
-    draft = { left: [], right: [], side: "left" };
+    const rows = result(check).mode === "rows";
+    const excluded = check.excluded.filter((key) => (rows || !key.startsWith("row@")) && excludedNow({ ...check, excluded: [key] }).length);
+    state.checks.push({ id, left: check.left, right: check.right, excluded });
+    draft = emptyDraft();
     lastPick = null;
     autoSide = false;
     focusId = id;
@@ -971,7 +997,160 @@ export function createHitungPanel(adapter) {
 
   function summaryOf(check, res) {
     const pages = res.status === "error" ? [] : checkPages(check);
-    return `${describeResult(res)}${pages.length ? ` · halaman ${pageRange(pages)}` : ""}`;
+    const parts = [describeResult(res)];
+    if (pages.length) parts.push(`halaman ${pageRange(pages)}`);
+    // Per row "dilewati" is counted already.
+    const out = leftOut(res).length;
+    if (out) parts.push(`${out} tidak dihitung`);
+    const tidied = tidiedItems(check, res).length;
+    if (tidied) parts.push(`${tidied} angka dirapikan`);
+    return parts.join(" · ");
+  }
+
+  // ---- values that are no number, and values left out (v2.46) ------------------------
+
+  const sumEntries = (res) => (res.notes ?? []).filter((note) => note.type === "sum").flatMap((note) => note.used);
+
+  /** Values taken out of a Σ: [{ key, item }]. */
+  const leftOut = (res) => sumEntries(res).filter((entry) => entry.excluded);
+
+  /** What keeps a check from being computed: [{ key, item }], key null when it cannot be left out. */
+  function problemsOf(res) {
+    const found = sumEntries(res).filter((entry) => !entry.excluded && !entry.skip && entry.bad).map((entry) => ({ key: entry.key, item: entry.bad }));
+    (res.rows ?? []).filter((row) => row.status === "error" && row.bad)
+      .forEach((row) => found.push({ key: res.mode === "rows" ? row.key : null, item: row.bad }));
+    return found.filter((entry, index) => found.findIndex((other) => other.key === entry.key && other.item.key === entry.item.key) === index);
+  }
+
+  /** Numbers read without a stray mark ("5." as 5), as far as they count. */
+  function tidiedItems(check, res) {
+    if (res.broken) return [];
+    const out = new Set(leftOut(res).map((entry) => entry.item?.key));
+    return checkLetters(check).flatMap((letter) => {
+      const value = resolve(letter);
+      return value?.kind === "vector" ? value.items : value?.item ? [value.item] : [];
+    }).map(readItem).filter((item, index, list) => item.tidied && !out.has(item.key) && list.findIndex((other) => other.key === item.key) === index);
+  }
+
+  /** Correct a cell from the list: the table itself is edited. */
+  function fixValue(item, text) {
+    const to = String(text ?? "").trim();
+    if (readItem({ text: to }).number === null) { say("Isi dengan angka, misalnya 5 atau 1,250.50."); return; }
+    if (!adapter.writeCell?.(item.ref, { from: item.text, to })) { say("Sel ini sudah berubah. Cek lagi isinya di tabel."); return; }
+    fixes = [...fixes, { ref: item.ref, from: item.text, to }];
+    typed.delete(item.key);
+    say(`${item.rowLabel}: "${item.text}" diganti jadi ${to} di tabel. Salah? Tekan Ctrl+Z.`);
+    update();
+    refocus();
+  }
+
+  async function leaveOutAll(check, problems) {
+    const ask = adapter.ask ?? askChoice;
+    const answer = await ask({
+      title: `Keluarkan ${problems.length} isi yang bukan angka dari hitungan?`,
+      text: "Yang tidak akan dihitung:",
+      items: problems.map(({ item }) => `${item.rowLabel}: "${item.text}"`),
+      note: "Isi tabel tidak dihapus. Bisa dibatalkan dengan Ctrl+Z.",
+      choices: [{ id: "yes", label: "Ya, jangan dihitung" }],
+    });
+    if (answer !== "yes") { refocus(); return; }
+    setExcluded(check, problems.map((entry) => entry.key), true);
+    say(`${problems.length} isi yang bukan angka tidak dihitung.`);
+    refocus();
+  }
+
+  /** The row a value is in, as a link to its place in the PDF. */
+  function placeLink(item) {
+    const node = btn(item.rowLabel || "Nilai", "hitung-fix-place", "Lihat di PDF");
+    node.addEventListener("click", () => { if (item.location) adapter.locate(item.location); });
+    return node;
+  }
+
+  /** "2 isi bukan angka": every value with its two ways out, right where the problem is reported. */
+  function problemList(check, res) {
+    const problems = problemsOf(res);
+    if (!problems.length) return null;
+    const box = el("div", "hitung-fix");
+    const counted = sumEntries(res).filter((entry) => entry.v !== null && !entry.excluded).length + (res.rows ?? []).filter((row) => typeof row.left === "number").length;
+    // Misread numbers ("4.O") say nothing about the column.
+    const words = problems.filter(({ item }) => !guessNumber(item.text)).length;
+    const wrongColumn = words > 2 && words > counted;
+    const intro = el("p", "hitung-fix-title");
+    intro.append(el("strong", "", `${problems.length} isi bukan angka. `), wrongColumn
+      ? "Sepertinya kolom ini memang bukan kolom angka. Kalau salah pilih, tekan Ctrl+Z."
+      : "Salah baca? Betulkan angkanya. Memang bukan angka? Pilih Jangan dihitung.");
+    box.append(intro);
+    const id = check.draft ? "draft" : check.id;
+    const shown = showAll.has(id) ? problems : problems.slice(0, wrongColumn ? 3 : 5);
+    shown.forEach(({ key, item }) => {
+      const line = el("div", "hitung-fix-row");
+      line.append(placeLink(item), el("span", "hitung-fix-text", `"${item.text}"`));
+      const buttons = el("span", "hitung-fix-actions");
+      if (item.ref && adapter.writeCell) {
+        const input = el("input", "hitung-fix-input");
+        input.type = "text";
+        input.inputMode = "decimal";
+        input.dataset.fix = `${id}:${item.key}`;
+        input.value = typed.get(item.key) ?? guessNumber(item.text);
+        input.placeholder = "angka";
+        input.setAttribute("aria-label", `Angka yang benar untuk ${item.rowLabel}`);
+        input.addEventListener("input", () => typed.set(item.key, input.value));
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") { event.preventDefault(); fixValue(item, input.value); }
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); refocus(); }
+        });
+        const fix = btn("Betulkan", "button button-small", "Ganti isi sel ini di tabel dengan angka di sebelah kiri");
+        fix.addEventListener("click", () => fixValue(item, input.value));
+        buttons.append(input, fix);
+      }
+      if (key) {
+        const skip = btn("Jangan dihitung", "button button-small", "Isi sel tetap ada di tabel, hanya tidak ikut dihitung");
+        skip.addEventListener("click", () => { setExcluded(check, [key], true); refocus(); });
+        buttons.append(skip);
+      }
+      line.append(buttons);
+      box.append(line);
+    });
+    const foot = el("div", "hitung-fix-foot");
+    if (shown.length < problems.length) {
+      const more = btn(`Tampilkan ${problems.length - shown.length} lagi`, "hitung-link");
+      more.addEventListener("click", () => { showAll.add(id); renderBox(); });
+      foot.append(more);
+    }
+    const removable = problems.filter((entry) => entry.key);
+    if (removable.length > 1) {
+      const all = btn(`Jangan hitung semua yang bukan angka (${removable.length})`, "hitung-link", "Daftarnya ditampilkan dulu sebelum dikeluarkan");
+      all.addEventListener("click", () => { void leaveOutAll(check, removable); });
+      foot.append(all);
+    }
+    if (foot.children.length) box.append(foot);
+    return box;
+  }
+
+  /** Under the formula: what is left out, and numbers that were tidied up. */
+  function draftNotes(check, res) {
+    const nodes = [];
+    const out = leftOut(res);
+    if (out.length) {
+      const line = el("p", "hitung-out-note");
+      line.append(el("strong", "", `Tidak dihitung (${out.length}): `));
+      out.slice(0, 4).forEach((entry, index) => {
+        const again = btn("Hitung lagi", "hitung-link");
+        again.addEventListener("click", () => { setExcluded(check, [entry.key], false); refocus(); });
+        line.append(`${index ? " · " : ""}${entry.item?.rowLabel ?? "Nilai"} "${entry.item?.text ?? ""}" `, again);
+      });
+      if (out.length > 4) line.append(` · dan ${out.length - 4} lagi`);
+      nodes.push(line);
+    }
+    const tidied = tidiedItems(check, res);
+    if (tidied.length) {
+      const line = el("p", "hitung-out-note is-tidied");
+      line.append(el("strong", "", "Dirapikan otomatis: "));
+      tidied.slice(0, 4).forEach((item, index) => line.append(index ? " · " : "", placeLink(item), ` "${item.text}" dibaca ${formatNumber(item.number, item.decimals)}`));
+      line.append(`${tidied.length > 4 ? ` · dan ${tidied.length - 4} lagi` : ""}. Cocokkan dengan PDF.`);
+      nodes.push(line);
+    }
+    return nodes;
   }
 
   /** Items of the first column label of a check: what its rows are. */
@@ -1012,14 +1191,22 @@ export function createHitungPanel(adapter) {
   }
 
   function toggleExcluded(check, key) {
-    const [prefix, index] = key.split("#");
-    const item = tickedItems(check, prefix)[Number(index)];
-    const stable = item?.key ? `${prefix}@${item.key}` : key;
-    const list = new Set(check.excluded ?? []);
-    if (excludedNow(check).includes(key)) { list.delete(key); list.delete(stable); }
-    else list.add(stable);
-    check.excluded = [...list];
-    save();
+    setExcluded(check, [key], !excludedNow(check).includes(key));
+  }
+
+  /** Leave values out of a check, or take them in again; also while it is still a formula (v2.46). */
+  function setExcluded(check, keys, out) {
+    const list = new Set(check.draft ? draft.excluded : check.excluded ?? []);
+    keys.forEach((key) => {
+      const [prefix, index] = key.split("#");
+      const item = tickedItems(check, prefix)[Number(index)];
+      const stable = check.draft ? item?.key : item?.key ? `${prefix}@${item.key}` : key;
+      if (!stable) return;
+      if (out) list.add(stable);
+      else { list.delete(stable); list.delete(key); }
+    });
+    if (check.draft) draft.excluded = [...list];
+    else { check.excluded = [...list]; save(); }
     update();
   }
 
@@ -1033,19 +1220,19 @@ export function createHitungPanel(adapter) {
       return;
     }
     host.hidden = false;
-    const hadFocus = host.contains(document.activeElement) ? document.activeElement?.dataset?.side : null;
+    const within = host.contains(document.activeElement) ? document.activeElement : null;
+    const hadFocus = within?.dataset?.side;
+    const fixing = within?.dataset?.fix;
     const box = el("div", "hitung-box");
 
     const row = el("div", "hitung-row");
     row.append(el("span", "hitung-caption", "Rumus"), field("left", "klik kolom atau sel"),
       el("span", "hitung-caption", "cocokkan dengan"), field("right", "opsional"));
     const focus = focusCheck();
-    if (focus?.draft && focus.result.mode) {
-      row.append(el("span", "hitung-chip", focus.result.mode === "rows" ? "per baris" : "satu nilai"));
-    }
+    if (focus?.draft && focus.result.mode === "rows") row.append(el("span", "hitung-chip", "per baris"));
     row.append(el("span", "hitung-spacer"));
     const clear = btn("Hapus", "button button-small", "Kosongkan rumus");
-    clear.addEventListener("click", () => { draft = { left: [], right: [], side: "left" }; lastPick = null; autoSide = false; update(); });
+    clear.addEventListener("click", () => { draft = emptyDraft(); lastPick = null; autoSide = false; update(); });
     const keep = btn("Simpan cek", "button button-small button-primary", "Enter");
     keep.addEventListener("click", saveDraft);
     row.append(clear, keep);
@@ -1091,7 +1278,22 @@ export function createHitungPanel(adapter) {
     if (lone && mostlyNumbers(resolve(lone.letter).items)) {
       // v2.45: a column by itself is not a calculation yet; its total usually is what is wanted.
       box.append(el("p", "hitung-preview", `${lone.letter}: ${itemsText(resolve(lone.letter).items)}. Klik Σ Jumlahkan untuk memakai jumlahnya, atau lanjutkan rumusnya.`));
-    } else if (focus?.draft) box.append(previewLine(focus.result));
+    } else if (focus?.draft) {
+      const problems = problemList(focus.check, focus.result);
+      // The list below says which values; no need to say it twice.
+      const line = previewLine(problems && focus.result.error ? { ...focus.result, error: "Belum bisa dihitung. Bereskan dulu yang di bawah ini." } : focus.result);
+      const pickable = focus.result.mode === "rows" || sumEntries(focus.result).length;
+      if (pickable) {
+        const choose = btn(draftOpen ? "Tutup daftar" : "Pilih yang dihitung", "button button-small", "Daftar semua angkanya, dengan centang untuk yang ikut dihitung");
+        choose.setAttribute("aria-expanded", String(draftOpen));
+        choose.addEventListener("click", () => { draftOpen = !draftOpen; renderBox(); refocus(); });
+        line.append(el("span", "hitung-spacer"), choose);
+      }
+      box.append(line);
+      if (problems) box.append(problems);
+      box.append(...draftNotes(focus.check, focus.result));
+      if (draftOpen && pickable) box.append(details(focus.check, focus.result));
+    }
     else if (draft.left.length) {
       const pending = draftCheck();
       let problem = pending?.error ?? "";
@@ -1136,6 +1338,7 @@ export function createHitungPanel(adapter) {
     host.replaceChildren(box);
     // Focus goes back to the side being typed in (Tab may just have switched it).
     if (hadFocus) host.querySelector(`.hitung-field[data-side="${draft.side}"]`)?.focus({ preventScroll: true });
+    if (fixing) [...host.querySelectorAll(".hitung-fix-input")].find((input) => input.dataset.fix === fixing)?.focus({ preventScroll: true });
   }
 
   function refocus() {
@@ -1250,6 +1453,8 @@ export function createHitungPanel(adapter) {
       });
       head.append(...actions, remove);
       item.append(head);
+      const problems = res.broken ? null : problemList(check, res);
+      if (problems) item.append(problems);
       if (open.has(check.id) && !res.broken) item.append(details(check, res));
       wrap.append(item);
     });
@@ -1277,7 +1482,7 @@ export function createHitungPanel(adapter) {
         const first = el("td");
         first.append(tick);
         const text = entry.item?.text ?? "";
-        const reading = entry.skip ? "kosong, tidak ikut" : entry.err ? entry.err : `"${text}" dibaca ${formatNumber(entry.v)}`;
+        const reading = entry.skip ? "kosong, tidak ikut" : entry.err ? entry.err : `"${text}" dibaca ${formatNumber(entry.v)}${entry.item?.tidied ? " (dirapikan, cek PDF)" : ""}`;
         tr.append(first, el("td", "", entry.item?.rowLabel ?? `Nilai ${entry.index + 1}`), el("td", "hitung-muted", reading),
           el("td", "hitung-num", entry.v === null ? "—" : formatNumber(entry.v)));
         if (!entry.excluded && !entry.skip && entry.v !== null) total += entry.v;
@@ -1353,7 +1558,7 @@ export function createHitungPanel(adapter) {
 
   // ---- marks on the tables and the PDF ------------------------------------------
 
-  const DECOR_CLASSES = ["hitung-tint", "hitung-row-ok", "hitung-row-bad", "hitung-row-similar", "hitung-row-error", "hitung-row-skip", "is-hitung-building"];
+  const DECOR_CLASSES = ["hitung-tint", "hitung-out", "hitung-not-number", "hitung-row-ok", "hitung-row-bad", "hitung-row-similar", "hitung-row-error", "hitung-row-skip", "is-hitung-building"];
 
   function clearDecor(scope) {
     scope.querySelectorAll(".hitung-added").forEach((node) => {
@@ -1403,6 +1608,9 @@ export function createHitungPanel(adapter) {
         if (!dim) marks.push(...labelMarks(entry, color));
       });
       if (focus?.result) {
+        const paint = (item, name) => { if (item?.ref) adapter.cellsFor(item.ref).forEach((cell) => cell.classList.add(name)); };
+        leftOut(focus.result).forEach((entry) => paint(entry.item, "hitung-out"));
+        problemsOf(focus.result).forEach((entry) => paint(entry.item, "hitung-not-number"));
         decorateRows(focus);
         focus.result.rows?.filter((row) => row.status === "bad" || row.status === "error").forEach((row) => {
           if (!row.location?.bbox) return;
@@ -1631,7 +1839,7 @@ export function createHitungPanel(adapter) {
     /** A new document: labels and checks of that document. */
     reset(saved) {
       state = normalizeState(saved);
-      draft = { left: [], right: [], side: "left" };
+      draft = emptyDraft();
       group = null;
       lastPick = null;
       lastRange = null;
@@ -1640,6 +1848,10 @@ export function createHitungPanel(adapter) {
       removed = false;
       looking = false;
       relink = null;
+      fixes = [];
+      typed.clear();
+      showAll.clear();
+      draftOpen = false;
       open.clear();
       forgetSteps();
       if (active) update();

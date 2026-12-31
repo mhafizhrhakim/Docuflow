@@ -159,21 +159,53 @@ const isBareLabel = (tree) => tree?.type === "label";
 
 // ---- values ------------------------------------------------------------------
 
+/** Marks OCR leaves behind a number: "5." or "1,250 ·". */
+const STRAY_END = /[\s.,:;|_·•~`]+$/;
+const STRAY_START = /^[\s:;|_·•~`]+/;
+
+/**
+ * v2.46: a number with a stray mark around it ("5." is 5). Only marks that
+ * cannot change the value are dropped; a dot or comma in front stays, since
+ * ",5" may be a half. Null when it is no number without them either.
+ */
+function tidyNumber(text) {
+  const clean = text.replace(STRAY_START, "").replace(STRAY_END, "");
+  return clean !== text && clean ? parseNumber(clean) : null;
+}
+
+/**
+ * What a misread number probably was: "5.O" → "5.0", "25 KGS" → "25". Only
+ * offered in the field where it is corrected, never used by itself.
+ */
+export function guessNumber(text) {
+  const raw = String(text ?? "").trim();
+  if (!/\d/.test(raw)) return "";
+  const swapped = raw.replace(/[OoQD]/g, "0").replace(/[Il|!]/g, "1").replace(/[Ss]/g, "5").replace(/B/g, "8").replace(/\s+/g, "");
+  const alone = raw.match(/^[^\d]*(\d[\d.,]*)[^\d]*$/)?.[1] ?? "";
+  // Letters inside a number are misread digits; a word behind it is a unit.
+  const order = /\d\s*[a-z]{2,}\.?$/i.test(raw) ? [alone] : [swapped, alone];
+  return order.map((option) => option.replace(STRAY_END, "")).find((option) => option && parseNumber(option)) ?? "";
+}
+
 /**
  * One value as read from the document: { key, text, rowLabel, location,
  * kind } where kind is "number" | "date" | "text" | null (unknown: guess).
- * read() adds { number, decimals, empty, date }.
+ * read() adds { number, decimals, empty, date }, and tidied when a stray
+ * mark was left out to read the number (v2.46).
  */
 export function readItem(item) {
   const text = String(item?.text ?? "").trim();
-  const parsed = text ? parseNumber(text) : null;
+  const exact = text ? parseNumber(text) : null;
+  const date = text ? parseDate(text) : null;
+  const parsed = exact ?? (text && !date ? tidyNumber(text) : null);
   return {
     ...item,
     text,
+    tidied: Boolean(parsed && !exact),
     empty: !text || Boolean(item?.skipped),
     number: parsed ? (parsed.percent ? parsed.value / 100 : parsed.value) : null,
     decimals: parsed ? parsed.decimals + (parsed.percent ? 2 : 0) : 0,
-    date: text ? parseDate(text) : null,
+    date,
   };
 }
 
@@ -204,7 +236,7 @@ export function evaluate(tree, resolve, { excluded = new Set(), sums = { count: 
       const element = (raw) => {
         const item = readItem(raw);
         if (item.empty) return { v: null, skip: "kosong", decimals: 0, item };
-        if (item.number === null) return { v: null, err: `"${item.text}" bukan angka`, decimals: 0, item };
+        if (item.number === null) return { v: null, err: `"${item.text}" bukan angka`, bad: item, decimals: 0, item };
         return { v: item.number, decimals: item.decimals, item };
       };
       if (value.kind === "vector") return { kind: "vector", items: value.items.map(element), letter: tree.letter };
@@ -243,7 +275,7 @@ export function evaluate(tree, resolve, { excluded = new Set(), sums = { count: 
       if (problems.length) {
         const first = problems[0];
         const label = elements[first.index]?.item?.rowLabel ?? `nilai ${first.index + 1}`;
-        return scalar(null, { err: `Σ tidak bisa dihitung: ${label}, ${first.err}${problems.length > 1 ? ` (+${problems.length - 1} lagi)` : ""}. Hilangkan centangnya kalau memang tidak ikut.`, decimals });
+        return scalar(null, { err: `Σ belum bisa dihitung: ${label}, ${first.err}${problems.length > 1 ? ` (+${problems.length - 1} lagi)` : ""}.`, decimals });
       }
       return scalar(roundFloat(total), { decimals });
     }
@@ -263,8 +295,8 @@ function roundFloat(value) {
 
 function operate(op, a, b) {
   if (a.skip || b.skip) return { v: null, skip: a.skip || b.skip, decimals: 0, item: a.item ?? b.item };
-  if (a.err) return { v: null, err: a.err, decimals: 0, item: a.item ?? b.item };
-  if (b.err) return { v: null, err: b.err, decimals: 0, item: a.item ?? b.item };
+  if (a.err) return { v: null, err: a.err, bad: a.bad, decimals: 0, item: a.item ?? b.item };
+  if (b.err) return { v: null, err: b.err, bad: b.bad, decimals: 0, item: a.item ?? b.item };
   if (a.v === null || b.v === null) return { v: null, err: "tidak bisa dihitung", decimals: 0, item: a.item ?? b.item };
   const decimals = Math.max(a.decimals ?? 0, b.decimals ?? 0);
   const item = a.item ?? b.item;
@@ -370,7 +402,7 @@ export function runCheck({ left: leftTokens, right: rightTokens = [], excluded =
     const row = { index, key, rowLabel, location, left: a?.v ?? null, right: b?.v ?? null, excluded: vector && excludedSet.has(key) };
     if (row.excluded) row.status = "skip";
     else if (a?.skip || b?.skip) { row.status = "skip"; row.err = "ada sel kosong"; }
-    else if (a?.err || (b && b.err)) { row.status = "error"; row.err = a?.err || b.err; }
+    else if (a?.err || (b && b.err)) { row.status = "error"; row.err = a?.err || b.err; row.bad = a?.err ? a.bad : b.bad; }
     else if (!b) row.status = "calc";
     else {
       const tolerance = UNIT(b.decimals ?? 0);
@@ -414,6 +446,7 @@ function compareLabels(leftLetter, rightLetter, resolve, excludedSet, declared) 
       if (a.number === null || b.number === null) {
         row.status = "error";
         row.err = `"${a.number === null ? a.text : b.text}" bukan angka`;
+        row.bad = a.number === null ? a : b;
       } else {
         row.left = a.number;
         row.right = b.number;

@@ -893,3 +893,33 @@ Label Hitung menyimpan nomor kolom dan baris. Kalau setelah itu sebuah kolom dis
 Batasan: *Geser sel* di satu baris memindahkan isi sel, sedangkan label untuk satu sel tetap di kolomnya semula. Nama label di panel menampilkan isi sel yang sekarang ditunjuk.
 
 Hasil: node 240 lulus (15 baru) dan pytest 999 lulus. Salah satu tes barunya menjalankan 4.000 perubahan tabel acak (sisip, hapus, gabung, pecah, urungkan, ulangi) dan memastikan label sel dan rentang selalu menunjuk isinya sendiri atau melaporkan hilang. Di browser dengan backend asli: sisip dan hapus kolom, Atur garis, Ambil ulang tabel, hapus tabel, Riwayat, tab Snip, dan Excel dengan rumus yang tetap di kolom yang benar.
+
+## Isi yang bukan angka di Hitung (v2.46.0, 2026-12-30)
+Pesan *"5." bukan angka. Hilangkan centangnya kalau memang tidak ikut* menyuruh pengguna mencari centang yang baru ada setelah cek disimpan dan Rincian dibuka. Di kasus itu menghilangkan centang juga keliru: jumlahnya memang 5, titiknya sisa OCR.
+
+- **Masalah dan jalan keluarnya di satu tempat.** Setiap isi yang bukan angka didaftar di bawah rumus dengan *Betulkan* dan *Jangan dihitung*, tanpa menyimpan cek dulu. Cek yang sudah disimpan memakai daftar yang sama.
+- **Betulkan mengubah tabelnya**, bukan hanya hitungannya, supaya tabel, Hitung, dan Excel tidak berbeda. Dicatat sebagai editan sel biasa, dan Ctrl+Z di Hitung mengembalikannya.
+- **Tanda sisa di ujung angka dirapikan** (`5.`, `| 25`), dan selalu diberi keterangan. Titik atau koma di depan tidak dirapikan karena `,5` bisa berarti setengah. Huruf di dalam angka (`5.O`) hanya diusulkan di kotak isian, tidak pernah dipakai sendiri.
+- **Mengeluarkan banyak isi sekaligus** menampilkan daftarnya dulu. Isi tabel tidak dihapus. Kalau sebagian besar kolom berisi kata, yang disarankan adalah memeriksa pilihan kolomnya.
+- **Centang di pinggir tabel tidak dipakai**, karena di sana sudah ada centang untuk memilih baris yang disalin. Yang dikeluarkan tampil dicoret di tabel.
+
+Batasan: baris yang dicoret tangan di scan tidak dikenali dan tetap ikut dihitung sampai dikeluarkan lewat *Pilih yang dihitung*. Total yang tercetak di bawah tabel tidak bisa dibetulkan dari daftar ini.
+
+Hasil: node 250 lulus (10 baru) dan pytest 999 lulus. Di browser dengan backend asli: Single PDF, popup Perbesar di 1366 × 768, Text snip, Riwayat, dan Excel.
+
+## Garis tabel yang pudar, formulir yang diisi tangan, dan tampilan Atas–bawah (v2.47.0, 2026-12-30)
+Buku tanda terima 14 halaman hasil scan (formulir tercetak, diisi tangan) keluar sebagai pecahan tabel satu baris. Garisnya terlihat jelas oleh mata, tetapi di gambar hanya deretan titik abu-abu, dan kertasnya miring sekitar 1°.
+
+- **Garis dicari dengan suara, bukan sambungan.** Detektor lama butuh garis yang utuh. `faint_rules.py` meluruskan halaman dulu, membagi lebarnya menjadi potongan pendek, dan menganggap sebuah posisi garis kalau sebagian besar potongannya bertinta. Garis kolom juga harus berdiri sendiri: di baris yang sebelahnya kosong pun garisnya tetap ada. Itu yang membedakannya dari tulisan yang sejajar ke bawah.
+- **Detektor lama tetap diutamakan.** Yang baru hanya dipakai kalau tabel yang sama tidak terbaca (kurang dari 60% barisnya) atau ada kolom yang hilang. Karena itu dokumen yang sudah benar tidak berubah.
+- **Baris yang selnya sebagian kosong tetap baris.** Baris "keterangan + nominal" dulu dianggap konteks lalu tidak tampil sama sekali. Sekarang dipertahankan kalau setinggi baris lain, memakai kolom teks dan nominal yang sama, dan bukan total. Di formulir dengan minimal 15 garis yang jaraknya sama dan tanpa nomor barang, setiap garis yang berisi tulisan menjadi satu baris.
+- **Nama kolom yang terlalu pudar** diisi dari halaman lain hanya kalau formulirnya sama, dan dicatat di tabel (`header_from_other_pages`).
+- **Tulisan pulpen biru terhapus sebagai stempel.** Baris tulisan yang rapat menyentuh tepi kotaknya di semua sisi, jadi lolos syarat "punya bingkai". Sekarang bingkainya harus berupa satu goresan yang mengelilingi, atau satu huruf besar setinggi capnya.
+- **Memori habis karena nomor yang hilang.** Pemeriksaan nomor urut menulis setiap nomor di antara dua baris. Tanggal yang terbaca `15040126` di bawah nomor 1–9 membuatnya menulis 20 juta nomor dan server mati. Selisih di atas 200 sekarang dianggap jenis angka lain. Ini bisa terjadi di dokumen apa pun sejak sebelum v2.47.
+- **Nominal bertitik** (`1.250.000`) sekarang dikenali sebagai kolom angka oleh pemeriksaan tanda kuning, jadi `2.400. C00` ditandai.
+- **Atas–bawah** memakai satu kolom selebar kertas. Untuk dokumen campuran dipilih tab, bukan ditumpuk, supaya tidak perlu menggulir melewati pratinjau yang lain. Saat Hitung dibuka, panel tabelnya melebar penuh seperti biasa.
+
+Batasan: isi tulisan tangan tetap sering salah baca dan sebagian tidak ditandai. Baris yang dicoret tetap ikut. Garis yang sama sekali tidak terlihat di gambar tidak bisa ditemukan.
+
+Hasil: 14 dari 14 halaman contoh menjadi satu tabel dengan 6 kolom (sebelumnya 7, sebagian dengan baris yang hilang), dan waktu bacanya naik dari 119 menjadi 141 detik. Korpus 237 dokumen buatan tidak berubah.
+Tes: node 254 lulus (4 baru) dan pytest 1014 lulus (15 baru). Di browser dengan backend asli: kedua tampilan, tab Digital dan Scan, Hitung yang ikut pindah tab, Perbesar, Riwayat, dan Digital / Scan dengan dokumen campuran.

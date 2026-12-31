@@ -1,6 +1,6 @@
 # DocuFlow
 
-**Versi saat ini: v2.45.1** (29 Desember 2026)
+**Versi saat ini: v2.47.0** (30 Desember 2026)
 
 Aplikasi web internal untuk mengambil tabel dari invoice, PO, packing list, surat jalan, timesheet, dan dokumen sejenis. File yang bisa dibaca: PDF, Word (.docx), PNG, dan JPG. Tabel hasilnya bisa dicek, dikoreksi, disalin ke Excel, atau diekspor ke Excel/CSV.
 
@@ -14,6 +14,8 @@ Halaman PDF digital dibaca langsung dari teks di dalam file. Halaman hasil scan 
 
 | Versi | Perubahan |
 |---|---|
+| v2.47.0 | Tabel scan yang garisnya tipis, putus-putus, atau miring sekarang mengikuti bentuk di kertas. Baris formulir yang sebagian selnya kosong tidak hilang lagi, dan tulisan pulpen biru tidak lagi terhapus karena dikira stempel. Tampilan *Atas–bawah* di Single PDF, dan Digital / Scan menyebut halaman yang tidak ditampilkan. |
+| v2.46.0 | Di Hitung, isi yang bukan angka langsung didaftar di bawah rumus dengan pilihan *Betulkan* atau *Jangan dihitung*. Titik yang tertinggal dari OCR (`5.`) dibaca otomatis dan diberi keterangan. Angka yang ikut dihitung bisa dipilih sebelum cek disimpan. |
 | v2.45.1 | Label di Hitung tetap menempel ke kolomnya walaupun tabelnya diedit sesudahnya. Kalau kolomnya dihapus, ceknya bilang begitu dan bisa dipilih ulang. Daftar cek lebih ringkas: klik cek untuk melihat letaknya, *Rincian* untuk angkanya. |
 | v2.45.0 | Di Hitung: klik judul kolom lalu *Σ Jumlahkan* untuk total satu kolom, dan Ctrl+Z / Ctrl+Y untuk membatalkan atau mengulangi label, rumus, dan cek. Atur garis juga punya Ulangi. |
 | v2.44.0 | Zoom tabel di kanan bawah panel. Tombol *Pas* menampilkan semua kolom sekaligus, dan popup ⤢ Perbesar langsung memakainya. |
@@ -28,14 +30,14 @@ Versi yang sedang berjalan bisa dilihat di `/api/health` (bagian `version`). Riw
 | Fitur | Keterangan |
 |---|---|
 | Format file | PDF, Word (.docx), PNG, JPG/JPEG. Word dan gambar diubah ke PDF di server sebelum diekstrak. |
-| Single PDF | Satu dokumen dengan pratinjau. Halaman digital dan scan ditampilkan terpisah. Hasil halaman digital langsung muncul selagi halaman scan masih dibaca. |
-| Digital / Scan | Sama seperti Single PDF, tetapi hanya memproses satu jenis halaman. Pilihan "Hanya halaman digital" paling cepat karena tidak memakai OCR. |
+| Single PDF | Satu dokumen dengan pratinjau. Halaman digital dan scan ditampilkan terpisah, berdampingan (*Kiri–kanan*) atau satu kolom dengan tabel tepat di bawah pratinjaunya (*Atas–bawah*). Hasil halaman digital langsung muncul selagi halaman scan masih dibaca. |
+| Digital / Scan | Sama seperti Single PDF, tetapi hanya memproses satu jenis halaman. Pilihan "Hanya halaman digital" paling cepat karena tidak memakai OCR. Pada dokumen campuran, jumlah halaman yang tidak ditampilkan disebutkan dan bisa langsung dibuka. |
 | Multi-document | Beberapa dokumen sekaligus, boleh campuran PDF, Word, dan gambar. Setiap dokumen punya kartu dan progresnya sendiri. |
 | Snip | Mengambil isian tertentu dari banyak dokumen dengan menarik kotak di PDF. *Text snip* mengisi tabel satu baris per dokumen (misalnya nomor invoice, tanggal, total); *Table snip* menyimpan tabel dari kotak pilihan. Kolom bertipe Angka dan Tanggal masuk Excel sebagai angka dan tanggal asli, dan setiap sel diberi catatan asal file dan halamannya. Dokumen bisa diambil dari Single PDF tanpa OCR ulang. |
 | Hitung | Beri label A, B, C pada kolom atau sel, lalu cek perhitungan dokumen: kolom dengan kolom per baris (Qty × Harga = Jumlah), total satu kolom (klik judulnya lalu *Σ Jumlahkan*, = Subtotal), jumlah dari satu sel sampai sel lain (tarik, atau klik lalu Shift + klik), persen (Subtotal × 11% = PPN), dan rumus yang lebih panjang. Salah klik bisa diurungkan (Ctrl+Z) dan diulangi (Ctrl+Y). Selisih yang bukan pembulatan ditandai, sel yang bukan angka tidak pernah dianggap 0, dan teks atau tanggal bisa dicocokkan (✓ sama, ≈ mirip, ✗ beda). Tabel yang bersambung ke halaman berikutnya dihitung sebagai satu kolom. Cek tersimpan bersama dokumen dan diekspor ke sheet Pengecekan dengan rumus Excel asli; cek per baris juga mendapat kolom rumus (A × B, Cek, Selisih) di samping tabelnya. Ada di Single PDF, Digital / Scan, dokumen Single PDF yang dibuka dari Riwayat, dan Snip; belum ada di Multi-document. |
 | Riwayat | Hasil 24 jam terakhir bisa dibuka lagi tanpa ekstraksi ulang, termasuk koreksinya. Data riwayat disimpan di browser pengguna. |
 | Buka file | Lewat tombol **＋ Pilih dokumen**, atau tarik file dari folder lalu lepas di mana saja di halaman DocuFlow, di semua tab. |
-| Deteksi tabel | Tabel bergaris penuh, hanya garis horizontal, zebra, tanpa garis, dan tabel yang hanya punya garis di bawah header. Tabel yang hanya bergaris kolom, tanpa garis antar barang, dipisah per barang, dan deskripsi yang bersambung ke halaman berikutnya dikenali sebagai lanjutan barangnya. Satu halaman bisa berisi beberapa tabel, dan tabel yang bersambung ke halaman berikutnya dikenali. Tidak ada aturan khusus per vendor atau per file. |
+| Deteksi tabel | Tabel bergaris penuh, hanya garis horizontal, zebra, tanpa garis, dan tabel yang hanya punya garis di bawah header. Tabel yang hanya bergaris kolom, tanpa garis antar barang, dipisah per barang, dan deskripsi yang bersambung ke halaman berikutnya dikenali sebagai lanjutan barangnya. Garis yang tipis atau putus-putus di hasil scan tetap dikenali. Satu halaman bisa berisi beberapa tabel, dan tabel yang bersambung ke halaman berikutnya dikenali. Tidak ada aturan khusus per vendor atau per file. |
 | Header | Header dua atau tiga baris, judul bertingkat ("Quantity" di atas "Order" dan "Deliv."), kolom berjudul simbol seperti "#" atau "%", dan judul di atas angka rata kanan. |
 | Scan | Stempel berwarna dihapus sebelum OCR, halaman miring diluruskan, dan sel kosong yang mencurigakan dibaca ulang dari potongan gambar yang lebih tajam. |
 | Tanda kuning | Baris dan sel yang meragukan ditandai. Ada juga pemeriksaan silang otomatis, misalnya Qty × harga yang tidak sama dengan jumlah, atau kata yang nyasar ke kolom angka. Alasan tiap tanda muncul saat kursor diarahkan ke sel. |
@@ -223,7 +225,7 @@ node --test tests/*.mjs
 npm run build
 ```
 
-Beberapa tes scan butuh model OCR dari `python tools/fetch_ocr_models.py`. Hasil di v2.45.1: 999 tes backend dan 240 tes frontend lulus, 3 dilewati karena berkas ujinya hanya ada di laptop pengembang.
+Beberapa tes scan butuh model OCR dari `python tools/fetch_ocr_models.py`. Hasil di v2.47.0: 1014 tes backend dan 254 tes frontend lulus, 3 dilewati karena berkas ujinya hanya ada di laptop pengembang.
 
 Aturan saat mengubah mesin ekstraksi:
 

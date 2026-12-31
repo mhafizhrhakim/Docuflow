@@ -1197,6 +1197,10 @@ export function createPdfViewer({
     let resizeTimer = null;
     new ResizeObserver(() => {
       const width = container.clientWidth;
+      if (!width) {
+        lastWidth = 0; // v2.47: hidden behind the other tab; fitted when it is back
+        return;
+      }
       if (!pdfDocument || Math.abs(width - lastWidth) < 8) return;
       lastWidth = width;
       clearTimeout(resizeTimer);

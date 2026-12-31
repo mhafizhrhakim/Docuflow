@@ -60,6 +60,10 @@
               <input type="radio" name="page-filter" value="scan" />
               Hanya halaman scan <small>dibaca dengan OCR</small>
             </label>
+            <p id="page-filter-note" class="page-filter-note" role="status" aria-live="polite" hidden>
+              <span></span>
+              <button class="button button-small" type="button"></button>
+            </p>
           </div>
           <!-- Document bar (v2.34): the open document, its status and document-wide actions -->
           <section class="panel document-bar" aria-label="Dokumen aktif" data-state="empty">
@@ -74,6 +78,10 @@
 
             <div class="document-bar-actions">
               <span id="document-export-status" class="document-export-status" role="status" aria-live="polite"></span>
+              <span id="layout-switch" class="layout-switch" role="group" aria-label="Tampilan">
+                <button type="button" data-layout-choice="side" aria-pressed="true" title="Halaman digital di kiri, halaman scan di kanan">▥ Kiri–kanan</button>
+                <button type="button" data-layout-choice="stack" aria-pressed="false" title="Preview di atas, hasil ekstraksinya tepat di bawahnya">▤ Atas–bawah</button>
+              </span>
               <details class="table-export-menu document-export-menu">
                 <summary class="button button-small" title="Unduh semua tabel dari semua halaman">⇩ Ekspor dokumen</summary>
                 <div class="table-export-menu-options">
@@ -99,6 +107,12 @@
               <progress id="single-progress-bar" class="multi-progress-bar" max="100" value="0" aria-label="Progres analisis PDF"></progress>
             </div>
           </section>
+
+          <!-- Atas–bawah (v2.47): one kind of page at a time -->
+          <div id="view-tabs" class="layout-switch view-tabs" role="group" aria-label="Halaman yang ditampilkan" hidden>
+            <button type="button" data-view-choice="digital" aria-pressed="true">Digital</button>
+            <button type="button" data-view-choice="scan" aria-pressed="false">Scan</button>
+          </div>
 
           <!-- Independent PDF preview panels -->
           <section class="preview-grid" aria-label="Pratinjau halaman">
@@ -710,9 +724,9 @@
           <section>
             <h3>1. Mode kerja dan format file</h3>
             <ul>
-              <li><b>Single PDF</b>: satu dokumen. Halaman digital dan scan ditampilkan terpisah.</li>
+              <li><b>Single PDF</b>: satu dokumen. Halaman digital dan scan ditampilkan terpisah. Di kanan atas, pilih <i>Kiri–kanan</i> (berdampingan) atau <i>Atas–bawah</i> (hasil tepat di bawah pratinjau, dengan tab Digital dan Scan untuk dokumen campuran).</li>
               <li><b>Multi-document</b>: beberapa dokumen sekaligus, masing-masing dalam satu kartu.</li>
-              <li><b>Digital / Scan</b>: hanya halaman digital (paling cepat, tanpa OCR) atau hanya halaman scan.</li>
+              <li><b>Digital / Scan</b>: hanya halaman digital (paling cepat, tanpa OCR) atau hanya halaman scan. Untuk dokumen campuran, halaman yang tidak ditampilkan disebutkan di atasnya dan bisa langsung dibuka.</li>
               <li><b>🧮 Hitung</b> (tombol di atas tabel dan di Snip): beri label pada kolom atau sel, lalu cek perhitungan dan cocokkan dengan dokumen. Lihat bagian 5.</li>
               <li><b>✂ Snip</b>: mengambil isian tertentu (nomor dokumen, tanggal, total, dan lainnya) atau tabel tertentu dari banyak dokumen dengan menarik kotak di PDF. Lihat bagian 4.</li>
               <li><b>Riwayat</b>: membuka lagi hasil 24 jam terakhir tanpa ekstraksi ulang.</li>
@@ -762,6 +776,8 @@
               <li>Klik <i>🧮 Hitung</i> di atas tabel (Single PDF, Digital / Scan, dan dokumen Single PDF yang dibuka dari Riwayat) atau di bar Snip. Belum ada di Multi-document. Selama Hitung aktif, klik judul kolom atau sel untuk memberi label A, B, C. Tahan <kbd>Ctrl</kbd> lalu klik beberapa sel untuk menjadikannya satu label.</li>
               <li><b>Total satu kolom</b>: klik judul kolomnya, misalnya Qty, lalu klik <i>Σ Jumlahkan</i> yang muncul di dekat judul itu (tombol yang sama ada di panel). Jumlahnya sudah terlihat sebelum diklik. Lalu klik angka yang seharusnya sama, misalnya Total yang tercetak.</li>
               <li><b>Salah klik</b>: <kbd>Ctrl</kbd> + <kbd>Z</kbd> atau <i>↶</i> membatalkan langkah terakhir di Hitung (label, rumus, atau cek), <kbd>Ctrl</kbd> + <kbd>Y</kbd> atau <i>↷</i> mengulanginya.</li>
+              <li><b>Ada isi yang bukan angka</b>: daftarnya muncul di bawah rumus. Klik <i>Betulkan</i> kalau salah baca (tabelnya ikut berubah), atau <i>Jangan dihitung</i> kalau memang bukan angka. Angka seperti <i>5.</i> langsung dibaca 5 dan diberi keterangan.</li>
+              <li><b>Pilih yang dihitung</b>: hilangkan centang baris yang tidak seharusnya ikut, misalnya barang yang dicoret karena tidak diterima.</li>
               <li><b>Jumlah rentang</b>: tarik dari sel awal ke sel akhir, atau klik lalu <kbd>Shift</kbd> + klik. Jumlahnya langsung terlihat dan masuk rumus sebagai <i>Σ(A)</i>; setelah itu klik angka yang seharusnya sama, misalnya Total yang tercetak, atau judul kolom lain untuk mencocokkan dengan jumlah kolom itu. <kbd>Ctrl</kbd> + tarik menambah sel dari tempat lain.</li>
               <li>Susun rumus dengan label dan tombol <i>+ − × ÷ ( ) %</i> (atau ketik langsung, misalnya <i>D*11%</i>), isi <i>cocokkan dengan</i>, lalu <i>Simpan cek</i> atau <kbd>Enter</kbd>. <kbd>Tab</kbd> pindah ke kotak sebelahnya.</li>
               <li><b>Kolom dengan kolom dihitung per baris</b>, misalnya Qty × Harga = Jumlah. Hasilnya muncul sebagai kolom tambahan di tabel, dan baris yang beda ditandai merah beserta selisihnya. <b>Σ</b> menjumlah satu kolom, misalnya Σ(Jumlah) = Subtotal. Satu sel boleh dipakai untuk semua baris.</li>

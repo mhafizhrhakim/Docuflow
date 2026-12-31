@@ -15,6 +15,7 @@ from statistics import median
 from typing import Any, Callable
 
 from ..table_geometry import _bbox_overlap_ratio
+from .faint_rules import find_faint_grid
 from .open_rows import split_open_rows
 from .text_utils import _clean_cell, numbers_covered, row_number_value
 
@@ -1417,10 +1418,15 @@ def _grid_cells_from_words(
     scale_y: float,
     *,
     infer_rows: bool = True,
+    edges: tuple[list[float], list[float]] | None = None,
     cluster_pixel_positions_fn: Callable[..., list[float]] = _cluster_pixel_positions,
     clean_cell_fn: Callable[[Any], str] = _clean_cell,
 ) -> dict[str, Any] | None:
-    """Assign OCR word boxes to physical cell bands, preserving source geometry."""
+    """Assign OCR word boxes to physical cell bands, preserving source geometry.
+
+    ``edges`` (v2.47) are row and column lines already measured on the page;
+    nothing is then guessed from the text.
+    """
     try:
         import numpy as np
 
@@ -1429,20 +1435,24 @@ def _grid_cells_from_words(
         if not raw_words:
             return None
         x, y, width, height = region
-        row_edges, column_edges = _region_grid_edges(
-            horizontal, vertical, region, cluster_pixel_positions_fn,
-        )
-        # Recover missing vertical separators from repeated OCR word gaps. This
-        # is only allowed to increase the lane count when multiple baselines
-        # independently support the same x positions.
-        column_edges = _with_open_side_columns(
-            raw_words, page_rect, region, horizontal, row_edges, column_edges, scale_x, scale_y,
-        )
-        inferred_column_edges = _infer_column_edges_from_ocr_gaps(
-            raw_words, page_rect, region, column_edges, scale_x, scale_y,
-        )
-        if inferred_column_edges is not None:
-            column_edges = inferred_column_edges
+        if edges is not None:
+            infer_rows = False
+            row_edges, column_edges = list(edges[0]), list(edges[1])
+        else:
+            row_edges, column_edges = _region_grid_edges(
+                horizontal, vertical, region, cluster_pixel_positions_fn,
+            )
+            # Recover missing vertical separators from repeated OCR word gaps. This
+            # is only allowed to increase the lane count when multiple baselines
+            # independently support the same x positions.
+            column_edges = _with_open_side_columns(
+                raw_words, page_rect, region, horizontal, row_edges, column_edges, scale_x, scale_y,
+            )
+            inferred_column_edges = _infer_column_edges_from_ocr_gaps(
+                raw_words, page_rect, region, column_edges, scale_x, scale_y,
+            )
+            if inferred_column_edges is not None:
+                column_edges = inferred_column_edges
 
         row_count = len(row_edges) - 1
         column_count = len(column_edges) - 1
@@ -1647,6 +1657,55 @@ def _grid_cells_from_words(
         logger.debug("Unable to assign OCR words to raster grid cells", exc_info=True)
         return None
 
+def _faint_grid_candidate(
+    page: Any,
+    gray: Any,
+    regions: list[tuple[int, int, int, int]],
+    horizontal: Any,
+    vertical: Any,
+    scale_x: float,
+    scale_y: float,
+    word_slope: float,
+    clean_cell_fn: Callable[[Any], str],
+) -> tuple[dict[str, Any], Any, float] | None:
+    """A table whose printed lines are faint, with the matrix that straightens it.
+
+    v2.47: only when the established detector did not follow this table itself.
+    It keeps every table it can read; a grid it saw as a few loose strips, or
+    with a column line missing, or not at all, is taken from the faint lines.
+    """
+    import cv2
+    import numpy as np
+
+    found = find_faint_grid(gray)
+    if found is None:
+        return None
+    grid, matrix = found
+    known_rows = known_columns = 0
+    left, top, wide, high = grid.box
+    for region in regions:
+        x, y, w, h = region
+        shared = max(0, min(left + wide, x + w) - max(left, x)) * max(0, min(top + high, y + h) - max(top, y))
+        rows, columns = _region_grid_edges(horizontal, vertical, region)
+        if len(columns) >= 3 and shared >= 0.5 * min(wide * high, w * h):
+            known_rows = max(known_rows, len(rows) - 1)
+            known_columns = max(known_columns, len(columns) - 1)
+    if known_rows >= 0.6 * (len(grid.rows) - 1) and known_columns >= len(grid.columns) - 1:
+        return None
+    region = grid.box
+    x0, y0 = region[0], region[1]
+    upright = np.zeros(gray.shape[:2], dtype=np.uint8)
+    for x in grid.columns:
+        upright[int(grid.rows[0]):int(grid.rows[-1]) + 1, max(0, int(x) - 1):int(x) + 2] = 255
+    candidate = _grid_cells_from_words(
+        _DeskewedWordsPage(page, matrix, scale_x, scale_y, word_slope), region, None, upright, scale_x, scale_y,
+        edges=([y - y0 for y in grid.rows], [x - x0 for x in grid.columns]), clean_cell_fn=clean_cell_fn,
+    )
+    if candidate is None or sum(sum(bool(clean_cell_fn(v)) for v in row) >= 2 for row in candidate["rows"]) < 2:
+        return None
+    return candidate, cv2.invertAffineTransform(np.asarray(matrix, dtype=np.float64)), grid.angle
+
+
 def _extract_ocr_raster_grid_tables(
     page: Any,
     *,
@@ -1669,6 +1728,7 @@ def _extract_ocr_raster_grid_tables(
     if rendered is None:
         return []
     samples, scale_x, scale_y = rendered
+    source_samples = samples
     original_page = page
     inverse_transform = None
     # The OCR page proxy levels word rows with a shear (y - slope * x). Put the
@@ -1689,17 +1749,20 @@ def _extract_ocr_raster_grid_tables(
         page = _DeskewedWordsPage(original_page, forward_transform, scale_x, scale_y, word_slope)
     try:
         import cv2
-        import numpy as np
-        if samples.ndim == 2:
-            gray = samples
-        elif samples.shape[2] == 4:
-            gray = cv2.cvtColor(samples, cv2.COLOR_RGBA2GRAY)
-        else:
-            gray = cv2.cvtColor(samples[:, :, :3], cv2.COLOR_RGB2GRAY)
+
         regions_result = detect_raster_grid_regions_fn(samples)
         if regions_result is None:
             return []
         regions, horizontal, vertical = regions_result
+        if source_samples.ndim == 2:
+            gray = source_samples
+        elif source_samples.shape[2] == 4:
+            gray = cv2.cvtColor(source_samples, cv2.COLOR_RGBA2GRAY)
+        else:
+            gray = cv2.cvtColor(source_samples[:, :, :3], cv2.COLOR_RGB2GRAY)
+        faint = _faint_grid_candidate(
+            original_page, gray, regions, horizontal, vertical, scale_x, scale_y, word_slope, clean_cell_fn,
+        )
         candidates: list[dict[str, Any]] = []
         for region in regions:
             candidate = words_in_raster_grid_cells_fn(
@@ -1713,29 +1776,41 @@ def _extract_ocr_raster_grid_tables(
             row_density = [sum(bool(clean_cell_fn(value)) for value in row) for row in candidate["rows"]]
             if sum(value >= 2 for value in row_density) < 1:
                 continue
+            if faint is not None and _bbox_overlap_ratio(candidate["bbox"], faint[0]["bbox"]) >= 0.5:
+                continue  # a strip of the same table, read whole from its faint lines
             candidates.append(candidate)
-        if not candidates:
+        if not candidates and faint is None:
             return []
         if extract_from_native_candidates_fn is None:
             raise ValueError("extract_from_native_candidates_fn is required")
-        tables, _bottom = extract_from_native_candidates_fn(candidates)
-        tables = list(tables) + _unused_grid_candidates_as_forms(candidates, tables)
-        if inverse_transform is not None or word_slope:
-            tables = [
-                _map_table_geometry_back(
-                    table, inverse_transform, original_page.rect, scale_x, scale_y, word_slope,
-                )
-                for table in tables
-            ]
+
+        def publish(found: list[dict[str, Any]], inverse: Any, degrees: float | None) -> list[dict[str, Any]]:
+            if not found:
+                return []
+            tables, _bottom = extract_from_native_candidates_fn(found)
+            tables = list(tables) + _unused_grid_candidates_as_forms(found, tables)
+            if inverse is not None or word_slope:
+                tables = [
+                    _map_table_geometry_back(table, inverse, original_page.rect, scale_x, scale_y, word_slope)
+                    for table in tables
+                ]
+            for table in tables:
+                table["detection_strategy"] = "ocr_raster_grid"
+                if table.get("layout_type") == "document_form":
+                    continue
+                table["source_grid_evidence"] = "raster_lines_and_ocr_cells"
+                if degrees is not None:
+                    table["raster_deskew_degrees"] = round(float(degrees), 3)
+            return tables
+
+        tables = publish(candidates, inverse_transform, skew if forward_transform is not None else None)
+        if faint is not None:
+            whole = publish([faint[0]], faint[1], faint[2])
+            for table in whole:
+                table["faint_rules"] = True
+            tables += whole
         for index, table in enumerate(tables, start=1):
             table["table_index"] = index
-            if table.get("layout_type") == "document_form":
-                table["detection_strategy"] = "ocr_raster_grid"
-                continue
-            table["detection_strategy"] = "ocr_raster_grid"
-            table["source_grid_evidence"] = "raster_lines_and_ocr_cells"
-            if forward_transform is not None:
-                table["raster_deskew_degrees"] = round(float(skew), 3)
         return tables
     except Exception:
         logger.debug("OCR raster-grid extraction failed; retaining existing OCR candidates", exc_info=True)

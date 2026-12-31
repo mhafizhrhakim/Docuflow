@@ -20,6 +20,8 @@ import { getHistoryStore } from "./history-store.js";
 import { createSuggestionPanel } from "./suggestion-panel.js";
 import { createAreaSelector } from "./area-select.js";
 import { createLineArranger } from "./line-arrange.js";
+import { createPageLayout } from "./page-layout.js";
+import { pagesNotShown } from "./page-filter.js";
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -112,6 +114,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
   let scanArea = null;
   let digitalLines = null;
   let scanLines = null;
+  // v2.47 "Atas–bawah"; set once the panels exist.
+  let pageLayout = null;
   let analysisAbortController = null;
 
   let analysisResult = null;
@@ -282,7 +286,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
   function clearTablePanel(container, subtitle, footer, message) {
     showPanelMessage(container, message);
 
-    if (subtitle) subtitle.textContent = "Belum dianalisis";
+    if (subtitle) subtitle.textContent = analysisState === "complete" ? "Tidak ada tabel untuk ditampilkan" : "Belum dianalisis";
     if (footer) footer.textContent = message;
   }
 
@@ -363,6 +367,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
     digitalCanvas.hidden = false;
     renderDigitalPanel();
     digitalStatus.textContent = `${digitalPages.length} halaman digital siap diperiksa.`;
+    pageLayout?.setCounts({ digital: digitalPages.length, scan: Math.max(scanPages.length, pendingScan.length) });
     scanStatus.textContent = pendingScan.length
       ? `${pendingScan.length} halaman scan sedang dibaca (OCR); hasilnya muncul otomatis.`
       : scanStatus.textContent;
@@ -468,7 +473,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
       digitalSearch.disabled = true;
       refreshSelectionButtons("digital");
       digitalArea?.refresh();
-      digitalSubtitle.textContent = "Belum ada halaman untuk ditampilkan";
+      digitalSubtitle.textContent = analysisState === "complete" ? "Tidak ada halaman digital" : "Belum ada halaman untuk ditampilkan";
 
       if (analysisState === "complete") {
         digitalEmpty.hidden = false;
@@ -500,7 +505,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
 
     digitalPageBadge.textContent = pageTypeLabel(page);
     digitalSubtitle.textContent =
-      `Halaman PDF ${activeDigitalPage} dari ${allPages.length}`;
+      `Halaman PDF ${activeDigitalPage} dari ${documentPageCount()}`;
 
     const digitalTables = (page.tables ?? []).filter(isSourceDataTable);
     digitalCopyButton.disabled = digitalTables.length === 0;
@@ -539,7 +544,7 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
       scanSearch.disabled = true;
       refreshSelectionButtons("scan");
       scanArea?.refresh();
-      scanSubtitle.textContent = "Belum ada halaman scan untuk ditampilkan";
+      scanSubtitle.textContent = analysisState === "complete" ? "Tidak ada halaman scan" : "Belum ada halaman scan untuk ditampilkan";
 
       if (analysisState === "complete") {
         scanEmpty.hidden = false;
@@ -625,7 +630,17 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
     // Shown in the status pill once the analysis is done.
   }
 
+  /** All pages of the document, also those "Digital / Scan" leaves out. */
+  function documentPageCount() {
+    return Math.max(Number(analysisResult?.page_count) || 0, analysisResult?.pages?.length ?? 0, allPages.length);
+  }
+
   function pageCountSummary() {
+    if (pageFilter !== "all") {
+      const total = documentPageCount();
+      return allPages.length === total ? `${total} hal, ${pageFilter} semua`
+        : `${allPages.length} dari ${total} hal, hanya ${pageFilter}`;
+    }
     const parts = [`${digitalPages.length} digital`, `${scanPages.length} scan`];
     if (otherPages.length) parts.push(`${otherPages.length} lainnya`);
     return `${allPages.length} hal (${parts.join(", ")})`;
@@ -774,6 +789,12 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
     // v2.42: a table continued on the next pages is labelled as one column.
     siblings: (key) => continuedTables(analysisResult?.pages ?? allPages, key),
     scopes: () => [digitalTableContainer, scanTableContainer],
+    // v2.46: a value corrected in Hitung shows in the table right away.
+    onEdited: () => {
+      notifyTableEdited();
+      if (digitalPages.length) renderDigitalPanel();
+      if (scanPages.length) renderScanPanel();
+    },
   });
   const hitung = createHitungPanel({
     ...hitungTables,
@@ -783,8 +804,9 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
       scanViewer.setMarks(marks);
     },
     locate: (location) => {
-      const viewer = scanPages.includes(Number(location?.pageNumber)) ? scanViewer : digitalViewer;
-      void viewer.highlightSource(location);
+      const onScan = scanPages.includes(Number(location?.pageNumber));
+      if (location?.pageNumber) pageLayout?.show(onScan ? "scan" : "digital");
+      void (onScan ? scanViewer : digitalViewer).highlightSource(location);
     },
     load: () => analysisResult?.hitung ?? null,
     save: (state) => {
@@ -820,6 +842,42 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
     });
   }
   hitung.onChange(refreshHitungButtons);
+
+  // v2.47: one kind of page at a time; Hitung and the keys go along with it.
+  pageLayout = createPageLayout({
+    root: $("#single-workflow"),
+    switcher: $("#layout-switch"),
+    tabs: $("#view-tabs"),
+    tables: { digital: digitalTableContainer, scan: scanTableContainer },
+    onView: (view) => {
+      if (!view || analysisState !== "complete") return;
+      const pages = view === "scan" ? scanPages : digitalPages;
+      if (!pages.length) return;
+      focusedPage = (view === "scan" ? activeScanPage : activeDigitalPage) || pages[0];
+      (view === "scan" ? scanPane : digitalPane).activate();
+      if (hitung.isActive() && !hitung.hostIs(hitungHosts[view])) hitung.toggle(hitungHosts[view]);
+    },
+  });
+
+  const filterNote = $("#page-filter-note");
+  const filterButton = filterNote?.querySelector("button");
+  filterButton?.addEventListener("click", () => {
+    document.querySelector(`input[name="page-filter"][value="${filterButton.dataset.kind}"]`)?.click();
+  });
+
+  /** v2.47: say which pages of the document "Digital / Scan" leaves out. */
+  function refreshFilterNote() {
+    if (!filterNote) return;
+    const note = analysisState === "complete" && pageFilter !== "all"
+      ? pagesNotShown(analysisResult?.pages ?? [], pageFilter) : null;
+    filterNote.hidden = !note;
+    if (!note) return;
+    filterNote.classList.toggle("is-empty", note.empty);
+    filterNote.querySelector("span").textContent = note.text;
+    filterButton.hidden = !note.button;
+    filterButton.textContent = note.button ?? "";
+    filterButton.dataset.kind = note.kind;
+  }
 
   // v2.42: "Sertakan hasil Hitung" in the Excel menus, one choice for all of them.
   let includeHitung = true;
@@ -937,6 +995,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
     digitalPages = [];
     scanPages = [];
     otherPages = [];
+    pageLayout?.setCounts({ digital: 0, scan: 0 }, { reset: true });
+    refreshFilterNote();
 
     digitalArea?.cancel();
     scanArea?.cancel();
@@ -1107,6 +1167,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
     digitalPages = [];
     scanPages = [];
     otherPages = [];
+    pageLayout?.setCounts({ digital: 0, scan: 0 }, { reset: true });
+    refreshFilterNote();
 
     digitalArea?.cancel();
     scanArea?.cancel();
@@ -1280,6 +1342,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
         .map((page) => page.page_number);
 
       analysisState = "complete";
+      pageLayout?.setCounts({ digital: digitalPages.length, scan: scanPages.length });
+      refreshFilterNote();
       if (openInSnipButton) openInSnipButton.hidden = typeof onOpenInSnip !== "function";
       resetHitung(result.hitung ?? null);
 
@@ -1351,6 +1415,9 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
           "Tidak ada halaman tanpa teks dengan gambar yang terdeteksi.";
       }
 
+      // v2.47: a kind without pages has no page number either.
+      if (!digitalPages.length) updateSequenceInput({ page: null, input: digitalPageInput, totalLabel: digitalPageTotal });
+      if (!scanPages.length) updateSequenceInput({ page: null, input: scanPageInput, totalLabel: scanPageTotal });
       scanSuggestions.refresh();
       renderDigitalPanel();
       renderScanPanel();
@@ -1369,10 +1436,12 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
       const ocrPages = scanResults.filter((page) => page.ocr_applied);
       const ocrSeconds = ocrPages.reduce((sum, page) => sum + (page.ocr_elapsed_seconds ?? 0), 0);
 
+      const nothingShown = pageFilter !== "all" && !digitalPages.length && !scanPages.length;
       setClassificationMessage(failedScanPages.length
         ? `Selesai · OCR gagal di ${failedScanPages.length} halaman scan`
-        : `Selesai · ${pageCountSummary()}`,
-        failedScanPages.length ? "error" : "success");
+        : nothingShown ? `Tidak ada halaman ${pageFilter}`
+          : `Selesai · ${pageCountSummary()}`,
+        failedScanPages.length ? "error" : nothingShown ? "pending" : "success");
       // v2.32: a damaged/cut-off PDF was rebuilt by the reader; say so loudly.
       if (result.document_repaired) {
         setClassificationMessage(
@@ -1391,7 +1460,8 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
 
       scanStatus.textContent = failedScanPages.length
         ? `OCR gagal pada ${failedScanPages.length} halaman scan.`
-        : `OCR selesai · ${ocrPages.length} halaman · ${ocrSeconds.toFixed(1)} detik`;
+        : !scanPages.length ? "Tidak ada halaman scan di dokumen ini."
+          : `OCR selesai · ${ocrPages.length} halaman · ${ocrSeconds.toFixed(1)} detik`;
 
       onDocumentInfo(selectedFile.name, documentMeta.textContent);
 
@@ -1400,8 +1470,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
           " · Mode Single PDF hanya menggunakan file pertama.";
       }
 
-      // v2.34: keyboard keys go to the digital pane first (scan if none).
-      (digitalPages.length ? digitalPane : scanPane).activate();
+      // v2.34: keyboard keys go to the digital pane first (scan if none);
+      // v2.47: in one column, to the pane on screen.
+      const onScreen = pageLayout?.view();
+      const digitalFirst = onScreen ? onScreen === "digital" : digitalPages.length > 0;
+      (digitalFirst ? digitalPane : scanPane).activate();
 
     } catch (error) {
       if (token !== selectionToken) return;
@@ -1719,6 +1792,11 @@ export function createSinglePdfWorkflow({ onDocumentInfo = () => {}, onOpenInSni
       handleFiles([file], { stored: { result, id, extractedLabel } }),
     clear,
     setPageFilter,
+    /** The tab or its page choice changed (v2.47). */
+    refreshLayout: () => {
+      pageLayout?.refresh();
+      refreshFilterNote();
+    },
     getPageCount: () => allPages.length,
   };
 }

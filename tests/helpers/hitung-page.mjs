@@ -13,6 +13,7 @@ const sourcesText = await readFile(new URL("../../frontend/src/js/hitung-sources
 export const sources = await import(`data:text/javascript;base64,${Buffer.from(sourcesText
   .replaceAll('"./extraction-table.js"', JSON.stringify(tableUrl))
   .replaceAll('"./table-places.js"', JSON.stringify(here("table-places.js")))
+  .replaceAll('"./table-edit.js"', JSON.stringify(here("table-edit.js")))
   .replaceAll('"./hitung-formula.js"', JSON.stringify(here("hitung-formula.js")))).toString("base64")}`);
 export const { createHitungPanel } = await import(here("hitung-panel.js"));
 
@@ -82,7 +83,7 @@ class Node {
   remove() {}
 }
 
-export function openPanel() {
+export function openPanel({ change = () => {}, ...options } = {}) {
   const page = new Node();
   const under = { target: null };
   globalThis.document = Object.assign(page, {
@@ -91,12 +92,13 @@ export function openPanel() {
   });
   globalThis.window = { innerHeight: 800, innerWidth: 1200 };
   const data = pages();
+  change(data);
   let saved = null;
   const located = [];
   const scope = new Node();
   const panel = createHitungPanel({
     ...sourceFor(data), scopes: () => [scope], refAt: (target) => target?.ref ?? null, cellsFor: () => [], headerFor: () => null,
-    load: () => null, save: (state) => { saved = state; }, setMarks: () => {}, locate: (location) => located.push(location),
+    load: () => null, save: (state) => { saved = state; }, setMarks: () => {}, locate: (location) => located.push(location), ...options,
   });
   const host = new Node();
   panel.open(host);
@@ -132,6 +134,13 @@ export function openPanel() {
       host.find((node) => { if (node.title?.startsWith("Klik untuk melihat")) heads.push(node); return false; });
       heads[index].emit("click", { target: heads[index] });
     },
+    type(index, value) {
+      const inputs = [];
+      host.find((node) => { if (node.className === "hitung-fix-input") inputs.push(node); return false; });
+      inputs[index].value = value;
+      inputs[index].emit("input");
+    },
+    inputs: () => { const out = []; host.find((node) => { if (node.className === "hitung-fix-input") out.push(node.value); return false; }); return out; },
     located,
     data,
     panel,

@@ -71,6 +71,7 @@ OCR_NOT_INSTALLED_MESSAGE = (
     "Paket OCR (rapidocr, onnxruntime) belum terpasang di environment backend yang sedang berjalan. "
     "Jalankan: python -m pip install -r backend\\requirements.txt di virtual environment yang dipakai backend."
 )
+from backend.engine.table_extraction.form_headers import agree_on_form_headers
 from backend.engine.table_extraction.smart_review import (
     aggregate_smart_review_summaries,
     build_smart_review_summary,
@@ -2187,6 +2188,7 @@ def inspect_pdf(
         # v2.32: links between pages refine finished pages; a fault in one
         # of them is logged and skipped instead of failing the document.
         _document_step("inherit_continuation_table_headers", _inherit_continuation_table_headers, pages)
+        _document_step("agree_on_form_headers", agree_on_form_headers, pages)
         _document_step("inherit_continuation_table_titles", _inherit_continuation_table_titles, pages)
         _document_step("link_continued_tables", _link_continued_tables, pages)
         carry_forward_links = _document_step(

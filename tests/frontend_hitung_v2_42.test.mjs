@@ -15,6 +15,7 @@ const sourcesText = await readFile(new URL("../frontend/src/js/hitung-sources.js
 const sources = await import(`data:text/javascript;base64,${Buffer.from(sourcesText
   .replaceAll('"./extraction-table.js"', JSON.stringify(tableUrl))
   .replaceAll('"./table-places.js"', JSON.stringify(here("table-places.js")))
+  .replaceAll('"./table-edit.js"', JSON.stringify(here("table-edit.js")))
   .replaceAll('"./hitung-formula.js"', JSON.stringify(here("hitung-formula.js")))).toString("base64")}`);
 const { createHitungPanel } = await import(here("hitung-panel.js"));
 const { pageRange } = await import(here("hitung-formula.js"));
